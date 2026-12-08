@@ -267,6 +267,27 @@ defmodule MPP.Methods.TempoTest do
       end
     end
 
+    test "accepts positive receipt timing overrides and rejects anything else" do
+      for key <- ["confirmation_timeout_ms", "receipt_poll_interval_ms"] do
+        assert :ok = Tempo.validate_config!(%{"rpc_url" => @rpc_url, key => 250})
+
+        for value <- [0, -1, 1.5, "250"] do
+          assert_raise ArgumentError, ~r/#{key} must be a positive integer, got: /, fn ->
+            Tempo.validate_config!(%{"rpc_url" => @rpc_url, key => value})
+          end
+        end
+      end
+    end
+
+    test "default_currencies/1 has no default for a chain that is not Tempo" do
+      assert [_ousd, _usdc_e] = Tempo.default_currencies(4217)
+      assert [_ousd, _path_usd] = Tempo.default_currencies(42_431)
+
+      assert_raise ArgumentError, ~r/explicit currency required for chain ID 1\b/, fn ->
+        Tempo.default_currencies(1)
+      end
+    end
+
     test "raises on non-boolean require_presenter_binding" do
       assert_raise ArgumentError, ~r/require_presenter_binding.*boolean/, fn ->
         Tempo.validate_config!(%{"rpc_url" => @rpc_url, "require_presenter_binding" => "yes"})
@@ -1153,6 +1174,27 @@ defmodule MPP.Methods.TempoTest do
 
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
       assert error.detail =~ "Transaction not found on-chain"
+    end
+
+    test "returns an internal error when the sender lookup fails in transport", %{charge: charge} do
+      charge = enable_machine_token(charge)
+
+      Req.Test.stub(Tempo, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        request = Jason.decode!(body)
+
+        case request["method"] do
+          "eth_getTransactionByHash" ->
+            Req.Test.transport_error(conn, :econnrefused)
+
+          _other ->
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => request["id"]})
+        end
+      end)
+
+      assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
+      assert error.type =~ "internal-payment-error"
+      assert error.detail == "An internal payment error occurred."
     end
 
     test "returns a verification error when eth_getTransactionByHash omits from", %{charge: charge} do
@@ -5552,6 +5594,52 @@ defmodule MPP.Methods.TempoTest do
       stub_broadcast_and_receipt(success_receipt())
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, _} = TempoTestHelpers.verify_nonced(payload, charge)
+    end
+  end
+
+  describe "verify/2 — local fee payer key material" do
+    setup %{charge: charge} do
+      charge = %{
+        charge
+        | method_details:
+            Map.merge(charge.method_details, %{
+              "fee_payer" => true,
+              "fee_payer_private_key" => @fee_payer_key_allow,
+              "store" => start_sponsor_store()
+            })
+      }
+
+      calldata = transfer_calldata(@recipient, 1_000_000)
+      tx_hex = build_tempo_tx(calls: [build_call(@token_address, calldata)], chain_id: 42_431, fee_payer: true)
+
+      {:ok, charge: charge, payload: %{"type" => "transaction", "signature" => tx_hex}}
+    end
+
+    test "does not co-sign when fee_token is not a 20-byte address", %{charge: charge, payload: payload} do
+      charge = put_in(charge.method_details["fee_token"], "0xdead")
+
+      assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert error.type =~ "verification-failed"
+      assert error.detail == "Invalid fee_token address format"
+    end
+
+    test "does not co-sign when fee_token is missing", %{charge: charge, payload: payload} do
+      assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert error.type =~ "verification-failed"
+      assert error.detail == "Missing fee_token"
+    end
+
+    test "rejects a transaction credential whose presenterSignature is not a non-empty string",
+         %{charge: charge, payload: payload} do
+      charge = put_in(charge.method_details["fee_token"], @token_address)
+
+      for malformed <- ["", 42] do
+        payload = Map.put(payload, "presenterSignature", malformed)
+
+        assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
+        assert error.type =~ "invalid-payload"
+        assert error.detail == "Missing or invalid 'presenterSignature' field in credential payload"
+      end
     end
   end
 

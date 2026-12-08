@@ -67,11 +67,14 @@ defmodule MPP.Tempo.CrossValidationTest do
     setup :start_quickbeam
 
     test "stablecoinDex address matches viem/tempo", %{rt: rt} do
-      # Strip ES module `export` keywords -- QuickBEAM doesn't support ESM syntax
-      addresses_js =
-        "node_modules/viem/_esm/tempo/Addresses.js"
-        |> File.read!()
-        |> strip_esm_exports()
+      # Evaluate only the `stablecoinDex` declaration: QuickBEAM doesn't support
+      # ESM syntax, and the module's other constants import from `ox`.
+      source = File.read!("node_modules/viem/_esm/tempo/Addresses.js")
+
+      assert [declaration] = Regex.run(~r/^export const stablecoinDex = '0x[0-9a-fA-F]{40}';$/m, source),
+             "viem/tempo Addresses.js no longer declares stablecoinDex as a literal address"
+
+      addresses_js = strip_esm_exports(declaration)
 
       # `const` declarations aren't globals -- assign to globalThis after loading
       {:ok, _} = QuickBEAM.eval(rt, addresses_js <> "\nglobalThis._dex = stablecoinDex;")

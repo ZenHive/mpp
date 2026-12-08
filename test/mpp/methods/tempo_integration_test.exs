@@ -1791,7 +1791,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
       recipient: recipient_address,
       rpc_url: rpc_url
     } do
-      assert_raise ArgumentError, ~r/challenge-bound attribution/, fn ->
+      assert_raise ArgumentError, ~r/the static "memo" option was removed/, fn ->
         tempo_config(recipient_address, rpc_url, %{"memo" => @test_memo})
       end
     end
