@@ -8,6 +8,8 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-09
+
 ### Changed
 
 - **A challenge may carry any non-empty UTF-8 intent without `|`** (mpp-rs #670, mppx `intent: z.string()`). `MPP.Headers.parse_challenge/1` and `parse_challenges/1` keep a challenge advertising a custom intent such as `"payment plan"` instead of dropping it; `format_challenge/1` escapes quotes and backslashes in it and still refuses CR or LF. A route still accepts only the intent it is configured for.
@@ -15,6 +17,9 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 - **`MPP.Client.Req` never pays an offer its own injected `Accept-Payment` header leaves out.** Under `selection: :server_order` or a `:selection` function, an offer that `:accept_payment` does not list, or lists with `q=0`, was still paid; it is now excluded before the selection orders the rest. Requests that send no `Accept-Payment` header select as before.
 - **A `MPP.Client.SelectionPolicy` function selects only from the challenges it was given.** A challenge it returns that was not in its input (unsupported, or excluded by `Accept-Payment`) is dropped; it could be paid. Applies to `MPP.Client.Req` and `MPP.Client.MCP`.
 - **Hosted Tempo fee-payer requests have their own Req options and never follow redirects** (mpp-rs #664). `MPP.Methods.Tempo` sends requests to `"fee_payer_url"` with the new method_config key `"fee_payer_req_options"` (a keyword list, validated at init); the chain RPC `"req_options"` no longer reach the fee payer, and fee-payer options never reach the RPC. Hosted fee-payer requests always post the fill request to `"fee_payer_url"`, never follow a redirect and are never retried, whatever these options or the application-wide `Req.default_options/1` say (`:url`, `:method`, `:params`, the body options, `:redirect` / `:follow_redirects`, `:retry` and `:http_errors` are ignored, and the configured URL's query string is sent unchanged; credentials reach the fee payer only from `"fee_payer_req_options"` `:auth` or the `"fee_payer_url"` userinfo, never from a default `:auth` or default URL), so a redirecting fee payer fails the payment with an internal payment error; an option, step or adapter that raises or exits, or a malformed fill response, also fails it and releases the transaction and its sponsor reservation. An operator who put fee-payer auth headers in `"req_options"` must move them to `"fee_payer_req_options"`.
+- Development lockfile updates: `cowlib` 2.23.0, `finch` 0.25.0, `gun` 2.9.0, `varint` 1.7.0 and `yaml_elixir` 2.13.0 (a `mix_audit` dependency; fixes advisory EEF-CVE-2026-140436 in the dev/test toolchain). Version requirements in `mix.exs` are unchanged, so a consumer's resolution is not affected.
+
+---
 
 ## [0.26.0] — 2026-11-27
 
