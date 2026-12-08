@@ -11,11 +11,11 @@
 > **Philosophy reminder:** This is a library, not an app. Explicit credentials, no global config, no ENV fallback. Per-route pricing via Plug opts. Stateless HMAC-bound challenges.
 
 <!-- FOCUS:BEGIN -->
-**Focus phase:** 12 — Client SDK (10 of 11 done · 0 in progress)
+**Focus phase:** 12 — Client SDK (10 of 13 done · 0 in progress)
 
 **Last shipped:** no recent shipments
 
-**Up next:** Task 157 — Expose the verified payer on payment success [D:2/B:5/U:3 → Eff:2.0] 🎯
+**Up next:** Task 208 — MPP.Challenge.same_payment?/2 for approve-then-refetch client flows [D:2/B:3/U:3 → Eff:1.5] 🚀
 <!-- FOCUS:END -->
 
 ---
@@ -47,29 +47,29 @@
 | Task 152 `[P]` | ✅ | 🎁 **core-protocol** · Map the remaining store and redeem failures to internal-payment-error [D:3/B:6/U:5 → Eff:1.83?] 🚀 |
 | Task 154 `[P]` | ✅ | 🎁 **core-protocol** · Map Tempo subscription infrastructure failures to internal-payment-error [D:3/B:6/U:5 → Eff:1.83?] 🚀 |
 | Task 155 `[P]` | ✅ | 🎁 **core-protocol** · Make the opt-in and Tempo chain mutants fail on their security assertions [D:3/B:5/U:3 → Eff:1.33?] 📋 |
-| Task 156 `[P]` | ✅ | 🎁 **core-protocol** · Answer replayed credentials with invalid-challenge and stop the client from paying again [D:3/B:6/U:5 → Eff:1.83] 🚀 |
-| Task 157 `[P]` | ⬜ | 🎁 **core-protocol** · Expose the verified payer on payment success [D:2/B:5/U:3 → Eff:2.0] 🎯 |
-| Task 158 `[P]` | ⬜ | 🎁 **stripe** · Standardize Stripe PaymentIntent analytics metadata [D:2/B:4/U:3 → Eff:1.75] 🚀 |
-| Task 159 `[P]` | ⬜ | 🎁 **client-sdk** · Tempo client provider: spending caps, expiry rounding and MACH gas token [D:4/B:6/U:4 → Eff:1.25] 📋 |
-| Task 160 `[P]` | ✅ | 🎁 **core-protocol** · Raise the credential token cap to the reference SDKs' 64 KiB [D:1/B:4/U:4 → Eff:4.0] 🎯 |
-| Task 161 `[P]` | ⬜ | 🎁 **tempo** · Accept sponsored Tempo swaps that acquire only the shortfall [D:2/B:4/U:3 → Eff:1.75] 🚀 |
-| Task 162 | ✅ | 🎁 **tempo** · Recover confirmed Tempo charges after ambiguous broadcast errors [D:4/B:6/U:4 → Eff:1.25] 📋 |
-| Task 163 `[P]` | ⛔ | 🎁 **mcp** · MCP client pays the next supported challenge when the preferred one fails [D:2/B:3/U:2 → Eff:1.25] 📋 |
-| Task 164 | ✅ | 🎁 **core-protocol** · Randomize challenge issuance and optionally bind challenges to routes [D:4/B:7/U:8 → Eff:1.88] 🚀 |
-| Task 165 | ⬜ | 🎁 **solana** · Implement the solana/subscription intent [D:7/B:4/U:2 → Eff:0.43] ⚠️ |
-| Task 166 | 🔶 | 🎁 **evm** · Track the EIP-3009 challenge nonce framing divergence between mppx and the EVM spec [D:2/B:3/U:2 → Eff:1.25] 📋 ⛔ waits on draft-evm-charge changing its EIP-3009 nonce derivation (tempoxyz/mpp-specs) |
-| Task 167 | ⬜ | 🎁 **session** · Session server accounting features from mppx [D:6/B:3/U:1 → Eff:0.33] ⚠️ |
-| Task 168 `[P]` | ✅ | 🎁 **client-sdk** · Harden Tempo client proof signing (see private advisory GHSA-f382-x4g8-jg9q) [D:4/B:8/U:9 → Eff:2.12] 🎯 |
-| Task 169 | ✅ | 🎁 **session** · Harden session voucher and metering acceptance (see private advisory GHSA-fqv7-fp33-2mxq) [D:6/B:8/U:9 → Eff:1.42] 📋 |
-| Task 170 | ✅ | 🎁 **session** · Harden cooperative session close authorization (see private advisory GHSA-2grw-xqfc-q2x9) [D:5/B:7/U:8 → Eff:1.5] 🚀 |
-| Task 171 `[P]` | ✅ | 🎁 **transport-ws** · Harden WebSocket client payment retry (see private advisory GHSA-4rf9-cqhr-4924) [D:3/B:7/U:8 → Eff:2.5] 🎯 |
-| Task 172 `[P]` | ✅ | 🎁 **utilities** · Accept RFC 9530 digest forms in BodyDigest.verify [D:2/B:5/U:4 → Eff:2.25] 🎯 |
-| Task 173 `[P]` | ✅ | 🎁 **client-sdk** · Honor a caller-set Accept-Payment header in MPP.Client.Req challenge selection [D:3/B:4/U:3 → Eff:1.17] 📋 |
-| Task 174 `[P]` | ✅ | 🎁 **core-protocol** · Accept custom challenge intent values on the client parser [D:2/B:3/U:2 → Eff:1.25] 📋 |
-| Task 175 `[P]` | ✅ | 🎁 **tempo** · Give hosted fee-payer requests their own Req options with redirects disabled [D:2/B:3/U:3 → Eff:1.5] 🚀 |
-| Task 176 `[P]` | ✅ | 🎁 **tempo** · Add the reference keychain-V2 proof signature as a cross-implementation vector [D:1/B:3/U:2 → Eff:2.5] 🎯 |
-| Task 177 | ✅ | 🎁 **tempo** · Simulate sponsored Tempo transactions with the fee payer signature [D:4/B:6/U:5 → Eff:1.38] 📋 |
-| Task 178 | ✅ | 🎁 **client-sdk** · Report an unknown payment outcome when the paid retry fails without a verdict [D:4/B:6/U:5 → Eff:1.38] 📋 |
+| Task 156 `[P]` | ✅ | 🎁 **core-protocol** · Answer replayed credentials with invalid-challenge and stop the client from paying again [D:3/B:6/U:5 → Eff:1.83?] 🚀 |
+| Task 157 `[P]` | ⬜ | 🎁 **core-protocol** · Expose the verified payer on payment success [D:2/B:5/U:3 → Eff:2.0?] 🎯 |
+| Task 158 `[P]` | ⬜ | 🎁 **stripe** · Standardize Stripe PaymentIntent analytics metadata [D:2/B:4/U:3 → Eff:1.75?] 🚀 |
+| Task 159 `[P]` | ⬜ | 🎁 **client-sdk** · Tempo client provider: spending caps, expiry rounding and MACH gas token [D:4/B:6/U:4 → Eff:1.25?] 📋 |
+| Task 160 `[P]` | ✅ | 🎁 **core-protocol** · Raise the credential token cap to the reference SDKs' 64 KiB [D:1/B:4/U:4 → Eff:4.0?] 🎯 |
+| Task 161 `[P]` | ⬜ | 🎁 **tempo** · Accept sponsored Tempo swaps that acquire only the shortfall [D:2/B:4/U:3 → Eff:1.75?] 🚀 |
+| Task 162 | ✅ | 🎁 **tempo** · Recover confirmed Tempo charges after ambiguous broadcast errors [D:4/B:6/U:4 → Eff:1.25?] 📋 |
+| Task 163 `[P]` | ⛔ | 🎁 **mcp** · MCP client pays the next supported challenge when the preferred one fails [D:2/B:3/U:2 → Eff:1.25?] 📋 |
+| Task 164 | ✅ | 🎁 **core-protocol** · Randomize challenge issuance and optionally bind challenges to routes [D:4/B:7/U:8 → Eff:1.88?] 🚀 |
+| Task 165 | ⬜ | 🎁 **solana** · Implement the solana/subscription intent [D:7/B:4/U:2 → Eff:0.43?] ⚠️ |
+| Task 166 | 🔶 | 🎁 **evm** · Track the EIP-3009 challenge nonce framing divergence between mppx and the EVM spec [D:2/B:3/U:2 → Eff:1.25?] 📋 ⛔ waits on draft-evm-charge changing its EIP-3009 nonce derivation (tempoxyz/mpp-specs) |
+| Task 167 | ⬜ | 🎁 **session** · Session server accounting features from mppx [D:6/B:3/U:1 → Eff:0.33?] ⚠️ |
+| Task 168 `[P]` | ✅ | 🎁 **client-sdk** · Harden Tempo client proof signing (see private advisory GHSA-f382-x4g8-jg9q) [D:4/B:8/U:9 → Eff:2.12?] 🎯 |
+| Task 169 | ✅ | 🎁 **session** · Harden session voucher and metering acceptance (see private advisory GHSA-fqv7-fp33-2mxq) [D:6/B:8/U:9 → Eff:1.42?] 📋 |
+| Task 170 | ✅ | 🎁 **session** · Harden cooperative session close authorization (see private advisory GHSA-2grw-xqfc-q2x9) [D:5/B:7/U:8 → Eff:1.5?] 🚀 |
+| Task 171 `[P]` | ✅ | 🎁 **transport-ws** · Harden WebSocket client payment retry (see private advisory GHSA-4rf9-cqhr-4924) [D:3/B:7/U:8 → Eff:2.5?] 🎯 |
+| Task 172 `[P]` | ✅ | 🎁 **utilities** · Accept RFC 9530 digest forms in BodyDigest.verify [D:2/B:5/U:4 → Eff:2.25?] 🎯 |
+| Task 173 `[P]` | ✅ | 🎁 **client-sdk** · Honor a caller-set Accept-Payment header in MPP.Client.Req challenge selection [D:3/B:4/U:3 → Eff:1.17?] 📋 |
+| Task 174 `[P]` | ✅ | 🎁 **core-protocol** · Accept custom challenge intent values on the client parser [D:2/B:3/U:2 → Eff:1.25?] 📋 |
+| Task 175 `[P]` | ✅ | 🎁 **tempo** · Give hosted fee-payer requests their own Req options with redirects disabled [D:2/B:3/U:3 → Eff:1.5?] 🚀 |
+| Task 176 `[P]` | ✅ | 🎁 **tempo** · Add the reference keychain-V2 proof signature as a cross-implementation vector [D:1/B:3/U:2 → Eff:2.5?] 🎯 |
+| Task 177 | ✅ | 🎁 **tempo** · Simulate sponsored Tempo transactions with the fee payer signature [D:4/B:6/U:5 → Eff:1.38?] 📋 |
+| Task 178 | ✅ | 🎁 **client-sdk** · Report an unknown payment outcome when the paid retry fails without a verdict [D:4/B:6/U:5 → Eff:1.38?] 📋 |
 | Task 179 | ✅ | 🎁 **tempo** · Refuse the default in-node replay store on a multi-instance runtime (mppx #1249) [D:4/B:7/U:6 → Eff:1.62] 🚀 |
 | Task 180 | ✅ | 🎁 **client-sdk** · Carry the MACH funding link in insufficient-balance problems (mppx #1265, mpp-rs #712) [D:4/B:5/U:4 → Eff:1.12] 📋 |
 | Task 181 `[P]` | ⬜ | 🎁 **tempo** · Accept Tempo Zone payments on the charge method [D:8/B:5/U:3 → Eff:0.5] ⚠️ |
@@ -87,6 +87,12 @@
 | Task 193 | ⬜ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38] 📋 |
 | Task 194 | ⬜ | 🎁 **core-protocol** · Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83] ⚠️ |
 | Task 195 | ⬜ | 🎁 **tempo** · Tie Tempo charge settlement to the signed transaction's own hash and to a challenge [D:4/B:3/U:2 → Eff:0.62] ⚠️ |
+| Task 197 | ⬜ | 🎁 **core-protocol** · Port the three private hardening items from the 2026-12-09 upstream sweep [D:5/B:8/U:7 → Eff:1.5] 🚀 |
+| Task 199 | ⬜ | 🎁 **core-protocol** · Per-request body digest route option [D:6/B:7/U:6 → Eff:1.08] 📋 |
+| Task 200 | ⬜ | 🎁 **core-protocol** · Verify challenges with several secret keys for key rotation [D:4/B:7/U:6 → Eff:1.62] 🚀 |
+| Task 201 | ⬜ | 🎁 **core-protocol** · Opt-in HTTPS-only mode for servers and clients [D:3/B:6/U:5 → Eff:1.83] 🚀 |
+| Task 202 | ⬜ | 🎁 **core-protocol** · Match reference strictness for null credential fields and challenge parsing [D:2/B:4/U:4 → Eff:2.0] 🎯 |
+| Task 203 | ⬜ | 🎁 **core-protocol** · Answer 404/410 without settling when the resource is gone after a credential [D:3/B:5/U:4 → Eff:1.5] 🚀 |
 <!-- TASKS:END -->
 
 ---
@@ -96,7 +102,7 @@
 > 2 tasks complete (v0.1.0). Stripe SPT verification + integration tests against Stripe test API.
 
 <!-- TASKS:BEGIN phase=2 -->
-> 4 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-2-stripe-payment-method).
+> 5 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-2-stripe-payment-method).
 <!-- TASKS:END -->
 
 ---
@@ -122,7 +128,7 @@
 > 8 tasks complete (v0.2.0). Hash + transaction credential paths, fee payer co-signing, optimistic broadcast, dedup store, ConCacheStore, integration tests against Moderato testnet, ox/tempo cross-validation.
 
 <!-- TASKS:BEGIN phase=4 -->
-> 6 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-4-tempo-payment-method).
+> 8 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-4-tempo-payment-method).
 <!-- TASKS:END -->
 
 ---
@@ -173,7 +179,7 @@
 > Cross-SDK gap analysis (2026-04-04) identified missing protocol features in mppx and mpp-rs that our library lacks. These are small, independent modules — all `[P]` parallelizable.
 
 <!-- TASKS:BEGIN phase=9 -->
-> 44 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-9-protocol-utilities).
+> 45 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-9-protocol-utilities).
 <!-- TASKS:END -->
 
 ---
@@ -229,6 +235,8 @@
 | Task 108 | ✅ | 🎁 **client-sdk** · Enforce a client-side recipient allowlist in the built-in Tempo provider (primary and split recipients) [D:3/B:6/U:6 → Eff:2.0?] 🎯 |
 | Task 140 | ✅ | 🎁 **client-sdk** · Drop the x402 client resource-URL match so query-string and redirected offers stay payable (mppx #908 parity) [D:2/B:4/U:4 → Eff:2.0?] 🎯 |
 | Task 150 | ✅ | 🎁 **client-sdk** · Client Tempo charge guards: cap caller-supplied valid_before at challenge expiry and honour supportedModes (mpp-rs #470, #455) [D:3/B:4/U:3 → Eff:1.17?] 📋 |
+| Task 207 | ⬜ | 🎁 **client-sdk** · x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling [D:5/B:5/U:4 → Eff:0.9] ⚠️ |
+| Task 208 | ⬜ | 🎁 **client-sdk** · MPP.Challenge.same_payment?/2 for approve-then-refetch client flows [D:2/B:3/U:3 → Eff:1.5] 🚀 |
 <!-- TASKS:END -->
 
 ---

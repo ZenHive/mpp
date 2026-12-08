@@ -5081,6 +5081,175 @@ body = """MPP.Discovery.PaymentInfo accepts only "charge" and "session" as an of
 created_at = "2026-11-27"
 scored_at = "2026-11-27"
 
+[[task]]
+id = "197"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Port the three private hardening items from the 2026-12-09 upstream sweep"
+scores = { d = 5, b = 8, u = 7 }
+acceptance_criteria = ["Each of the three draft advisories filed on 2026-12-09 has its fix and a regression test that fails without it", "Mutation ledger refreshed where payment authorization changed", "The fixes ship in one release and the advisories are published the same day; docs/security-parity.md moves the items to the confirmed-parity table"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "Three draft security advisories (one medium, two low) from the 2026-12-09 reference-SDK sweep hold the detail: Security -> Advisories on ZenHive/mpp, state draft. Read them there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. One covers the payment-aware clients, two cover Tempo charge verification. Each names the upstream change to port and the lines in refs/mppx and refs/mpp-rs; read the current upstream code, not only the cited lines."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "198"
+phase = 9
+bundle = "utilities"
+status = "pending"
+title = "Emit RFC 9530 byte-sequence body digests and compare digests normalized"
+scores = { d = 3, b = 6, u = 6 }
+acceptance_criteria = ["MPP.BodyDigest.compute/1 returns sha-256=:<padded base64>:", "A challenge issued with a bare digest still verifies against a credential echoing the byte-sequence form and the reverse, in MPP.Verifier and in the x402 route binding", "Cross-validation test compares compute/1 output with mppx BodyDigest for the same bytes", "Moduledoc, README examples and Descripex examples show the new form"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1428 (dff8348) and mpp-rs #782 (26fb7e4) now issue the digest as an RFC 9530 byte sequence, sha-256=:<b64>:, and the core draft shows that form (refs/mpp-specs/specs/core/draft-httpauth-payment-01.md, digest examples). We still emit sha-256=<b64> (lib/mpp/body_digest.ex compute/1) while accepting every form in verify/2 (Task for mppx #1154 did that). Interop works today because all three accept both forms; we are the only one emitting the old one. Change compute/1, add a normalize/1, and compare normalized in Verifier.check_digest_match (currently exact string) and the x402 route binding, so in-flight challenges and mixed-version nodes with a bare route :digest are not rejected. Read refs/mppx/src/BodyDigest.ts, refs/mppx/src/internal/bodyDigest.ts and refs/mpp-rs/src/body_digest.rs at their current state for the accepted forms."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "199"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Per-request body digest route option"
+scores = { d = 6, b = 7, u = 6 }
+acceptance_criteria = ["A route with digest: true issues each challenge with the digest of that request's raw body and rejects a credential presented with a different body", "A request without a body gets no digest on such a route", "x402 on a digest challenge requires the route-bound extension even under resource binding, and a bodiless request is handled the same on the native and x402 paths of a static-digest route", "Tests cover Plug, MCP and JSON-RPC transports"]
+out_of_scope = ["Method-specific rules for digest challenges that Task 197 covers"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "Our :digest Plug option is a static string per route, so a digest route accepts exactly one body. mppx #1379 (3d1c254) added digest: true: the server hashes each request's body at issuance and requires the credential's challenge digest to match the body of the paid request (refs/mppx/src/server/Mppx.ts, digest route option). mpp-rs #797 (a4f52c5) refines it: a request without a body binds no digest (refs/mpp-rs/src/server/mod.rs). The x402 side requires extensions.mppx on a digest challenge (refs/mppx/src/x402/server/EvmCharge.ts). MPP.BodyReader already keeps the raw body. Depends on the RFC 9530 digest task for the emitted form. Read the current upstream code for the exact rules before designing the option."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "200"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Verify challenges with several secret keys for key rotation"
+scores = { d = 4, b = 7, u = 6 }
+acceptance_criteria = ["secret_key accepts a list; challenges are issued with the first key and verified against every key without stopping at the first match", "Every key is validated at init like the single key is today", "A challenge issued under the previous key verifies after rotation on Plug, MCP, JSON-RPC and WebSocket transports and in the pre-body binding check", "A challenge under an unlisted key is rejected"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "secret_key is one binary (lib/mpp/plug.ex, lib/mpp/verifier.ex, lib/mpp/challenge.ex), so rotating it invalidates every in-flight challenge, including ones already paid on-chain. mppx #1411 (c3c90b1, refs/mppx/src/Challenge.ts verify with several secrets) and mpp-rs #783 (a155d38, refs/mpp-rs/src/server/mpp.rs previous secret keys) accept current plus previous keys. Keep the constant-time comparison per key and do not short-circuit across keys."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "201"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Opt-in HTTPS-only mode for servers and clients"
+scores = { d = 3, b = 6, u = 5 }
+acceptance_criteria = ["With the option on, MPP.Plug answers a plain-HTTP request to a non-loopback host with 400 bad-request and no challenge; https scheme, first X-Forwarded-Proto value https, or a loopback host pass", "With the option on, MPP.Client.Req, MPP.Client.MCP and the WebSocket client transport refuse http: / ws: to a non-loopback host before a credential is created", "The option is explicit configuration, never an environment variable"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1412 (6419914, refs/mppx/src/internal/https.ts) and mpp-rs #784 (c66e6a3, refs/mpp-rs/src/https.rs) add a mode that refuses Payment over plain HTTP. We have none. Upstream reads an environment variable; per library-design.md ours is an explicit option. Read both references for the loopback and forwarded-proto rules."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "202"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Match reference strictness for null credential fields and challenge parsing"
+scores = { d = 2, b = 4, u = 4 }
+acceptance_criteria = ["A credential with source: null, or a null expires / digest / description / opaque echo, is rejected", "Headers.parse_challenge/1 skips leading non-Payment schemes like parse_challenges/1 does", "A description containing C0, DEL or C1 characters is refused when formatting a challenge", 'A fee_payer route configured with supported_modes ["push"] raises at init', "Authorization with several schemes has its stale Payment member removed when the challenge selects Payment-Authorization", "Tempo subscription in-flight activation and renewal answers carry Retry-After", "Tests pin the sponsored-swap calldata rejections and a voucher equal to the settled amount being rejected"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "Small differences found against mpp-rs #806 (ea4f73b), #811 (06f0217), #788 (bcddafb) and mppx #1408 / #1333. None changes what a valid exchange looks like. lib/mpp/credential.ex treats null as absent where both references reject it (refs/mppx/src/Credential.ts, refs/mpp-rs/src/protocol/core/challenge.rs); lib/mpp/headers.ex escapes control characters in description where mpp-rs refuses them (auth_params.rs) and returns :invalid_scheme for a leading non-Payment scheme in the single-challenge parser; lib/mpp/client/transport/http.ex delete_payment_scheme/2 inspects only the first scheme; mpp-rs refuses a sponsored push-only route at issuance (refs/mpp-rs/src/protocol/methods/tempo/mod.rs). The challenge id still binds the raw request string here while both references bind the JCS form of the decoded request; ours pins the request to canonical form, so leave that as is and note it in the test."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "203"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Answer 404/410 without settling when the resource is gone after a credential"
+scores = { d = 3, b = 5, u = 4 }
+acceptance_criteria = ["MPP.Plug offers a way to learn the resource is gone before the credential is consumed or settled, and then answers 404 or 410 without a challenge", "The README documents the plug ordering that achieves the same without the hook", "A test shows no dedup mark and no settlement for such a request"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mpp-specs #422 (5dbfa3e) adds a MUST (req-core-101, refs/mpp-specs/specs/core/draft-httpauth-payment-01.md): with a valid credential and a missing resource the server does not consume or settle and answers 404/410 without a challenge. MPP.Plug verifies and settles before the downstream handler runs and has no existence hook (lib/mpp/plug.ex). A host complies today only by resolving the resource in a plug mounted before MPP.Plug. Decide between documenting that ordering alone and an optional pre-settlement callback; read the spec text first."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "204"
+phase = 4
+bundle = "tempo"
+status = "pending"
+title = "Tempo charge: late hash grace, lost-response recovery and skipping unpayable offers"
+scores = { d = 6, b = 6, u = 5 }
+acceptance_criteria = ["An opt-in grace period (default 0) accepts a hash credential presented after challenge expiry when its transaction was included before expiry", "A settled credential resent after a lost response gets the stored receipt once per challenge, only for GET/HEAD or digest-bound challenges", "The client skips a Tempo offer it cannot pay (push-only, or splits it cannot build) and falls through to a payable offer instead of failing", "Live Moderato test for the grace path"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = 'Three payer-protection features both references have and we lack. Grace: mppx #1378 (7e3094a, credentialGraceMs in refs/mppx/src/tempo/server/Charge.ts) and mpp-rs #798 (7ce584a, refs/mpp-rs/src/protocol/methods/tempo/method/hash_credential.rs); our expiry is hard (lib/mpp/verifier.ex) and the _mppx_expiry_grace marker is only rejected as reserved, so a hash mined in time but presented late is lost money for the payer. Recovery: mppx #1380 (06446e3, refs/mppx/src/internal/PaymentReplay.ts); here a resent settled credential gets "already used". It needs a per-value expiry on the store. Offer skipping: mppx #1372 canHandleChallenge (refs/mppx/src/tempo/client/Charge.ts); our MultiProvider selects by method and intent only, and the client validates split recipients without building split transfers. Read the current upstream code; the cited commits were followed by fixes.'
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "205"
+phase = 4
+bundle = "tempo"
+status = "pending"
+title = "Per-value expiry on MPP.Tempo.Store.put"
+scores = { d = 2, b = 3, u = 3 }
+acceptance_criteria = ["An optional callback stores a value with a TTL; the dispatcher falls back to put/2 for stores without it", "The hosted-fill record is written with a TTL", "ConCacheStore implements it"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1401 (28198a1, refs/mppx/src/Store.ts PutOptions) and mpp-rs #795 (c7da057, refs/mpp-rs/src/store.rs put_with_ttl) add a per-value TTL to plain put. Ours has TTL on marks and on update/3 but not on put/2 (lib/mpp/tempo/store.ex). The one caller is the hosted-fill record in lib/mpp/methods/tempo.ex, bounded only by the global TTL of the default store; in a custom store an abandoned fill stays forever. Prerequisite for lost-response recovery."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "206"
+phase = 2
+bundle = "stripe"
+status = "pending"
+title = "Stripe charge: livemode in challenges, held SPT in the client, API version in sync"
+scores = { d = 3, b = 6, u = 5 }
+acceptance_criteria = ["method_config livemode is emitted as methodDetails.livemode when set and is part of the request binding", "The Stripe client provider refuses, before creating an SPT, a challenge whose livemode disagrees with its key's mode", "The client provider accepts :spt as a binary or a 1-arity function given the charge terms, exclusive with :secret_key / :payment_method, and refuses an empty result", "Server and client pin the same Stripe API version, verified against the Stripe test API in an integration test"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mpp-specs #429 (981eec3, refs/mpp-specs/specs/methods/stripe/draft-stripe-charge-00.md) adds optional methodDetails.livemode; mppx #1441 (b5f98ea) emits it and the client refuses a mismatch (refs/mppx/src/stripe/client/Charge.ts). Ours emits only networkId and paymentMethodTypes (lib/mpp/methods/stripe.ex challenge_method_details/1) and the client ignores the field; a cross-mode payment fails late at Stripe with a wasted SPT. mppx #1433 (bdd9fc2) lets the client pay with an SPT the caller already holds; ours always creates one (lib/mpp/client/providers/stripe.ex). Separately the server pins Stripe-Version 2026-02-25.preview while our client and mppx (refs/mppx/src/stripe/internal/constants.ts) use 2026-07-29.preview, against the comment that says to keep them in sync; confirm the newer version against the live test API before changing it."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "207"
+phase = 12
+bundle = "client-sdk"
+status = "pending"
+title = "x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling"
+scores = { d = 5, b = 5, u = 4 }
+acceptance_criteria = ["For an offer with extra.tempoSettlementBinding nonce-v1 the client signs the derived nonce and sends payload.tempoSettlementSalt; an offer it cannot bind is declined", "The server verifies the derived nonce against the salt and forwards the salt to the facilitator", "The derivation is cross-validated against mppx through QuickBEAM, since mpp-rs and the specs have no second reference", "The facilitator receives the route's advertised resource when the client sends none, without query string or fragment"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1432 (2f51065, refs/mppx/src/x402/internal/TempoSettlement.ts) binds the EIP-3009 nonce to the Tempo settlement recipient: a keccak over a domain string, chain id, extra.tempoSettlement and a salt, with the salt sent as payload.tempoSettlementSalt. We implement neither side: MPP.X402.Nonce has only :random and :extension_bound, the client signs an unbound nonce (lib/mpp/x402/exact.ex) and the server drops the salt (lib/mpp/x402/headers.ex parse_exact_payload), so both directions fail closed against the Tempo facilitator. There is only one reference for this wire format; take every constant from the current mppx source and pin it with a cross-validation test, not from this text. mppx #1392 (fbd88a7, refs/mppx/src/x402/server/EvmCharge.ts) also defaults the resource to the route's and strips query and fragment before it goes to the facilitator; ours forwards the client's value unchanged (lib/mpp/x402/plug.ex)."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
+[[task]]
+id = "208"
+phase = 12
+bundle = "client-sdk"
+status = "pending"
+title = "MPP.Challenge.same_payment?/2 for approve-then-refetch client flows"
+scores = { d = 2, b = 3, u = 3 }
+acceptance_criteria = ["same_payment?/2 ignores id, expires, reserved opaque keys and the Tempo session snapshot and compares everything else", "Vectors taken from the mppx tests"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1431 (0190109, refs/mppx/src/Challenge.ts isSamePayment) lets a client check that a refetched challenge asks for the payment a user already approved. We have no helper; the MCP client re-runs the spend check and approval hook on every re-challenge, so nothing is unsafe today. Use MPP.Challenge.Meta for the reserved keys."
+created_at = "2026-12-08"
+scored_at = "2026-12-08"
+
 [bundles.testnet-funding]
 phase = 1
 order = 9

@@ -1,21 +1,21 @@
 {
   "_doc": "Watermark for the /sdk-delta-watch skill (.claude/skills/sdk-delta-watch/SKILL.md; see CLAUDE.md \u00a7 Reference implementations). The skill runs `git log <last_seen>..HEAD` over each ref's critical paths, triages new commits for parity gaps vs our Elixir lib, routes each finding per the repo disclosure policy (private draft advisory for an unfixed security gap; rmap task only for non-security parity gaps), then advances last_seen to the new HEAD. Seeded 2026-06-24 at the HEADs whose deltas were already triaged by hand (mpp-rs #299 -> Task 65; mppx #577 -> Task 46), so the first run reports only genuinely newer commits.",
-  "checked_at": "2026-11-25",
+  "checked_at": "2026-12-09",
   "refs": {
     "mppx": {
       "url": "https://github.com/wevm/mppx.git",
       "branch": "main",
-      "last_seen": "abee0e5a04edb4fa4b3cfe1f5c7527a398f38434"
+      "last_seen": "6b47b74235b01103e9052ee13bfcce57c5741644"
     },
     "mpp-rs": {
       "url": "https://github.com/tempoxyz/mpp-rs.git",
       "branch": "main",
-      "last_seen": "14e06a6c24f49678c110c71e57834b3e8f616c83"
+      "last_seen": "b405d5e75dcd247c02cb44ab246047fabd319826"
     },
     "mpp-specs": {
       "url": "https://github.com/tempoxyz/mpp-specs.git",
       "branch": "main",
-      "last_seen": "aeaeb8378a38adcb5696f6de9d570c26c08d6197"
+      "last_seen": "79040523362718e3c864c9465b7725e985406e73"
     }
   },
   "critical_paths": {
