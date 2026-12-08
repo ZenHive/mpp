@@ -104,9 +104,9 @@ State the stack and the deciding criterion. A Hex publish as "distribution bet" 
 
 Evidence (2026-09 audit): 21 Hex packages with no external dependents; `onchain-stack` + `mpp` reimplement alloy/revm/viem and the official MPP SDKs; `bourse` (113k LOC) duplicates `ccxt`.
 
-## Never start the Phoenix server
+## Never start the dev server
 
-It is always already running on localhost:4000. Never `mix phx.server`; to verify behavior, ask the user to check the browser.
+The user runs each project's dev server (`mix phx.server` and equivalents). Never start it; to verify behavior, ask the user to check the browser.
 
 ## Tests
 
@@ -145,9 +145,9 @@ Reason to the fix by reading code; run once to confirm, not to discover. Treat a
 
 You have no telemetry or demand signal; the developer asking IS the demand signal. Don't gate requested work on "unproven demand", "wait until a Nth case", or "cheap to add later". A legitimate "wait" names an external blocker with an unblock path. Same for scores: "table-stakes" / "buyers expect" is not a reason — name a concrete one or score honestly low.
 
-## Git — commit / push / PR allowed by default
+## Git — commit locally, ask before GitHub
 
-Commit, push, open PRs without asking when the task calls for it; announce in one line. Only gate: **rewriting already-pushed history** (force-push, amend/rebase of shared commits) — confirm first.
+Commit locally without asking when the task calls for it; announce in one line. Before anything goes to GitHub (push, PR, issue, comment), ask the user once: go ahead, and should a review by a different harness run first — with your recommendation (yes/no) and a one-line reason. **Rewriting already-pushed history** (force-push, amend/rebase of shared commits) always needs explicit confirmation.
 
 The working tree is shared — stage path-scoped:
 - Never `git add -A` / `git add .` / `git commit -a`. Stage `git add <path>` or commit `git commit <path>`; check `git diff --cached --name-only` before every commit.
@@ -203,7 +203,7 @@ Skip for mainstream language/framework knowledge and anything in the codebase or
 
 ## No evasion — sit with the hard thing
 
-Hitting a wall and silently moving to easier work is the failure. Deferring, skipping, "out of scope", "you could manually…" need the user's approval. Blocked → name it: "blocked on X because Y. Options: A, B." Tempted to add a fallback or nil-guard for missing data → ask whether it should come from upstream; then report instead of working around it. Must move on → a tracked TODO, not a silent gap.
+Hitting a wall and silently moving to easier work is the failure. Dropping or deferring the core of what was asked needs the user's approval; anything peripheral follows § Surface the override and gets a tracked TODO. Blocked → name it: "blocked on X because Y. Options: A, B." Tempted to add a fallback or nil-guard for missing data → ask whether it should come from upstream; then report instead of working around it. Must move on → a tracked TODO, not a silent gap.
 
 <!-- @-import: ~/.claude/includes/elixir-security-adjudications.md -->
 # Elixir Security Adjudications (host-specific)
@@ -372,11 +372,12 @@ statement about what the libraries may assume. Our node is a privileged environm
 consumers of these open-source packages run Alchemy, Infura, or a pruned Geth. The design
 law for that is `node-portability.md` — read it before wrapping any RPC method.
 
-**Access from Mac:**
+**Access from this machine:**
 
-Reth binds JSON-RPC to `127.0.0.1` only — an SSH tunnel is the intended access path.
-A launchd agent (`com.efries.blockwatch-one-rpc`) holds it open permanently and
-restarts it after suspend or network loss, so **normally there is nothing to set up**.
+Reth binds JSON-RPC to `127.0.0.1` only, so an SSH tunnel is the intended access path.
+A systemd user service (`blockwatch-one-rpc.service`, enabled) holds it open permanently
+and restarts it 15 s after any exit (suspend, network loss), so **normally there is
+nothing to set up**.
 
 | Forwarded port | Serves |
 |---|---|
@@ -384,32 +385,35 @@ restarts it after suspend or network loss, so **normally there is nothing to set
 | `ws://localhost:8546` | JSON-RPC over WebSocket (`eth_subscribe`) |
 | `http://localhost:9002/metrics` | reth metrics |
 | `http://localhost:5054/metrics` | lighthouse metrics |
+| `http://localhost:4018` | harness dashboard (Tidewave, MCP) |
 
-**Tunnel control** (config lives in `~/.ssh/config` as `Host blockwatch-one-rpc`):
+**Tunnel control** (ssh config: `~/.ssh/config`, `Host blockwatch-one-rpc`; unit:
+`~/.config/systemd/user/blockwatch-one-rpc.service`):
 ```bash
-launchctl print gui/$(id -u)/com.efries.blockwatch-one-rpc   # status + pid
-launchctl kickstart -k gui/$(id -u)/com.efries.blockwatch-one-rpc  # force restart
-tail ~/Library/Logs/blockwatch-one-rpc.log                   # why it failed
-ssh -f blockwatch-one-rpc                                    # manual raise (only if the agent is stopped)
+systemctl --user status blockwatch-one-rpc             # status + pid
+systemctl --user restart blockwatch-one-rpc            # force restart
+journalctl --user -u blockwatch-one-rpc -n 50          # why it failed
+ssh -f blockwatch-one-rpc                              # manual raise (only if the service is stopped)
 ```
-The agent runs `ssh` with multiplexing forced off, so `ssh -O check/exit` does **not**
-see it — use `launchctl`. Both paths bind the same ports, so only one can be up at a time.
+The service runs `ssh -N` with multiplexing forced off, so `ssh -O check/exit` does **not**
+see it; use `systemctl --user`. Both paths bind the same ports, so only one can be up at a time.
 
-**Keys** (rotated 2026-08-01): the tunnel authenticates with `~/.ssh/id_ed25519_tunnel`,
-a forward-only key — the server pins it to the four ports above and denies it a shell.
-Interactive `ssh blockwatch-one` uses a Secure Enclave key held by Secretive and asks for
-Touch ID. Because `IdentitiesOnly` only offers agent keys that match a configured
-`IdentityFile`, the config pins `~/.ssh/id_secretive_blockwatch.pub`; drop that line and
-ssh silently falls back to another key instead of failing.
+**Keys:** the tunnel authenticates with `~/.ssh/id_ed25519_tunnel` (`IdentityAgent none`), a
+passphrase-less forward-only key: the server pins it to the forwarded ports and denies it a shell.
+Interactive `ssh blockwatch-one` (and `blockwatch-harness`) uses a key held by the
+1Password SSH agent (`IdentityAgent ~/.1password/agent.sock`). Because `IdentitiesOnly`
+only offers agent keys that match a configured `IdentityFile`, the config pins
+`~/.ssh/id_1password_blockwatch.pub`; drop that line and ssh silently falls back to another
+key instead of failing.
 
 **For integration tests:**
 ```bash
 ETHEREUM_API_URL=http://localhost:8545 mix test.json --quiet --include integration
 ```
 
-**If RPC connection fails (timeout, connection refused):** check the agent state and the
-log above — that is the whole diagnosis. Do NOT try to fix networking or rebind ports. If
-the agent is running and the node still doesn't answer, ask Tito to verify the node is up
+**If RPC connection fails (timeout, connection refused):** check the service state and the
+journal above — that is the whole diagnosis. Do NOT try to fix networking or rebind ports. If
+the service is running and the node still doesn't answer, ask Tito to verify the node is up
 on blockwatch-one.
 
 **Don't silently swap in a public provider to get the archive-dependent suites green** —
