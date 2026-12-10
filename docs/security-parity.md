@@ -233,6 +233,13 @@ open-items note below).
 | mppx #1455 (commit 3ad7bff) / #1456 (commit 0db3162) / mpp-rs #776 (commit 116ee04) / #815 (commit 35a8214) Zone payments | Zone withdrawal fees and recovery in client budgets | Not applicable: no Zone client (server-side Zone is Task 181); the client budget already commits on an unknown outcome — `client/spend.ex` |
 | mppx #1364 / #1362 / #1363 / #1420 / #1438 / #1439 / #1440 / #1453 / #1409 / #1367 / #1368 / #1369 / #1360, mpp-rs #792 / #759 / #760 identity, proxy and CLI | Identity proofs (TAP, HTTP message signatures, Link, SIWX), proxy header stripping, CLI key handling | Not applicable: no identity extension, proxy or wallet CLI here |
 | mppx #1391 (commit 8b68a38) / #1398 (commit a81113a) / mpp-rs #813 (commit f1e8066) retry challenge rebuild, composed x402 digests, WebSocket connector | Per-request request hooks, composed handlers, a header-sending WS connector | Not applicable: requests are built once at init and every failure issues fresh challenges; one `:x402` config per plug with one digest, a conflicting one raises at init; the WS client is frame-level and selection drops `q=0` — `plug.ex`, `x402/plug.ex`, `client/selection_policy.ex` |
+| mpp-rs #801 (commit b654441) simulate unsponsored transaction credentials | A transaction that would revert broadcast by the server | Every transaction credential is simulated before broadcast (`eth_simulateV1`, final-envelope `eth_call` fallback) and fails closed on RPC errors; the settled receipt status and transfer are checked afterwards — `methods/tempo.ex`; tested in `test/mpp/methods/tempo_test.exs` |
+| mpp-rs #831 (commit 596ecc8) settlement policy bound to the route | A credential issued for a fee-sponsored route, or other `supportedModes`, presented to a route with another policy | The echoed request must equal the route's request byte for byte, `methodDetails.feePayer` and `supportedModes` included, before the method runs; sponsorship is read from the route's own config — `verifier.ex`, `methods/tempo.ex` |
+| mppx #1482 (commit 8f95da4) / mpp-rs #833 (commit 46acc51) RPC URL in payment errors | An RPC URL holding an API key shown in an error | No Zone client; server-side, a method failure that is not a typed problem is logged and answered with a constant detail — `verifier.ex`, `methods/tempo.ex` |
+| mppx #1472 (commit 143fbff) session close supervision and atomic stores | Charges accepted around a close; a store without atomic updates | No close supervisor or scheduled settlement; `MPP.Session.Store.update/3` is a mandatory atomic callback and every balance change goes through it — `session/store.ex`, `session/ets_store.ex` |
+| mppx #1475 (commit ba336c1) / mpp-rs #826 (commit b5217ca) session client amounts from confirmed state | A session client planning from server-reported deposits | Not applicable: no session client |
+| mpp-rs #829 (commit 04608e6) Zone withdrawal fees in spending limits | A Zone fee outside the caller's limit | Not applicable: no Zone client |
+| mppx #1468 (commit 96c53f0) / #1473 (commit de7cb90) / #1474 (commit e5028fb) / #1478 (commit f70a48d) CLI and identity requests | CLI payment summaries and retries, identity issuer requests | Not applicable: no payment CLI and no identity extension |
 
 ## 📋 Tracked as roadmap work (parity pending)
 
@@ -252,13 +259,16 @@ open-items note below).
 | Stripe `livemode` and held SPT (mpp-specs #429, mppx #1441, #1433) | 📋 Task 206 |
 | x402 Tempo facilitator recipient binding and resource handling (mppx #1432, #1392) | 📋 Task 207 |
 | `Challenge.isSamePayment` (mppx #1431) | 📋 Task 208 |
+| Proofs from pre-authorized access keys (mppx #1465) | 📋 Task 210 |
+| Any replayed PaymentIntent reported as a replayed credential (mpp-rs #825) | 📋 Task 211 |
+| No payment for a request whose body cannot be sent again (mppx #1484) | 📋 Task 212 |
 | Session integrity parity for published upstream advisories | 📋 **Task 50** (done) built the session machinery; residual hardening is tracked as counted open items, never enumerated here |
 
 ---
 
 ## Open hardening items
 
-**3 open items** as of 2026-12-09, from the 2026-12-09 upstream sweep (one medium, two low), each held as a private draft advisory and scheduled as Task 197.
+**5 open items** as of 2026-12-11 (one medium, four low), each held as a private draft advisory: three from the 2026-12-09 upstream sweep, scheduled as Task 197, and two from the 2026-12-11 sweep, scheduled as Task 209.
 
 Previously resolved items: the low draft advisory from the 2026-11-25 upstream sweep shipped in 0.24.0 and was published the same day (`GHSA-4gjv-hw6c-9pxh`: per-issuance challenge nonce, mppx #1273 / mpp-rs #718 — `MPP.Challenge.Meta`, `require_challenge_nonce/2` in `tempo.ex`).
 

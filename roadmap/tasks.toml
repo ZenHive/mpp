@@ -5250,6 +5250,64 @@ body = "mppx #1431 (0190109, refs/mppx/src/Challenge.ts isSamePayment) lets a cl
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
 
+[[task]]
+id = "209"
+phase = 1
+bundle = "core-protocol"
+status = "pending"
+title = "Port the private hardening items from the 2026-12-11 upstream sweep"
+scores = { d = 6, b = 7, u = 6 }
+acceptance_criteria = ["Each of the two draft advisories filed on 2026-12-11 has its fix and a regression test that fails without it", "The addendum dated 2026-12-11 on the medium client advisory from Task 197 is fixed together with that advisory", "On-chain reads the fixes add are pinned by an :integration test against Moderato, and every wire constant is cited from both reference SDKs", "The fixes ship in one release and the advisories are published the same day; docs/security-parity.md moves the items to the confirmed-parity table"]
+out_of_scope = ["Publishing the advisories before the patched release"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "Two draft security advisories (both low) from the 2026-12-11 reference-SDK sweep hold the detail: Security -> Advisories on ZenHive/mpp, state draft. Read them there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. One covers Tempo signature verification (charge and session), one covers session credentials. The medium client advisory from Task 197 also got an addendum on the same date; do it with Task 197 or here, once. Each advisory names the upstream commits to read; read the reference SDKs at their current head rather than at the cited commit. Blast radius: payment authorization and session state, so focused tests plus the mutation campaign where authorization dispatch changes."
+created_at = "2026-12-10"
+scored_at = "2026-12-10"
+
+[[task]]
+id = "210"
+phase = 4
+bundle = "tempo"
+status = "pending"
+title = "Tempo proof credentials: verify proofs from pre-authorized access keys"
+scores = { d = 5, b = 4, u = 4 }
+acceptance_criteria = ["A zero-amount proof signed by an access key the chain has not registered yet verifies when the bundled key authorization is signed by the account's root key for this chain and is unexpired and unrevoked", "A bundled authorization for another chain, another account, expired or revoked is rejected with the existing mismatch detail", "The signature layout is cross-validated against ox/tempo and mpp-rs, and one :integration test proves a real pre-authorized key on Moderato", "Registered access keys keep verifying through AccessKey.fetch_active/3"]
+out_of_scope = ["Anything Task 209 covers"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1465 (4235c20, refs/mppx/src/tempo/server/Charge.ts, mode allowAccessKey) verifies a TIP-1165 pre-authorized signature on zero-amount proof credentials. Ours rejects such a proof: lib/mpp/methods/tempo.ex verify_proof_access_key_authorization/5 ends in AccessKey.fetch_active/3, which needs the key on chain, and ProofSignature.decode handles prefixes 1 to 4 only. Nothing is accepted that should not be, we only refuse a valid client. Reuse MPP.Methods.Tempo.KeyAuthorization for the bundled authorization. Read the current mppx and mpp-rs sources for the layout; do not take byte offsets from memory."
+created_at = "2026-12-10"
+scored_at = "2026-12-10"
+
+[[task]]
+id = "211"
+phase = 2
+bundle = "stripe"
+status = "pending"
+title = "Stripe charge: report any replayed PaymentIntent as a replayed credential"
+scores = { d = 2, b = 3, u = 4 }
+acceptance_criteria = ["Idempotent-Replayed: true on a 2xx create is checked before the PaymentIntent status, whatever the status", "The problem type matches what mppx and mpp-rs return for a replayed credential; the decision is cited from both", "Tests cover replayed processing and requires_action PaymentIntents, and a Stripe test-API :integration test pins the header on a real replayed create"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mpp-rs #825 (b9c84dd, refs/mpp-rs/src/protocol/methods/stripe/method.rs) follows mppx (refs/mppx/src/stripe/server/Charge.ts, pi.replayed checked before status): a replayed PaymentIntent is a replayed credential whatever its status. Ours treats the header as a replay only for status succeeded (lib/mpp/methods/stripe.ex, idempotent_replayed?/1 next to the succeeded match) and answers :invalid_challenge; a replayed processing or requires_action PaymentIntent falls through to a status error. Nothing replayed is accepted either way, only the error class differs."
+created_at = "2026-12-10"
+scored_at = "2026-12-10"
+
+[[task]]
+id = "212"
+phase = 10
+bundle = "client-sdk"
+status = "pending"
+title = "MPP.Client.Req: return the 402 unpaid when the request body cannot be sent again"
+scores = { d = 3, b = 5, u = 5 }
+acceptance_criteria = ["A request whose body is not a binary or iodata is not paid unless the caller opts in that the body can be enumerated again; the 402 is returned as is", "Binary, iodata and form/json bodies are paid and retried as today", "A test with a single-use stream body proves no provider call happens", "The MPP.Client.Spend moduledoc states that network fees paid in the charged asset are not counted against the limits"]
+assignee = "codex"
+model = "gpt-6-astra"
+body = "mppx #1484 (7af7c5b, refs/mppx/src/client/internal/Fetch.ts isSingleUseBody) returns a 402 unpaid when the first request already consumed a body that can be read only once, because the paid retry could not send it again. MPP.Client.Req never looks at request.body and re-runs the same struct for the paid retry (lib/mpp/client/req.ex pay_and_retry/4), so a single-use Enumerable would be paid for and then sent empty or partial. Elixir cannot tell a re-enumerable stream from a single-use one, hence the opt-in instead of detection. Second item, docs only: mpp-rs #829 counts Zone withdrawal fees in limits and documents that network fees are not counted; we have no Zone client, and unsponsored Tempo charges pay gas in the charge currency (lib/mpp/client/providers/tempo.ex fee_token) outside the Spend check, which the moduledoc should say."
+created_at = "2026-12-10"
+scored_at = "2026-12-10"
+
 [bundles.testnet-funding]
 phase = 1
 order = 9

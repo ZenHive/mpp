@@ -93,6 +93,7 @@
 | Task 201 | ⬜ | 🎁 **core-protocol** · Opt-in HTTPS-only mode for servers and clients [D:3/B:6/U:5 → Eff:1.83] 🚀 |
 | Task 202 | ⬜ | 🎁 **core-protocol** · Match reference strictness for null credential fields and challenge parsing [D:2/B:4/U:4 → Eff:2.0] 🎯 |
 | Task 203 | ⬜ | 🎁 **core-protocol** · Answer 404/410 without settling when the resource is gone after a credential [D:3/B:5/U:4 → Eff:1.5] 🚀 |
+| Task 209 | ⬜ | 🎁 **core-protocol** · Port the private hardening items from the 2026-12-11 upstream sweep [D:6/B:7/U:6 → Eff:1.08] 📋 |
 <!-- TASKS:END -->
 
 ---
@@ -102,7 +103,7 @@
 > 2 tasks complete (v0.1.0). Stripe SPT verification + integration tests against Stripe test API.
 
 <!-- TASKS:BEGIN phase=2 -->
-> 5 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-2-stripe-payment-method).
+> 6 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-2-stripe-payment-method).
 <!-- TASKS:END -->
 
 ---
@@ -128,7 +129,7 @@
 > 8 tasks complete (v0.2.0). Hash + transaction credential paths, fee payer co-signing, optimistic broadcast, dedup store, ConCacheStore, integration tests against Moderato testnet, ox/tempo cross-validation.
 
 <!-- TASKS:BEGIN phase=4 -->
-> 8 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-4-tempo-payment-method).
+> 9 tasks. See [CHANGELOG.md](CHANGELOG.md#phase-4-tempo-payment-method).
 <!-- TASKS:END -->
 
 ---
@@ -203,6 +204,7 @@
 | Task 112 | ✅ | 🎁 **session** · 🔒 Bind Tempo subscription key authorizations to the issuing challenge and accept the ox witness / admin / account tuple fields (mppx #882) [D:5/B:8/U:8 → Eff:1.6?] 🚀 |
 | Task 113 | ✅ | 🎁 **tempo** · Isolate ConCache invalid-update assertions from expiry timing [D:2/B:3/U:3 → Eff:1.5?] 🚀 |
 | Task 148 | ✅ | 🎁 **session** · Session parity: receipt fields, pre-broadcast open validation, and a property suite for channel invariants (mpp-rs #495, #494, #550) [D:4/B:5/U:5 → Eff:1.25?] 📋 |
+| Task 212 | ⬜ | 🎁 **client-sdk** · MPP.Client.Req: return the 402 unpaid when the request body cannot be sent again [D:3/B:5/U:5 → Eff:1.67] 🚀 |
 <!-- TASKS:END -->
 
 ---
