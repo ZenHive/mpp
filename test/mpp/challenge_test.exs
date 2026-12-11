@@ -132,6 +132,118 @@ defmodule MPP.ChallengeTest do
     end
   end
 
+  describe "same_payment?/2" do
+    # Charge vectors from refs/mppx/src/Challenge.test.ts, describe('isSamePayment').
+    setup do
+      request = %{"amount" => "1000", "currency" => "0x20c0000000000000000000000000000000000001"}
+
+      approved = %Challenge{
+        id: "ch_1",
+        realm: "api.example.com",
+        method: "tempo",
+        intent: "charge",
+        request: encode_json(request),
+        expires: "2026-12-02T23:00:00.000Z",
+        opaque: encode_json(%{"order" => "one", "_mpp_nonce" => "a"})
+      }
+
+      %{approved: approved, request: request}
+    end
+
+    test "matches reissued challenges as received over HTTP", %{approved: approved} do
+      assert {:ok, received} = MPP.Headers.parse_challenge(MPP.Headers.format_challenge(approved))
+
+      for key <- ~w(_mpp_nonce _mppx_nonce _mppx_identity _mppx_expiry_grace) do
+        fresh = %{
+          approved
+          | id: "ch_2",
+            expires: "2026-12-02T23:05:00.000Z",
+            opaque: encode_json(%{"order" => "one", key => "b"})
+        }
+
+        assert {:ok, next} = MPP.Headers.parse_challenge(MPP.Headers.format_challenge(fresh))
+        assert Challenge.same_payment?(received, next), key
+      end
+    end
+
+    test "detects a change to any payment term", %{approved: approved, request: request} do
+      for {field, value} <- [
+            request: encode_json(%{request | "amount" => "2000"}),
+            realm: "other.example.com",
+            method: "stripe",
+            intent: "session",
+            description: "Something else",
+            digest: "sha-256=:YWJj:",
+            header: "Payment-Authorization",
+            opaque: encode_json(%{"order" => "two", "_mpp_nonce" => "a"}),
+            opaque: encode_json(%{"order" => "one", "_mppx_scope" => "GET /other"})
+          ] do
+        refute Challenge.same_payment?(approved, Map.replace!(approved, field, value)), inspect(field)
+      end
+    end
+
+    test "compares request objects by content and preserves array order", %{approved: base} do
+      approved = %{base | request: Base.url_encode64(~s({"a":[1,2],"b":3}), padding: false)}
+      next = %{base | request: Base.url_encode64(~s({ "b": 3, "a": [1, 2] }), padding: false)}
+      assert Challenge.same_payment?(approved, next)
+      refute Challenge.same_payment?(approved, %{next | request: encode_json(%{"a" => [2, 1], "b" => 3})})
+    end
+
+    test "treats empty stable metadata as absent and preserves non-object opaque bytes", %{approved: base} do
+      for metadata <- [%{}, %{"_mpp_nonce" => "a"}] do
+        assert Challenge.same_payment?(%{base | opaque: nil}, %{base | opaque: encode_json(metadata)})
+      end
+
+      for raw <- ["[1]", "null", "raw text"] do
+        approved = %{base | opaque: Base.url_encode64(raw, padding: false)}
+        assert Challenge.same_payment?(approved, approved)
+        refute Challenge.same_payment?(approved, %{base | opaque: Base.url_encode64(raw <> " ", padding: false)})
+      end
+    end
+
+    test "compares advertised headers by spelling and recognizes implicit Authorization", %{approved: base} do
+      assert Challenge.same_payment?(base, %{base | header: "authorization"})
+      refute Challenge.same_payment?(%{base | header: "Payment-Authorization"}, %{base | header: "payment-authorization"})
+    end
+
+    test "excludes just the Tempo session snapshot and drops empty methodDetails", %{approved: base} do
+      session = %{base | intent: "session", request: encode_json(%{})}
+      snapshot = %{"sessionSnapshot" => %{"spent" => "1"}}
+      next = %{session | request: encode_json(%{"methodDetails" => snapshot})}
+      assert Challenge.same_payment?(session, next)
+      assert Challenge.same_payment?(next, %{session | request: encode_json(%{"methodDetails" => %{}})})
+      advanced = put_in(snapshot["sessionSnapshot"]["spent"], "2")
+      assert Challenge.same_payment?(next, %{session | request: encode_json(%{"methodDetails" => advanced})})
+
+      scoped = %{session | request: encode_json(%{"methodDetails" => %{"chainId" => 1}})}
+      with_snapshot = %{session | request: encode_json(%{"methodDetails" => Map.put(snapshot, "chainId", 1)})}
+      assert Challenge.same_payment?(scoped, with_snapshot)
+      refute Challenge.same_payment?(next, with_snapshot)
+      refute Challenge.same_payment?(next, %{session | request: encode_json(snapshot)})
+
+      for {method, intent} <- [{"tempo", "charge"}, {"xrpl", "session"}] do
+        refute Challenge.same_payment?(%{session | method: method, intent: intent}, %{
+                 next
+                 | method: method,
+                   intent: intent
+               })
+      end
+    end
+
+    test "rejects unreadable requests and unpayable challenges", %{approved: base} do
+      for invalid <- [
+            %{base | request: "!"},
+            %{base | request: encode_json([])},
+            %{base | legacy_unicode_escape: true},
+            %{base | header: "Cookie"}
+          ] do
+        refute Challenge.same_payment?(invalid, invalid)
+      end
+    end
+  end
+
+  defp encode_json(value), do: value |> Jason.encode!() |> Base.url_encode64(padding: false)
+
   describe "validate_secret_key!/1" do
     test "create/2 refuses a secret key shorter than 32 bytes" do
       for key <- ["", "short", String.duplicate("k", 31)] do

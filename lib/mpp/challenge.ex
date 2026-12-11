@@ -51,6 +51,7 @@ defmodule MPP.Challenge do
   use Descripex, namespace: "/protocol"
 
   alias MPP.Challenge.Meta
+  alias MPP.Codec
 
   @type t :: %__MODULE__{
           id: String.t() | nil,
@@ -126,6 +127,53 @@ defmodule MPP.Challenge do
 
   defp put_nonce(params, true), do: Keyword.put(params, :opaque, Meta.with_nonce(params[:opaque]))
   defp put_nonce(params, _nonce?), do: params
+
+  api(:same_payment?, "Check whether a refetched challenge asks for the payment the payer approved.",
+    params: [
+      approved: [kind: :value, description: "Challenge the payer approved"],
+      next: [kind: :value, description: "Fresh challenge to compare with the approval"]
+    ],
+    returns: %{type: :boolean, description: "true when both challenges have the same payment terms"}
+  )
+
+  @doc """
+  Compares the payment terms of an approved challenge and a fresh challenge.
+
+  Ignores the challenge ID, expiry, issuance-only opaque metadata and, for Tempo
+  sessions, the request's `methodDetails.sessionSnapshot`. The advertised header,
+  route scope and application metadata are part of the comparison. Returns false
+  for an unreadable request or a challenge that `payable?/1` rejects.
+  """
+  @spec same_payment?(t(), t()) :: boolean()
+  def same_payment?(%__MODULE__{} = approved, %__MODULE__{} = next) do
+    with true <- payable?(approved) and payable?(next),
+         {:ok, approved_request} <- decode_request(approved.request),
+         {:ok, next_request} <- decode_request(next.request) do
+      payment_terms(approved, approved_request) == payment_terms(next, next_request)
+    else
+      _ -> false
+    end
+  end
+
+  defp payment_terms(challenge, request) do
+    {challenge.realm, challenge.method, challenge.intent, challenge.description, challenge.digest,
+     advertised_header(challenge.header), payment_request(challenge, request), payment_opaque(challenge.opaque)}
+  end
+
+  defp payment_request(%{method: "tempo", intent: "session"}, %{"methodDetails" => %{} = details} = request) do
+    stable = Map.delete(details, "sessionSnapshot")
+    if map_size(stable) == 0, do: Map.delete(request, "methodDetails"), else: Map.put(request, "methodDetails", stable)
+  end
+
+  defp payment_request(_challenge, request), do: request
+
+  defp payment_opaque(opaque) do
+    case Meta.route_form(opaque) do
+      nil -> nil
+      {:json, %{} = stable} -> stable
+      _ -> opaque
+    end
+  end
 
   api(
     :verify,
@@ -296,17 +344,21 @@ defmodule MPP.Challenge do
   # `serde_json::from_slice`; mppx via `PaymentRequest.deserialize` + `z.record`,
   # which requires an object). The raw base64url string stays on the struct so the
   # HMAC binds the wire bytes — this only checks the shape, discarding the decode.
-  defp validate_request(request) when is_binary(request) do
-    with {:ok, json} <- Base.url_decode64(request, padding: false),
-         {:ok, decoded} <- Jason.decode(json),
-         true <- is_map(decoded) do
-      :ok
-    else
+  defp validate_request(request) do
+    case decode_request(request) do
+      {:ok, _object} -> :ok
+      error -> error
+    end
+  end
+
+  defp decode_request(request) when is_binary(request) do
+    case Codec.decode_base64_json(request) do
+      {:ok, %{} = object} -> {:ok, object}
       _ -> {:error, :invalid_request}
     end
   end
 
-  defp validate_request(_request), do: {:error, :invalid_request}
+  defp decode_request(_request), do: {:error, :invalid_request}
 
   # Any non-empty intent without `|`, so a custom one such as "payment plan"
   # parses (mppx `intent: z.string()`, refs/mppx/src/Challenge.ts:76; mpp-rs
