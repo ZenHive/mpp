@@ -11,11 +11,11 @@
 > **Philosophy reminder:** This is a library, not an app. Explicit credentials, no global config, no ENV fallback. Per-route pricing via Plug opts. Stateless HMAC-bound challenges.
 
 <!-- FOCUS:BEGIN -->
-**Focus phase:** 12 — Client SDK (11 of 13 done · 0 in progress)
+**Focus phase:** 12 — Client SDK (12 of 13 done · 0 in progress)
 
-**Last shipped:** Task 207 — x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling on 2026-12-11
+**Last shipped:** Task 207 — x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling, Task 208 — MPP.Challenge.same_payment?/2 for approve-then-refetch client flows on 2026-12-11
 
-**Up next:** Task 208 — MPP.Challenge.same_payment?/2 for approve-then-refetch client flows [D:2/B:3/U:3 → Eff:1.5] 🚀
+**Up next:** Task 157 — Expose the verified payer on payment success [D:2/B:5/U:3 → Eff:2.0] 🎯
 <!-- FOCUS:END -->
 
 ---
@@ -238,7 +238,7 @@
 | Task 140 | ✅ | 🎁 **client-sdk** · Drop the x402 client resource-URL match so query-string and redirected offers stay payable (mppx #908 parity) [D:2/B:4/U:4 → Eff:2.0?] 🎯 |
 | Task 150 | ✅ | 🎁 **client-sdk** · Client Tempo charge guards: cap caller-supplied valid_before at challenge expiry and honour supportedModes (mpp-rs #470, #455) [D:3/B:4/U:3 → Eff:1.17?] 📋 |
 | Task 207 | ✅ | 🎁 **client-sdk** · x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling [D:5/B:5/U:4 → Eff:0.9] ⚠️ |
-| Task 208 | ⬜ | 🎁 **client-sdk** · MPP.Challenge.same_payment?/2 for approve-then-refetch client flows [D:2/B:3/U:3 → Eff:1.5] 🚀 |
+| Task 208 | ✅ | 🎁 **client-sdk** · MPP.Challenge.same_payment?/2 for approve-then-refetch client flows [D:2/B:3/U:3 → Eff:1.5] 🚀 |
 <!-- TASKS:END -->
 
 ---

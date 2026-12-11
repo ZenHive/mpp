@@ -8490,7 +8490,7 @@
       "id": "208",
       "phase": 12,
       "bundle": "client-sdk",
-      "status": "pending",
+      "status": "done",
       "title": "MPP.Challenge.same_payment?/2 for approve-then-refetch client flows",
       "scores": {
         "d": 2,
@@ -8508,9 +8508,16 @@
         "same_payment?/2 ignores id, expires, reserved opaque keys and the Tempo session snapshot and compares everything else",
         "Vectors taken from the mppx tests"
       ],
+      "shipped_in": "3c4aa56476aa8ede04fa432a3938ba6523e0ce71",
       "body": "mppx #1431 (0190109, refs/mppx/src/Challenge.ts isSamePayment) lets a client check that a refetched challenge asks for the payment a user already approved. We have no helper; the MCP client re-runs the spend check and approval hook on every re-challenge, so nothing is unsafe today. Use MPP.Challenge.Meta for the reserved keys.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Added MPP.Challenge.same_payment?/2 comparing payment terms while ignoring id, expires, reserved issuance opaque keys via MPP.Challenge.Meta, and Tempo session snapshot; pinned with vectors from refs/mppx",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "format, compile --warnings-as-errors, 111/111 focused Challenge tests, Claude review APPROVE",
       "cross_repo": []
     },
     {
