@@ -27,6 +27,7 @@ defmodule MPP.Methods.Stripe do
     * `"stripe_secret_key"` — (required) Stripe secret key for PaymentIntent creation
     * `"network_id"` — (required) Stripe Business Network profile ID
     * `"payment_method_types"` — (optional) accepted payment methods, defaults to `["card"]`
+    * `"livemode"` — (optional) boolean indicating whether the profile accepts live payments
     * `"connect"` — (optional) server-side Stripe Connect settlement policy (see below)
     * `"realm"` — (optional, injected by Plug) server realm for analytics metadata
 
@@ -96,7 +97,7 @@ defmodule MPP.Methods.Stripe do
   # Stripe API version with `.preview` suffix — required for
   # `shared_payment_granted_token` (SPTs are in private preview). Keep in sync
   # with mppx's `stripePreviewVersion` (refs/mppx/src/stripe/internal/constants.ts).
-  @stripe_preview_version "2026-02-25.preview"
+  @stripe_preview_version "2026-07-29.preview"
 
   @required_config_keys ~w(stripe_secret_key network_id)
 
@@ -133,6 +134,10 @@ defmodule MPP.Methods.Stripe do
     if missing != [] do
       raise ArgumentError,
             "MPP.Methods.Stripe requires these keys in method_config: #{Enum.join(missing, ", ")}"
+    end
+
+    if Map.has_key?(config, "livemode") and not is_boolean(config["livemode"]) do
+      raise ArgumentError, "MPP.Methods.Stripe requires livemode to be a boolean"
     end
 
     :ok
@@ -173,16 +178,17 @@ defmodule MPP.Methods.Stripe do
 
   api(
     :challenge_method_details,
-    "Return Stripe-specific fields (`networkId`, `paymentMethodTypes`) for the 402 challenge.",
+    "Return the Stripe network, payment method types and optional livemode for the 402 challenge.",
     params: [
       charge: [
         kind: :value,
-        description: "Charge struct with method_details containing `network_id` and optionally `payment_method_types`"
+        description:
+          "Charge struct with method_details containing `network_id` and optional `payment_method_types` and `livemode`"
       ]
     ],
     returns: %{
       type: :map_or_nil,
-      description: "Map with `networkId` and `paymentMethodTypes` keys, or `nil` if no `network_id` configured"
+      description: "Map with `networkId`, `paymentMethodTypes` and optional `livemode`, or `nil` without a network ID"
     }
   )
 
@@ -201,7 +207,7 @@ defmodule MPP.Methods.Stripe do
 
       network_id ->
         types = config["payment_method_types"] || ["card"]
-        %{"networkId" => network_id, "paymentMethodTypes" => types}
+        Map.merge(%{"networkId" => network_id, "paymentMethodTypes" => types}, Map.take(config, ["livemode"]))
     end
   end
 

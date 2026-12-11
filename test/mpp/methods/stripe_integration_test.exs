@@ -62,6 +62,7 @@ defmodule MPP.Methods.StripeIntegrationTest do
       conn_402 = request_challenge_conn(config)
       [challenge_header] = Plug.Conn.get_resp_header(conn_402, "www-authenticate")
       {:ok, challenge} = Headers.parse_challenge(challenge_header)
+      assert challenge_request(challenge)["methodDetails"]["livemode"] == false
 
       provider =
         MultiProvider.new([
@@ -94,11 +95,11 @@ defmodule MPP.Methods.StripeIntegrationTest do
         payment_method: "pm_missing_mpp_provider_integration"
       }
 
-      assert {:error, {:stripe_api_error, status, %{"error" => %{"message" => message}}}} =
+      assert {:error, {:stripe_api_error, status, %{"error" => %{"message" => message, "code" => "resource_missing"}}}} =
                StripeProvider.pay(challenge, provider_config)
 
       assert status in 400..499
-      assert is_binary(message) and message != ""
+      assert message =~ provider_config.payment_method
     end
 
     test "happy path: 402 → SPT creation → credential → receipt", %{
@@ -774,7 +775,7 @@ defmodule MPP.Methods.StripeIntegrationTest do
           method: Stripe,
           amount: @amount,
           currency: @currency,
-          method_config: %{"stripe_secret_key" => stripe_secret_key, "network_id" => "internal"}
+          method_config: %{"stripe_secret_key" => stripe_secret_key, "network_id" => "internal", "livemode" => false}
         ],
         opts
       )

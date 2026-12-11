@@ -569,7 +569,7 @@ defmodule MPP.Methods.StripeTest do
 
       # The SPT preview version pin is sent on every PaymentIntent request,
       # Connect or not (mppx stripePreviewVersion).
-      assert {_, "2026-02-25.preview"} = List.keyfind(headers, "stripe-version", 0)
+      assert {_, "2026-07-29.preview"} = List.keyfind(headers, "stripe-version", 0)
     end
 
     test "rejects application_fee_amount exceeding the payment amount", %{charge: charge} do
@@ -703,7 +703,7 @@ defmodule MPP.Methods.StripeTest do
 
       # SPT preview version pin — mppx stripePreviewVersion
       # (refs/mppx/src/stripe/internal/constants.ts).
-      assert {_, "2026-02-25.preview"} = List.keyfind(headers, "stripe-version", 0)
+      assert {_, "2026-07-29.preview"} = List.keyfind(headers, "stripe-version", 0)
 
       # Base PaymentIntent params remain intact alongside settlement.
       assert params["amount"] == "5000"
@@ -2819,6 +2819,18 @@ defmodule MPP.Methods.StripeTest do
   end
 
   describe "validate_config!/1" do
+    test "requires a boolean when livemode is configured" do
+      for invalid <- ["false", 0, nil] do
+        assert_raise ArgumentError, ~r/livemode/, fn ->
+          Stripe.validate_config!(%{
+            "stripe_secret_key" => @stripe_secret_key,
+            "network_id" => @network_id,
+            "livemode" => invalid
+          })
+        end
+      end
+    end
+
     test "accepts config with all required keys" do
       config = %{"stripe_secret_key" => "sk_test_...", "network_id" => "profile_..."}
       assert :ok = Stripe.validate_config!(config)
@@ -2844,6 +2856,37 @@ defmodule MPP.Methods.StripeTest do
   end
 
   describe "challenge_method_details/1" do
+    test "binds the configured livemode to the route's charge request" do
+      [test_config, live_config] =
+        Enum.map([false, true], fn mode ->
+          config =
+            PaymentPlug.init(
+              secret_key: @hmac_secret,
+              realm: @realm,
+              method: Stripe,
+              amount: "5000",
+              currency: "usd",
+              method_config: %{
+                "stripe_secret_key" => @stripe_secret_key,
+                "network_id" => @network_id,
+                "livemode" => mode,
+                "req_options" => [plug: {Req.Test, Stripe}]
+              }
+            )
+
+          conn = PaymentPlug.call(Plug.Test.conn(:get, "/api/data"), config)
+          [header] = Plug.Conn.get_resp_header(conn, "www-authenticate")
+          assert {:ok, challenge} = Headers.parse_challenge(header)
+          assert {:ok, %{"methodDetails" => %{"livemode" => ^mode}}} = decode_challenge_request(challenge)
+          config
+        end)
+
+      Req.Test.stub(Stripe, fn _conn -> flunk("unexpected PaymentIntent request") end)
+      conn = submit_stripe_credential(test_config, verify_config: live_config)
+      assert conn.status == 402
+      assert Jason.decode!(conn.resp_body)["detail"] == "Request parameters do not match this endpoint"
+    end
+
     test "returns networkId and paymentMethodTypes from config" do
       {:ok, charge} = Charge.new(amount: "5000", currency: "usd")
 
@@ -3023,7 +3066,7 @@ defmodule MPP.Methods.StripeTest do
     :get
     |> Plug.Test.conn("/api/data")
     |> Plug.Conn.put_req_header("authorization", auth_header)
-    |> PaymentPlug.call(config)
+    |> PaymentPlug.call(Keyword.get(opts, :verify_config, config))
   end
 
   defp decode_challenge_request(challenge) do

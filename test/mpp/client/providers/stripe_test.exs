@@ -20,6 +20,78 @@ defmodule MPP.Client.Providers.StripeTest do
   end
 
   describe "pay/2" do
+    test "refuses cross-mode secret and restricted keys before requesting an SPT" do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("unexpected SPT request") end)
+
+      for {key, challenge_mode} <- [
+            {"sk_test_provider", true},
+            {"rk_test_provider", true},
+            {"sk_live_provider", false},
+            {"rk_live_provider", false}
+          ] do
+        challenge = challenge(method_details: %{"networkId" => @network_id, "livemode" => challenge_mode})
+        assert {:error, :livemode_mismatch} = Stripe.pay(challenge, %{provider_config() | secret_key: key})
+      end
+    end
+
+    test "uses a held SPT and prefers the challenge external ID" do
+      config = %{spt: @spt, external_id: "fallback"}
+      assert {:ok, credential} = Stripe.pay(challenge(), config)
+      assert credential.payload == %{"spt" => @spt, "externalId" => "fallback"}
+
+      assert {:ok, credential} = Stripe.pay(challenge(external_id: "order_123"), config)
+      assert credential.payload == %{"spt" => @spt, "externalId" => "order_123"}
+    end
+
+    test "passes the challenge's charge terms to the held SPT callback" do
+      details = %{"networkId" => @network_id, "livemode" => false, "metadata" => %{"cart" => "123"}}
+      challenge = challenge(method_details: details)
+      {:ok, expiration, _offset} = DateTime.from_iso8601(challenge.expires)
+
+      spt = fn terms ->
+        assert terms == %{
+                 amount: "1250",
+                 challenge: challenge,
+                 currency: "usd",
+                 expires_at: DateTime.to_unix(expiration),
+                 livemode: false,
+                 metadata: %{"cart" => "123"},
+                 network_id: @network_id
+               }
+
+        @spt
+      end
+
+      assert {:ok, credential} = Stripe.pay(challenge, %{spt: spt})
+      assert credential.challenge == challenge
+      assert credential.payload == %{"spt" => @spt}
+    end
+
+    test "refuses invalid or conflicting held SPT sources and empty results" do
+      for key <- [:secret_key, :payment_method] do
+        config = Map.put(%{spt: @spt}, key, "conflict")
+        assert {:error, {:conflicting_config, :spt}} = Stripe.pay(challenge(), config)
+      end
+
+      for spt <- [123, fn -> @spt end] do
+        assert {:error, {:invalid_config, :spt}} = Stripe.pay(challenge(), %{spt: spt})
+      end
+
+      for spt <- ["", fn _ -> "" end, fn _ -> nil end] do
+        assert {:error, :invalid_spt} = Stripe.pay(challenge(), %{spt: spt})
+      end
+    end
+
+    test "validates the challenge before calling a held SPT source" do
+      config = %{spt: fn _terms -> flunk("unexpected SPT callback") end}
+      assert {:error, :payment_expired} = Stripe.pay(%{challenge() | expires: Expires.seconds(-1)}, config)
+
+      for invalid <- ["false", nil] do
+        challenge = challenge(method_details: %{"networkId" => @network_id, "livemode" => invalid})
+        assert {:error, {:invalid_challenge_field, "livemode"}} = Stripe.pay(challenge, config)
+      end
+    end
+
     test "refuses a legacy-escaped challenge before any request" do
       Req.Test.stub(__MODULE__, fn _conn -> flunk("no request expected") end)
       legacy = %{challenge() | legacy_unicode_escape: true}
@@ -48,7 +120,12 @@ defmodule MPP.Client.Providers.StripeTest do
         Req.Test.json(conn, %{"id" => @spt})
       end)
 
-      challenge = challenge(external_id: "order_123", metadata: %{"cart" => "cart_123"})
+      challenge =
+        challenge(
+          external_id: "order_123",
+          metadata: %{"cart" => "cart_123"},
+          method_details: %{"networkId" => @network_id, "livemode" => false}
+        )
 
       assert {:ok, credential} = Stripe.pay(challenge, provider_config())
       assert credential.challenge == challenge
@@ -65,7 +142,8 @@ defmodule MPP.Client.Providers.StripeTest do
       end)
 
       config = %{provider_config() | secret_key: "sk_live_provider"}
-      assert {:ok, credential} = Stripe.pay(challenge(), config)
+      challenge = challenge(method_details: %{"networkId" => @network_id, "livemode" => true})
+      assert {:ok, credential} = Stripe.pay(challenge, config)
       assert credential.payload == %{"spt" => @spt}
     end
 
