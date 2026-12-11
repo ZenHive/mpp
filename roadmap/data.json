@@ -8155,7 +8155,7 @@
       "id": "198",
       "phase": 9,
       "bundle": "utilities",
-      "status": "pending",
+      "status": "done",
       "title": "Emit RFC 9530 byte-sequence body digests and compare digests normalized",
       "scores": {
         "d": 3,
@@ -8175,9 +8175,16 @@
         "Cross-validation test compares compute/1 output with mppx BodyDigest for the same bytes",
         "Moduledoc, README examples and Descripex examples show the new form"
       ],
+      "shipped_in": "48a4fad8784956abcd56fb4baf8b335ffc5f8ef4",
       "body": "mppx #1428 (dff8348) and mpp-rs #782 (26fb7e4) now issue the digest as an RFC 9530 byte sequence, sha-256=:<b64>:, and the core draft shows that form (refs/mpp-specs/specs/core/draft-httpauth-payment-01.md, digest examples). We still emit sha-256=<b64> (lib/mpp/body_digest.ex compute/1) while accepting every form in verify/2 (Task for mppx #1154 did that). Interop works today because all three accept both forms; we are the only one emitting the old one. Change compute/1, add a normalize/1, and compare normalized in Verifier.check_digest_match (currently exact string) and the x402 route binding, so in-flight challenges and mixed-version nodes with a bare route :digest are not rejected. Read refs/mppx/src/BodyDigest.ts, refs/mppx/src/internal/bodyDigest.ts and refs/mpp-rs/src/body_digest.rs at their current state for the accepted forms.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Changed MPP.BodyDigest.compute/1 to emit RFC 9530 sha-256=:<b64>: form, added normalize/1 and normalized comparisons in Verifier, Plug pre-body check, and x402 mppx extension binding, updated docs/examples, and added QuickBEAM cross-validation against mppx.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "herdr-review:rev-198",
       "cross_repo": []
     },
     {
