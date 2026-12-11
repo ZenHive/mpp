@@ -414,12 +414,22 @@ defmodule MPP.Methods.Tempo.FeePayerPolicyTest do
       assert reason =~ "not canonical"
     end
 
-    test "rejects trailing-padded swapExactAmountOut calldata" do
+    test "rejects truncated, extended, or incorrectly padded swapExactAmountOut calldata" do
       policy = FeePayerPolicy.resolve(@moderato_chain_id, nil)
-      tx = valid_tx(calls: [build_call(dex_address(), swap_calldata() <> <<0::256>>)])
+      canonical = swap_calldata(@token, @recipient, 10, 20)
+      <<selector::binary-size(4), words::binary>> = canonical
+      truncated = binary_part(canonical, 0, byte_size(canonical) - 1)
 
-      assert {:error, reason} = FeePayerPolicy.validate(tx, policy)
-      assert reason =~ "not canonical"
+      for input <- [truncated, canonical <> <<0>>, canonical <> <<0::256>>, canonical <> :binary.copy(<<255>>, 16_384)] do
+        tx = valid_tx(calls: [build_call(dex_address(), input)])
+        assert {:error, "fee-payer transaction call 0 calldata is not canonical"} = FeePayerPolicy.validate(tx, policy)
+      end
+
+      for offset <- [0, 32, 64, 96] do
+        <<before::binary-size(^offset), 0, rest::binary>> = words
+        tx = valid_tx(calls: [build_call(dex_address(), <<selector::binary, before::binary, 1, rest::binary>>)])
+        assert {:error, "fee-payer transaction call 0 calldata is not canonical"} = FeePayerPolicy.validate(tx, policy)
+      end
     end
 
     test "accepts canonical transfer calldata" do

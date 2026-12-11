@@ -1,6 +1,8 @@
 defmodule MPP.Headers.SchemeSplitter do
   @moduledoc false
 
+  defguardp tchar?(c) when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in ~c"!#$%&'*+-.^_`|~"
+
   # Byte-level state machine that splits a `WWW-Authenticate` header into the
   # individual `Payment ...` challenge segments. Walks the header
   # character-by-character, tracking quoted-string state so commas inside quoted
@@ -65,7 +67,7 @@ defmodule MPP.Headers.SchemeSplitter do
     do: find_boundaries(rest, pos + 1, false, true, acc)
 
   # Non-whitespace after separator (or at start): potential scheme boundary
-  defp find_boundaries(<<c, _::binary>> = bin, pos, false, true, acc) when c in ?A..?Z or c in ?a..?z do
+  defp find_boundaries(<<c, _::binary>> = bin, pos, false, true, acc) when tchar?(c) do
     case extract_scheme_token(bin) do
       {:ok, _token, len} ->
         find_boundaries(binary_part(bin, len, byte_size(bin) - len), pos + len, false, false, [pos | acc])
@@ -107,10 +109,8 @@ defmodule MPP.Headers.SchemeSplitter do
     end
   end
 
-  # The header ends inside the token; the caller matched its first letter.
+  # The header ends inside the token; the caller matched its first character.
   defp extract_scheme_token(bin, len), do: {:ok, bin, len}
-
-  defp tchar?(c), do: c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in ~c"!#$%&'*+-.^_`|~"
 
   defp equals_follows?(bin, pos) when pos < byte_size(bin) do
     case :binary.at(bin, pos) do

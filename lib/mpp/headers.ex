@@ -38,6 +38,7 @@ defmodule MPP.Headers do
   use Descripex, namespace: "/protocol"
 
   alias MPP.Challenge
+  alias MPP.Codec
   alias MPP.Credential
   alias MPP.Headers.SchemeSplitter
   alias MPP.Methods.Tempo.SessionReceipt
@@ -88,7 +89,7 @@ defmodule MPP.Headers do
   Format a challenge as a `WWW-Authenticate: Payment` header value.
 
   Raises `ArgumentError` when the method is not lowercase letters a-z, when a
-  value holds CR or LF, when a value other than
+  value holds a control character other than HTAB, when a value other than
   `description` holds a character outside HTAB and printable ASCII, or when the
   challenge was parsed from a header that carried a legacy backslash-u escape
   in such a value. `description` is display-only, so other characters are
@@ -126,7 +127,7 @@ defmodule MPP.Headers do
     "#{@payment_scheme} #{formatted}"
   end
 
-  api(:parse_challenge, "Parse a `WWW-Authenticate: Payment` header value into a challenge struct.",
+  api(:parse_challenge, "Parse the first Payment challenge in a `WWW-Authenticate` header value.",
     params: [
       header: [kind: :value, description: "Raw WWW-Authenticate header value string"]
     ],
@@ -151,6 +152,13 @@ defmodule MPP.Headers do
 
   @spec parse_challenge(String.t()) :: {:ok, Challenge.t()} | {:error, atom()}
   def parse_challenge(header) when is_binary(header) do
+    case SchemeSplitter.split(header) do
+      [first | _rest] -> parse_challenge_segment(first)
+      [] -> {:error, :invalid_scheme}
+    end
+  end
+
+  defp parse_challenge_segment(header) do
     with {:ok, rest} <- strip_scheme(header),
          {:ok, all_params, legacy?} <- parse_auth_params(rest),
          # Unknown auth-params are ignored (core draft: "implementations MUST
@@ -208,7 +216,7 @@ defmodule MPP.Headers do
         # challenges for methods the client doesn't support or that have malformed
         # optional fields. We return all successfully parsed challenges and only
         # error if every segment fails. This matches mppx deserializeList behavior.
-        results = Enum.map(segments, &parse_challenge/1)
+        results = Enum.map(segments, &parse_challenge_segment/1)
         challenges = for {:ok, c} <- results, do: c
 
         if challenges == [] do
@@ -323,6 +331,41 @@ defmodule MPP.Headers do
 
   def payment_credentials(_value), do: []
 
+  @doc false
+  @spec without_payment_credentials(String.t()) :: String.t() | nil
+  def without_payment_credentials(value) do
+    members = value |> Stream.unfold(&next_credential_member/1) |> Stream.with_index()
+
+    case Enum.split_with(members, &payment_member?/1) do
+      {[], _kept} ->
+        value
+
+      {_removed, kept} ->
+        members = for {member, _index} <- kept, trimmed = String.trim(member), trimmed != "", do: trimmed
+        if members == [], do: nil, else: Enum.join(members, ", ")
+    end
+  end
+
+  defp next_credential_member(""), do: nil
+
+  defp next_credential_member(value) do
+    case skip_element(value) do
+      {:ok, rest} ->
+        member = binary_part(value, 0, byte_size(value) - byte_size(rest))
+        {String.trim_trailing(member, ","), rest}
+
+      :error ->
+        {value, ""}
+    end
+  end
+
+  defp payment_member?({member, index}) do
+    case strip_scheme(member) do
+      {:ok, rest} -> index == 0 or not String.starts_with?(rest, "=")
+      {:error, :invalid_scheme} -> false
+    end
+  end
+
   defp payment_credentials(value, first?, acc) do
     case skip_list_separators(value) do
       <<>> -> Enum.reverse(acc)
@@ -407,9 +450,20 @@ defmodule MPP.Headers do
 
   @spec parse_credential(String.t()) :: {:ok, Credential.t()} | {:error, atom()}
   def parse_credential(header) when is_binary(header) do
+    parse_credential_with(header, &Credential.from_map/1)
+  end
+
+  @doc false
+  @spec parse_attached_credential(String.t()) :: {:ok, Credential.t()} | {:error, atom()}
+  def parse_attached_credential(header) when is_binary(header) do
+    parse_credential_with(header, &Credential.from_attached_map/1)
+  end
+
+  defp parse_credential_with(header, from_map) do
     with :ok <- check_credential_size(header),
-         {:ok, rest} <- strip_scheme(header) do
-      rest |> String.trim() |> Credential.decode()
+         {:ok, rest} <- strip_scheme(header),
+         {:ok, map} <- Codec.decode_base64_json(String.trim(rest)) do
+      from_map.(map)
     end
   end
 
@@ -533,7 +587,7 @@ defmodule MPP.Headers do
   defp escape_byte(?"), do: "\\\""
   defp escape_byte(byte), do: <<byte>>
 
-  # `description` only: every code point outside HTAB and 0x20-0x7E is written
+  # `description` only: printable non-ASCII text is written
   # as `\uXXXX` per UTF-16 code unit (lowercase hex, 4 digits), so a code point
   # outside the Basic Multilingual Plane becomes a surrogate pair (mppx
   # `authParam` with `escapeUnicode`; mpp-rs `escape_quoted_description`).
@@ -541,6 +595,10 @@ defmodule MPP.Headers do
   defp escape_codepoint(?"), do: "\\\""
   defp escape_codepoint(0x09), do: "\t"
   defp escape_codepoint(codepoint) when codepoint in 0x20..0x7E, do: <<codepoint>>
+
+  defp escape_codepoint(codepoint) when codepoint < 0x20 or codepoint in 0x7F..0x9F do
+    raise ArgumentError, "MPP challenge description contains a control character: #{inspect(<<codepoint::utf8>>)}"
+  end
 
   defp escape_codepoint(codepoint) when codepoint <= 0xFFFF do
     "\\u" <> (codepoint |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(4, "0"))

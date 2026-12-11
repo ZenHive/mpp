@@ -310,7 +310,7 @@ defmodule MPP.Mcp do
       end
 
     challenge = Map.merge(challenge, %{"request" => encode_request(request), "opaque" => opaque})
-    Credential.from_map(%{credential | "challenge" => challenge})
+    Credential.from_attached_map(%{credential | "challenge" => challenge})
   end
 
   def decode_attached_credential(_credential), do: {:error, :invalid_credential}
@@ -625,9 +625,9 @@ defmodule MPP.Mcp do
   @optional_string_fields ~w(description digest expires opaque)
   defp validate_optional_strings(map) do
     Enum.find_value(@optional_string_fields, :ok, fn field ->
-      case Map.get(map, field) do
-        nil -> nil
-        value when is_binary(value) -> nil
+      case Map.fetch(map, field) do
+        :error -> nil
+        {:ok, value} when is_binary(value) -> nil
         _bad -> {:error, :invalid_challenge}
       end
     end)
@@ -644,6 +644,8 @@ defmodule MPP.Mcp do
   end
 
   # Converts a string-keyed credential map from _meta into a Credential struct.
+  defp credential_from_map(%{"source" => source}) when not is_binary(source), do: {:error, :invalid_credential}
+
   defp credential_from_map(%{"challenge" => challenge_map, "payload" => payload} = map)
        when is_map(challenge_map) and is_map(payload) do
     with {:ok, challenge} <- challenge_from_map(challenge_map) do

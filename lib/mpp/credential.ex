@@ -60,7 +60,7 @@ defmodule MPP.Credential do
   defstruct [:challenge, :payload, :source]
 
   @challenge_required_keys ~w(id realm method intent request)
-  @challenge_optional_keys ~w(description digest expires header opaque)
+  @challenge_optional_keys ~w(description digest expires opaque)
 
   api(:decode, "Decode a base64url JSON string into a credential with echoed challenge validation.",
     params: [
@@ -149,13 +149,27 @@ defmodule MPP.Credential do
   @spec from_map(term()) :: {:ok, t()} | {:error, atom()}
   def from_map(%{"challenge" => challenge_map, "payload" => payload} = map)
       when is_map(challenge_map) and is_map(payload) do
-    with :ok <- validate_optional_string(map["source"]),
+    with :ok <- validate_optional_strings(map, ["source"]),
          {:ok, challenge} <- challenge_from_map(challenge_map) do
       {:ok, %__MODULE__{challenge: challenge, payload: payload, source: map["source"]}}
     end
   end
 
   def from_map(_), do: {:error, :missing_required_fields}
+
+  # Client-side identification of a payment already sent by the caller.
+  @doc false
+  @spec from_attached_map(term()) :: {:ok, t()} | {:error, atom()}
+  def from_attached_map(%{"challenge" => challenge} = credential) when is_map(challenge) do
+    credential
+    |> omit_null_fields()
+    |> Map.put("challenge", omit_null_fields(challenge))
+    |> from_map()
+  end
+
+  def from_attached_map(_), do: {:error, :missing_required_fields}
+
+  defp omit_null_fields(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
 
   # Validates and reconstructs a Challenge struct from the echoed challenge map.
   # After confirming the required keys are present strings and the optional keys
@@ -180,7 +194,7 @@ defmodule MPP.Credential do
         opaque: map["opaque"]
       }
 
-      with :ok <- validate_optional_challenge_fields(map),
+      with :ok <- validate_optional_strings(map, @challenge_optional_keys),
            # An echoed `header` is `Payment-Authorization` or absent (mppx
            # `Challenge.Schema`, mpp-rs credential parsing).
            :ok <- validate_echoed_header(map["header"]),
@@ -197,12 +211,13 @@ defmodule MPP.Credential do
     if String.downcase(header) in ["", "authorization"], do: {:error, :invalid_header}, else: :ok
   end
 
-  defp validate_echoed_header(_header), do: :ok
+  defp validate_echoed_header(nil), do: :ok
+  defp validate_echoed_header(_header), do: {:error, :invalid_optional_field}
 
   # Older mppx clients echo `opaque` as a flat string→string object rather than
   # base64url(JCS). Re-encode that shape before the string check so it verifies
   # against a challenge whose opaque is that encoding (mpp-rs #490). Nested
-  # maps, numbers, and lists are left for `validate_optional_challenge_fields/1`
+  # maps, numbers, and lists are left for `validate_optional_strings/2`
   # to reject.
   defp normalize_legacy_opaque(%{"opaque" => opaque} = map) when is_map(opaque) and not is_struct(opaque) do
     if flat_string_map?(opaque) do
@@ -222,23 +237,13 @@ defmodule MPP.Credential do
     end)
   end
 
-  # Optional echoed-challenge fields (and the top-level `source`) must be absent
-  # or strings, except the legacy `opaque` object handled above. A non-string
-  # value would otherwise flow into the HMAC input join / ISO-8601 parse and
-  # crash the verifier on attacker-supplied wire bytes. mppx
-  # (`z.optional(z.string())`) and mpp-rs (`Option<String>`, plus the #490
-  # object-opaque exception) reject every other shape at deserialization.
-  defp validate_optional_challenge_fields(map) do
-    Enum.reduce_while(@challenge_optional_keys, :ok, fn key, :ok ->
-      case validate_optional_string(map[key]) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
+  defp validate_optional_strings(map, keys) do
+    if Enum.all?(Map.take(map, keys), fn {_key, value} -> is_binary(value) end) do
+      :ok
+    else
+      {:error, :invalid_optional_field}
+    end
   end
-
-  defp validate_optional_string(value) when is_nil(value) or is_binary(value), do: :ok
-  defp validate_optional_string(_value), do: {:error, :invalid_optional_field}
 
   # Serializes credential struct to a map with string keys matching the spec.
   defp to_map(%__MODULE__{} = credential) do

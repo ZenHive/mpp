@@ -206,7 +206,7 @@ defmodule MPP.Methods.TempoTest do
       end
     end
 
-    test "Plug.init refuses sponsored pull charges that expire under the remaining-validity floor" do
+    test "Plug.init requires a pull mode and sufficient validity for sponsored charges" do
       init = fn amount, expires_in, extra ->
         MPP.Plug.init(
           secret_key: String.duplicate("k", 32),
@@ -238,7 +238,11 @@ defmodule MPP.Methods.TempoTest do
 
       assert %{} = init.("1000000", 15, %{})
       assert %{} = init.("0", 14, %{})
-      assert %{} = init.("1000000", 14, %{"supported_modes" => ["push"]})
+      assert %{} = init.("1000000", 15, %{"supported_modes" => ["push", "pull"]})
+
+      assert_raise ArgumentError, ~r/fee-sponsored routes require "pull" in "supported_modes"/, fn ->
+        init.("1000000", 300, %{"supported_modes" => ["push"]})
+      end
 
       # The floor follows the TTL challenges are issued with, not a
       # method_config "expires_in" override in either direction.

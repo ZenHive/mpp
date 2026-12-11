@@ -205,6 +205,12 @@ defmodule MPP.CredentialTest do
       assert {:error, :invalid_optional_field} = Credential.decode(encoded)
     end
 
+    test "rejects explicit null in optional challenge echo fields" do
+      for key <- [:expires, :digest, :description, :opaque] do
+        assert {:error, :invalid_optional_field} = Credential.decode(encode_credential([{key, nil}]))
+      end
+    end
+
     test "re-encodes a legacy object-form opaque as base64url(JCS) and verifies it (mpp-rs #490)" do
       object = %{"pi" => "pi_3abc123XYZ"}
       encoded_opaque = object |> MPP.JCS.canonicalize() |> Base.url_encode64(padding: false)
@@ -270,12 +276,14 @@ defmodule MPP.CredentialTest do
         "request" => "eyJhbW91bnQiOiIxMDAifQ"
       }
 
-      encoded =
-        %{"challenge" => challenge, "payload" => %{"proof" => "0x"}, "source" => %{"not" => "a string"}}
-        |> Jason.encode!()
-        |> Base.url_encode64(padding: false)
+      for source <- [nil, %{"not" => "a string"}] do
+        encoded =
+          %{"challenge" => challenge, "payload" => %{"proof" => "0x"}, "source" => source}
+          |> Jason.encode!()
+          |> Base.url_encode64(padding: false)
 
-      assert {:error, :invalid_optional_field} = Credential.decode(encoded)
+        assert {:error, :invalid_optional_field} = Credential.decode(encoded)
+      end
     end
   end
 

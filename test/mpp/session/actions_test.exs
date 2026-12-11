@@ -537,12 +537,15 @@ defmodule MPP.Session.ActionsTest do
       assert {:ok, %Channel{cumulative_amount: 50, close_requested: false, deposit: 60}} = Store.get(store, @channel_id)
     end
 
-    test "on-chain settled is folded in and a voucher below it is rejected", %{opts: opts, store: store} do
+    test "a voucher must add credit above the on-chain settled amount", %{opts: opts, store: store} do
       assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
       settled = Keyword.put(opts, :verify_channel_state, fn _, _ -> {:ok, state(%{deposit: 1_000, settled: 150})} end)
 
       assert {:error, %Errors{detail: "voucher cumulativeAmount is below on-chain settled amount"}} =
                Actions.dispatch(voucher_payload(120), settled)
+
+      assert {:error, %Errors{type: "https://paymentauth.org/problems/session/delta-too-small"}} =
+               Actions.dispatch(voucher_payload(150), Keyword.merge(settled, min_voucher_delta: 0, request_amount: 0))
 
       assert {:ok, %Channel{settled: 150, spent: 150, cumulative_amount: 150}} = Store.get(store, @channel_id)
       assert {:ok, receipt} = Actions.dispatch(voucher_payload(200), settled)

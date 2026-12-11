@@ -1,7 +1,9 @@
 defmodule MPP.Methods.Tempo.SubscriptionTest do
   use ExUnit.Case, async: true
 
+  alias MPP.Credential
   alias MPP.Errors
+  alias MPP.Headers
   alias MPP.Methods.Tempo.Subscription
   alias MPP.Receipt
   alias MPP.Subscription.ETSStore
@@ -86,6 +88,13 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
       end
     end
 
+    def get(table, key) do
+      case :ets.lookup(table, key) do
+        [{^key, value}] -> {:ok, value}
+        [] -> :not_found
+      end
+    end
+
     def check_and_mark(table, key, value) do
       if :ets.insert_new(table, {key, value}), do: :ok, else: {:error, :already_exists}
     end
@@ -95,6 +104,16 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
     @moduledoc false
 
     def prepare, do: EtsClaimStore.prepare(__MODULE__)
+    def get(key), do: EtsClaimStore.get(__MODULE__, key)
+    def check_and_mark(key, value), do: EtsClaimStore.check_and_mark(__MODULE__, key, value)
+  end
+
+  defmodule FailingCompletionStore do
+    @moduledoc false
+
+    def prepare, do: EtsClaimStore.prepare(__MODULE__)
+    def get(key), do: EtsClaimStore.get(__MODULE__, key)
+    def check_and_mark(_key, true), do: {:error, :unavailable}
     def check_and_mark(key, value), do: EtsClaimStore.check_and_mark(__MODULE__, key, value)
   end
 
@@ -102,6 +121,7 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
     @moduledoc false
 
     def prepare, do: EtsClaimStore.prepare(__MODULE__)
+    def get(key), do: EtsClaimStore.get(__MODULE__, key)
     def check_and_mark(key, value), do: EtsClaimStore.check_and_mark(__MODULE__, key, value)
     def update(_key, _fun, _opts), do: {:error, :unavailable}
   end
@@ -386,6 +406,81 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
       assert still_held.last_charged_period == 0
     end
 
+    test "sends Retry-After only while another activation is settling", %{store: store} do
+      subscription = subscription(config(store))
+
+      config =
+        MPP.Plug.init(
+          secret_key: "subscription-retry-after-test-key",
+          realm: "api.test",
+          method: MPP.Methods.Tempo,
+          intent: "subscription",
+          amount: subscription.amount,
+          currency: subscription.currency,
+          recipient: subscription.recipient,
+          period_unit: "day",
+          period_count: subscription.period_count,
+          subscription_expires: subscription.subscription_expires,
+          method_config: subscription.method_details
+        )
+
+      request = Plug.Test.conn(:get, "/subscription")
+      response = MPP.Plug.call(request, config)
+      assert [header] = Plug.Conn.get_resp_header(response, "www-authenticate")
+      assert {:ok, challenge} = Headers.parse_challenge(header)
+      {signature, _, _} = SubscriptionHelpers.signed_authorization(subscription, challenge_id: challenge.id)
+      credential = %Credential{challenge: challenge, payload: %{"type" => "keyAuthorization", "signature" => signature}}
+      request = Plug.Conn.put_req_header(request, "authorization", Headers.format_credential(credential))
+      test_pid = self()
+
+      stub_rpc(fn conn ->
+        rpc = request(conn)
+
+        if rpc["method"] == "eth_sendRawTransactionSync" do
+          send(test_pid, {:broadcast_started, self()})
+
+          receive do
+            :confirm -> :ok
+          after
+            5_000 -> flunk("activation broadcast did not receive confirmation")
+          end
+        end
+
+        Req.Test.json(conn, %{
+          "jsonrpc" => "2.0",
+          "id" => rpc["id"],
+          "result" => chain_result(rpc, System.os_time(:second))
+        })
+      end)
+
+      first = Task.async(fn -> MPP.Plug.call(request, config) end)
+      assert_receive {:broadcast_started, broadcaster}, 5_000
+      assert %{status: 402} = busy = MPP.Plug.call(request, config)
+      assert Plug.Conn.get_resp_header(busy, "retry-after") == ["1"]
+      assert Jason.decode!(busy.resp_body)["detail"] == "subscription activation is already in flight"
+
+      send(broadcaster, :confirm)
+      assert %{assigns: %{mpp_receipt: %Receipt{}}} = Task.await(first)
+      assert %{status: 402} = replay = MPP.Plug.call(request, config)
+      assert Plug.Conn.get_resp_header(replay, "retry-after") == []
+      assert Jason.decode!(replay.resp_body)["detail"] == "subscription activation credential already used"
+    end
+
+    test "returns the settled receipt when the completion marker cannot be written", %{store: store} do
+      stub_successful_chain()
+      FailingCompletionStore.prepare()
+      subscription = subscription(Map.put(config(store), "store", FailingCompletionStore))
+      {signature, _authorization, _rpc} = SubscriptionHelpers.signed_authorization(subscription)
+      payload = %{"type" => "keyAuthorization", "signature" => signature}
+
+      {result, log} = ExUnit.CaptureLog.with_log(fn -> Subscription.verify(payload, subscription) end)
+      assert {:ok, %Receipt{reference: @tx_hash}} = result
+      assert log =~ "Could not record Tempo subscription activation completion"
+      assert_received {:rpc, "eth_sendRawTransactionSync", _raw}
+      assert {:error, %Errors{retry_after: 1}} = Subscription.verify(payload, subscription)
+      refute_received {:rpc, "eth_sendRawTransactionSync", _raw}
+    end
+
     test "rejects a replayed activation credential for the same challenge", %{store: store} do
       stub_successful_chain()
       challenge_id = SubscriptionHelpers.unique_challenge_id()
@@ -492,6 +587,8 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
 
       assert {:error, %Errors{} = error} = Subscription.renew(record.subscription_id, config)
       assert error.detail == "subscription renewal is already in flight"
+      assert error.retry_after == 1
+      assert {:error, ^error} = Subscription.authorize(record.subscription_id, config)
     end
 
     test "returns explicit errors for invalid credentials and missing subscriptions", %{store: store} do

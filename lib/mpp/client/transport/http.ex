@@ -146,7 +146,7 @@ defmodule MPP.Client.Transport.HTTP do
     (Req.Request.get_header(request, "payment-authorization") ++ Req.Request.get_header(request, "authorization"))
     |> Stream.flat_map(&Headers.payment_credentials/1)
     |> Enum.find_value(fn candidate ->
-      case Headers.parse_credential(candidate) do
+      case Headers.parse_attached_credential(candidate) do
         {:ok, credential} -> PaymentOutcomeUnknownError.from_broadcast_credential(credential, response)
         {:error, _reason} -> nil
       end
@@ -332,15 +332,12 @@ defmodule MPP.Client.Transport.HTTP do
   end
 
   defp delete_payment_scheme(request, name) do
-    case Req.Request.get_header(request, name) do
-      [header | _] ->
-        case Headers.parse_credential(header) do
-          {:error, :invalid_scheme} -> request
-          _payment -> Req.Request.delete_header(request, name)
-        end
+    values = Req.Request.get_header(request, name)
 
-      [] ->
-        request
+    case values |> Enum.map(&Headers.without_payment_credentials/1) |> Enum.reject(&is_nil/1) do
+      ^values -> request
+      [] -> Req.Request.delete_header(request, name)
+      kept -> Req.merge(request, headers: [{name, kept}])
     end
   end
 

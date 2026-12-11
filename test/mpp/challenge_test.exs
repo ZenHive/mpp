@@ -295,6 +295,17 @@ defmodule MPP.ChallengeTest do
       assert {:error, :invalid_challenge} = Challenge.verify(tampered, @secret_key)
     end
 
+    test "the challenge ID binds the raw request string even for equivalent JSON" do
+      # We intentionally bind the raw string because the verifier pins it to the
+      # canonical request. mppx and mpp-rs canonicalize before computing the ID.
+      challenge = Challenge.create(@base_params, @secret_key)
+      equivalent = Base.url_encode64(~s({"currency":"usd","amount":"1000"}), padding: false)
+
+      assert {:ok, request} = MPP.Codec.decode_base64_json(challenge.request)
+      assert {:ok, ^request} = MPP.Codec.decode_base64_json(equivalent)
+      assert {:error, :invalid_challenge} = Challenge.verify(%{challenge | request: equivalent}, @secret_key)
+    end
+
     test "returns error for tampered ID" do
       challenge = Challenge.create(@base_params, @secret_key)
       tampered = %{challenge | id: "dGFtcGVyZWQtaWQ"}

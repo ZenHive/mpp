@@ -94,7 +94,7 @@ defmodule MPP.HeadersTest do
       end
     end
 
-    test "escapes every code point outside HTAB and printable ASCII as \\uXXXX (mpp-rs #450)" do
+    test "escapes printable non-ASCII text as \\uXXXX (mpp-rs #450)" do
       # mppx #813 left Latin-1 raw (× U+00D7) and escaped only U+0100+.
       # mpp-rs #450 escapes both, so a Latin-1 client does not read UTF-8 as mojibake.
       challenge = make_challenge(description: "1 × Classmatic — General Admission")
@@ -104,12 +104,14 @@ defmodule MPP.HeadersTest do
       assert ascii_header?(header)
     end
 
-    test "escapes Latin-1, a C0 control, and DEL in the description only" do
-      description = "caf\u00E9\u0007\u007F\t"
-      header = Headers.format_challenge(make_challenge(description: description))
+    test "refuses C0, DEL and C1 controls except for HTAB in the description" do
+      for codepoint <- Enum.to_list(0..31) ++ Enum.to_list(127..159), codepoint != ?\t do
+        assert_raise ArgumentError, ~r/control character|CR\/LF/, fn ->
+          Headers.format_challenge(make_challenge(description: "a#{<<codepoint::utf8>>}b"))
+        end
+      end
 
-      assert ascii_header?(header)
-      assert header =~ ~s(description="caf\\u00e9\\u0007\\u007f\t")
+      assert Headers.format_challenge(make_challenge(description: "a\tb")) =~ ~s(description="a\tb")
     end
 
     # mpp-rs `escape_quoted_value` (refs/mpp-rs/src/protocol/core/auth_params.rs);
@@ -276,6 +278,16 @@ defmodule MPP.HeadersTest do
       assert {:error, :invalid_scheme} = Headers.parse_challenge(~s(Bearer token="abc"))
     end
 
+    test "reads the first Payment challenge across schemes and quoted commas" do
+      prefix = ~S(Basic realm="a\", Payment id=fake", Bearer abc==, )
+      header = prefix <> raw_header(id: "first") <> ", 2FA realm=app, " <> raw_header(id: "second")
+      assert {:ok, %Challenge{id: "first"}} = Headers.parse_challenge(header)
+      assert {:error, :invalid_scheme} = Headers.parse_challenge(prefix)
+
+      assert {:error, :missing_required_params} =
+               Headers.parse_challenge(prefix <> "Payment id=bad, " <> raw_header(id: "valid"))
+    end
+
     test "rejects missing required params" do
       assert {:error, :missing_required_params} =
                Headers.parse_challenge(~s(Payment id="abc", realm="test"))
@@ -341,7 +353,7 @@ defmodule MPP.HeadersTest do
 
     test "rejects param without equals sign" do
       assert {:error, :invalid_auth_params} =
-               Headers.parse_challenge(~s(Payment id="a", realm="b", method="c", intent="d", request="e", opaque))
+               Headers.parse_challenge(~s(Payment id="a", realm="b", method="c", intent="d", request="e", opaque/))
     end
 
     # mppx `readAuthParamValue` requires 1*tchar (refs/mppx/src/Challenge.ts);
@@ -1126,8 +1138,8 @@ defmodule MPP.HeadersTest do
       end
     end
 
-    property "any description formats to an ASCII header that parses without a legacy flag" do
-      check all(description <- safe_str()) do
+    property "a description with permitted characters formats to ASCII without a legacy flag" do
+      check all(description <- StreamData.string([?\t, 0x20..0x7E, 0xA0..0xD7FF, 0xE000..0x10FFFF], max_length: 40)) do
         header = Headers.format_challenge(make_challenge(description: description))
         assert ascii_header?(header)
         assert {:ok, %Challenge{legacy_unicode_escape: false}} = Headers.parse_challenge(header)
@@ -1272,15 +1284,15 @@ defmodule MPP.HeadersTest do
       assert mppx_parsed["header"] == "Payment-Authorization"
     end
 
-    test "we escape Latin-1, a C0 control, and DEL to ASCII and mppx reads the escape text", %{rt: rt} do
-      header = Headers.format_challenge(make_challenge(method: "tempo", description: "caf\u00E9\u0007\u007F"))
+    test "we escape printable Latin-1 to ASCII and mppx reads the escape text", %{rt: rt} do
+      header = Headers.format_challenge(make_challenge(method: "tempo", description: "caf\u00E9"))
 
       assert ascii_header?(header)
 
       assert {:ok, %{"ok" => true, "legacy" => false, "challenge" => mppx_parsed}} =
                QuickBEAM.call(rt, "mppxRead", [header])
 
-      assert mppx_parsed["description"] == "cafu00e9u0007u007f"
+      assert mppx_parsed["description"] == "cafu00e9"
     end
   end
 

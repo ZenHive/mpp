@@ -612,6 +612,18 @@ defmodule MPP.McpTest do
       assert is_nil(extracted.source)
       assert extracted.payload == %{"txHash" => "0xabc123"}
     end
+
+    test "rejects explicit null in the source or optional challenge echo fields" do
+      params = Mcp.attach_credential(%{}, sample_credential())
+      credential = ["_meta", Mcp.credential_meta_key()]
+
+      assert {:error, :invalid_credential} = Mcp.extract_credential(put_in(params, credential ++ ["source"], nil))
+
+      for key <- ~w(expires digest description opaque) do
+        assert {:error, :invalid_challenge} =
+                 Mcp.extract_credential(put_in(params, credential ++ ["challenge", key], nil))
+      end
+    end
   end
 
   describe "attach_receipt/3" do

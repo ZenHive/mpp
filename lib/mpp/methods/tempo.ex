@@ -132,6 +132,7 @@ defmodule MPP.Methods.Tempo do
     * `"supported_modes"` — (optional) non-empty list of `"pull"` and/or `"push"`.
       Advertised as `methodDetails.supportedModes`. `"pull"` is `type="transaction"`
       (server broadcasts); `"push"` is `type="hash"` (client already broadcast).
+      Fee-sponsored routes must include `"pull"` when setting this option.
       When set, a credential whose mode is not listed is rejected before RPC.
       Omitted (the default) allows both modes. Zero-amount `type="proof"`
       credentials ignore this field (draft-tempo-charge-00; mpp-rs #455).
@@ -316,7 +317,7 @@ defmodule MPP.Methods.Tempo do
     validate_fee_payer_allowed_tokens!(config)
     validate_presenter_binding!(config["require_presenter_binding"])
     validate_machine_token!(config)
-    validate_supported_modes!(config["supported_modes"])
+    validate_supported_modes!(config["supported_modes"], fee_payer_enabled?(config))
     validate_clock!(config["clock"])
     validate_positive_ms!(config, "confirmation_timeout_ms")
     validate_positive_ms!(config, "receipt_poll_interval_ms")
@@ -867,18 +868,22 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  defp validate_supported_modes!(nil), do: :ok
+  defp validate_supported_modes!(nil, _sponsored), do: :ok
 
-  defp validate_supported_modes!(modes) when is_list(modes) do
-    if modes == [] or Enum.any?(modes, &(&1 not in @submission_modes)) do
-      raise ArgumentError,
-            ~s{MPP.Methods.Tempo "supported_modes" must be a non-empty list of "pull" and/or "push"}
-    else
-      :ok
+  defp validate_supported_modes!(modes, sponsored) when is_list(modes) do
+    cond do
+      modes == [] or Enum.any?(modes, &(&1 not in @submission_modes)) ->
+        raise ArgumentError, ~s{MPP.Methods.Tempo "supported_modes" must be a non-empty list of "pull" and/or "push"}
+
+      sponsored and "pull" not in modes ->
+        raise ArgumentError, ~s{MPP.Methods.Tempo fee-sponsored routes require "pull" in "supported_modes"}
+
+      true ->
+        :ok
     end
   end
 
-  defp validate_supported_modes!(other) do
+  defp validate_supported_modes!(other, _sponsored) do
     raise ArgumentError,
           ~s{MPP.Methods.Tempo "supported_modes" must be a non-empty list of "pull" and/or "push", got: #{inspect(other)}}
   end

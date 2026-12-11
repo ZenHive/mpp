@@ -327,7 +327,7 @@ defmodule MPP.Client.Transport.HTTPTest do
       "Payment " <> token = Headers.format_credential(credential)
 
       for prefix <- ["Payment ", "payment ", "PAYMENT\t", "pAyMeNt  ", " \tpayment\t ", "payment\n"],
-          payload <- [token, "stale", ""] do
+          payload <- [token, "stale", "=stale", ""] do
         stale = prefix <> payload
         refute Headers.parse_credential(stale) == {:error, :invalid_scheme}
 
@@ -367,6 +367,25 @@ defmodule MPP.Client.Transport.HTTPTest do
         assert Req.Request.get_header(updated, "authorization") == [authorization]
         assert [_value] = Req.Request.get_header(updated, "payment-authorization")
       end
+    end
+
+    test "removes only stale Payment members across Authorization values" do
+      challenge = %{make_challenge() | header: "Payment-Authorization"}
+      credential = %Credential{challenge: challenge, payload: %{"type" => "hash"}}
+      digest = ~S(Digest realm="a\", Payment fake", payment = "app")
+
+      request =
+        Req.new(
+          headers: [
+            {"authorization", "Payment old, " <> digest <> ", pAyMeNt\tstale"},
+            {"authorization", "Bearer keep, PAYMENT old, Basic app"},
+            {"authorization", "payment stale"}
+          ]
+        )
+
+      updated = HTTP.set_credential(request, credential)
+      assert Req.Request.get_header(updated, "authorization") == [digest, "Bearer keep, Basic app"]
+      assert Req.Request.get_header(updated, "payment-authorization") == [Headers.format_credential(credential)]
     end
   end
 

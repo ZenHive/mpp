@@ -37,7 +37,7 @@ defmodule MPP.Methods.Tempo.Subscription do
   require Logger
 
   @subscription_id_bytes 18
-  @renewal_in_flight_error "subscription renewal is already in flight"
+  @in_flight_retry_seconds 1
   @activation_already_used "subscription activation credential already used"
 
   @doc "Validate Tempo subscription-only method configuration."
@@ -168,7 +168,7 @@ defmodule MPP.Methods.Tempo.Subscription do
       {:ok, receipt}
     else
       {:error, :already_current, record} -> {:ok, receipt(record)}
-      {:error, :renewal_in_flight} -> {:error, Errors.new(:verification_failed, @renewal_in_flight_error)}
+      {:error, :renewal_in_flight} -> {:error, in_flight_error("subscription renewal is already in flight")}
       {:error, %Errors{} = error} -> {:error, error}
       {:error, reason} -> {:error, subscription_error(reason)}
     end
@@ -180,11 +180,10 @@ defmodule MPP.Methods.Tempo.Subscription do
     with {:ok, tx, memo} <-
            SubscriptionTransaction.build(subscription, authorization, authorization.source, config, settlement_reference),
          :ok <- simulate_sponsored(tx, authorization.source, authorization.key_type, config),
-         :ok <- claim_activation(config, serialized_authorization) do
+         {:ok, claim} <- claim_activation(config, serialized_authorization) do
       finalize_activation(
         settle_activation(subscription, authorization, serialized_authorization, config, tx, memo),
-        config,
-        serialized_authorization
+        claim
       )
     end
   end
@@ -224,16 +223,32 @@ defmodule MPP.Methods.Tempo.Subscription do
     end
   end
 
-  defp finalize_activation({:ok, _receipt} = ok, _config, _signature), do: ok
+  defp finalize_activation({:error, {:retryable, reason}}, nil), do: {:error, reason}
 
-  defp finalize_activation({:error, {:retryable, reason}}, config, signature) do
-    case release_activation(config, signature) do
+  defp finalize_activation({:error, {:retryable, reason}}, {store, key, attempt, _opts} = claim) do
+    case TempoStore.delete(store, key, attempt) do
       :ok -> {:error, reason}
-      {:error, _reason} = error -> error
+      {:error, _reason} -> finish_activation(store_unavailable(), claim)
     end
   end
 
-  defp finalize_activation({:error, {:held, reason}}, _config, _signature), do: {:error, reason}
+  defp finalize_activation({:error, {:held, reason}}, claim), do: finish_activation({:error, reason}, claim)
+  defp finalize_activation({:ok, _receipt} = result, claim), do: finish_activation(result, claim)
+
+  defp finish_activation(result, nil), do: result
+
+  defp finish_activation(result, {store, _key, attempt, opts}) do
+    # Keep the original claim and its expiry intact. The completion marker only
+    # distinguishes a consumed credential from one whose settlement is running.
+    case TempoStore.check_and_mark(store, attempt, true, opts) do
+      :ok ->
+        result
+
+      {:error, reason} ->
+        Logger.warning("Could not record Tempo subscription activation completion: #{inspect(reason)}")
+        result
+    end
+  end
 
   defp authorize_record(record, config) do
     case due_period(record) do
@@ -368,40 +383,34 @@ defmodule MPP.Methods.Tempo.Subscription do
   defp claim_activation(config, signature) do
     case TempoStore.for_method(config["store"], "tempo") do
       nil ->
-        :ok
+        {:ok, nil}
 
       store ->
         key = activation_dedup_key(config, signature)
+        attempt = "mpp:subscription:attempt:" <> subscription_id()
+        opts = [challenge_expires: config["challenge_expires"]]
 
-        case TempoStore.check_and_mark(store, key, System.system_time(:millisecond),
-               challenge_expires: config["challenge_expires"]
-             ) do
-          :ok -> :ok
-          {:error, :already_exists} -> {:error, @activation_already_used}
+        case TempoStore.check_and_mark(store, key, attempt, opts) do
+          :ok -> {:ok, {store, key, attempt, opts}}
+          {:error, :already_exists} -> claimed_activation(store, key)
           {:error, _reason} -> store_unavailable()
         end
     end
   end
 
-  defp release_activation(config, signature) do
-    case TempoStore.for_method(config["store"], "tempo") do
-      nil -> :ok
-      store -> release_activation_store(store, config, signature)
-    end
-  end
-
-  defp release_activation_store(store, config, signature) do
-    if TempoStore.update_capable?(store) do
-      case TempoStore.update(store, activation_dedup_key(config, signature), &release_activation_value/1) do
-        {:ok, :ok} -> :ok
-        {:error, _reason} -> store_unavailable()
-      end
+  defp claimed_activation(store, key) do
+    with {:ok, "mpp:subscription:attempt:" <> _id = attempt} <- TempoStore.get(store, key),
+         :not_found <- TempoStore.get(store, attempt) do
+      {:error, in_flight_error("subscription activation is already in flight")}
     else
-      store_unavailable()
+      {:ok, _consumed} -> {:error, @activation_already_used}
+      :not_found -> {:error, in_flight_error("subscription activation is already in flight")}
+      {:error, _reason} -> store_unavailable()
     end
   end
 
-  defp release_activation_value(_value), do: {:delete, :ok}
+  defp in_flight_error(detail),
+    do: :verification_failed |> Errors.new(detail) |> Errors.put_retry_after(@in_flight_retry_seconds)
 
   defp activation_dedup_key(config, signature), do: "mpp:subscription:" <> activation_key(config, signature)
 
