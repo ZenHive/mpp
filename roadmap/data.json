@@ -8362,7 +8362,7 @@
       "id": "205",
       "phase": 4,
       "bundle": "tempo",
-      "status": "pending",
+      "status": "done",
       "title": "Per-value expiry on MPP.Tempo.Store.put",
       "scores": {
         "d": 2,
@@ -8381,9 +8381,16 @@
         "The hosted-fill record is written with a TTL",
         "ConCacheStore implements it"
       ],
+      "shipped_in": "4374f0467da1c7b063886989a2bfcb0a4fc0c58e",
       "body": "mppx #1401 (28198a1, refs/mppx/src/Store.ts PutOptions) and mpp-rs #795 (c7da057, refs/mpp-rs/src/store.rs put_with_ttl) add a per-value TTL to plain put. Ours has TTL on marks and on update/3 but not on put/2 (lib/mpp/tempo/store.ex). The one caller is the hosted-fill record in lib/mpp/methods/tempo.ex, bounded only by the global TTL of the default store; in a custom store an abandoned fill stays forever. Prerequisite for lost-response recovery.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Added optional put/3 TTL callback to MPP.Tempo.Store with put/2 fallback, implemented it in ConCacheStore, and wrote hosted-fill records with a TTL.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-205",
       "cross_repo": []
     },
     {
