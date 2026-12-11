@@ -80,6 +80,11 @@ OSV carries both the `CVE-` and the `EEF-CVE-` alias.
 | `GHSA-388w-957g-grcq` | — (not requested: LOW-severity hardening) | LOW | 0.22.1 | x402 route digest binding was skipped for empty or uncached request bodies; digests now bind empty bodies and fail closed when the body is unavailable (mppx `EvmCharge.ts` parity) |
 | `GHSA-4j54-j2qx-w4c9` | — (not requested: LOW-severity hardening) | LOW | 0.22.1 | Single-use payment markers could expire before the challenge when `expires_in` exceeded the dedup store TTL; markers are now kept until challenge expiry plus 30 seconds (mpp-rs #673 parity) |
 | `GHSA-7fqv-4rff-v232` | — (to be requested from the EEF CNA) | HIGH | 0.22.3 | Tempo fee-sponsored charge settled under an unclaimed on-chain hash — the same payment could be redeemed again with a hash credential on a route sharing the dedup store |
+| `GHSA-3jq8-c4v9-8rgc` | — (to be requested from the EEF CNA) | MEDIUM | 0.28.0 | Payment-aware HTTP and MCP clients paid again when a caller-attached broadcast credential was answered with a payment-required response |
+| `GHSA-m9cm-wcwc-4597` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Tempo charge accepted an unsponsored transaction credential that carried no challenge-bound attribution memo |
+| `GHSA-997m-qqc7-78jr` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Tempo charge duplicate-send recovery trusted sponsored and gateway-classified duplicates without challenge attribution |
+| `GHSA-8vp9-4w6x-q253` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Tempo proof and session signature checks accepted a primitive root key after the account moved to a configurable-account configuration |
+| `GHSA-wvfm-h2f7-fmh6` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Session credentials were not bound to the channel payer source, chain or escrow on later actions |
 
 The first three were reported by Kian Kai Ang (University of Sydney). CVE assignment for the
 remaining four was requested from the EEF CNA on 2026-08-18. The four 0.16.2 advisories
@@ -248,29 +253,31 @@ open-items note below).
 | Hosted fee-payer fills (mppx #536 / #538 / #584) | ✓ `fee_payer_url` + `MPP.Methods.Tempo.HostedFeePayer` |
 | Fail closed without a shared replay store on a multi-instance runtime (mppx #1249, commit 802a27a) | ✓ Task 179: falling back to an in-node default store raises on a multi-instance runtime — `instance_local.ex`, `tempo/store.ex`, `replay.ex` |
 | MACH funding link in insufficient-balance problems (mppx #1265, mpp-rs #712 / #713 / #714) | ✓ Task 180: `MachineToken.funding_url/3`, typed `fundingUrl` member accepted only in the helper's shape and never read from `detail` — `methods/tempo/machine_token.ex`, `errors.ex` |
-| RFC 9530 byte-sequence digest emission (mppx #1428, mpp-rs #782) | 📋 Task 198 |
-| Per-request body digest route option (mppx #1379, mpp-rs #797) | 📋 Task 199 |
-| Several secret keys for rotation (mppx #1411, mpp-rs #783) | 📋 Task 200 |
-| HTTPS-only mode (mppx #1412, mpp-rs #784) | 📋 Task 201 |
-| Null credential fields, description control characters, single-challenge scheme skip (mpp-rs #806, #811) | 📋 Task 202 |
-| 404/410 without settlement when the resource is gone (mpp-specs #422) | 📋 Task 203 |
-| Late hash grace, lost-response recovery, skipping unpayable offers (mppx #1378, #1380, #1372; mpp-rs #798) | 📋 Task 204 |
-| Per-value expiry on store put (mppx #1401, mpp-rs #795) | 📋 Task 205 |
-| Stripe `livemode` and held SPT (mpp-specs #429, mppx #1441, #1433) | 📋 Task 206 |
-| x402 Tempo facilitator recipient binding and resource handling (mppx #1432, #1392) | 📋 Task 207 |
-| `Challenge.isSamePayment` (mppx #1431) | 📋 Task 208 |
-| Proofs from pre-authorized access keys (mppx #1465) | 📋 Task 210 |
-| Any replayed PaymentIntent reported as a replayed credential (mpp-rs #825) | 📋 Task 211 |
-| No payment for a request whose body cannot be sent again (mppx #1484) | 📋 Task 212 |
+| RFC 9530 byte-sequence digest emission (mppx #1428, mpp-rs #782) | ✓ Task 198 (0.28.0): `MPP.BodyDigest.compute/1` emits `sha-256=:<base64>:` and `MPP.Verifier` compares normalized |
+| Per-request body digest route option (mppx #1379, mpp-rs #797) | ✓ Task 199 (0.28.0): `digest: true` across `MPP.Plug`, `MPP.Verifier`, `MPP.Mcp`, `MPP.Transports.JsonRpc`, and `MPP.X402` |
+| Several secret keys for rotation (mppx #1411, mpp-rs #783) | ✓ Task 200 (0.28.0): `:secret_key` list support with constant-time check across all keys |
+| HTTPS-only mode (mppx #1412, mpp-rs #784) | ✓ Task 201 (0.28.0): opt-in `require_https: true` and `MPP.HTTPS` across servers and clients |
+| Null credential fields, description control characters, single-challenge scheme skip (mpp-rs #806, #811) | ✓ Task 202 (0.28.0): matched upstream strictness across credential, header, and Tempo parsing |
+| 404/410 without settlement when the resource is gone (mpp-specs #422) | ✓ Task 203 (0.28.0): `:resource_check` hook on `MPP.Plug` before settlement for native and x402 |
+| Late hash grace, lost-response recovery, skipping unpayable offers (mppx #1378, #1380, #1372; mpp-rs #798) | ✓ Task 204 (0.28.0): `"credential_grace_ms"`, `MPP.Methods.Tempo.PaymentReplay`, and skipping unpayable offers |
+| Per-value expiry on store put (mppx #1401, mpp-rs #795) | ✓ Task 205 (0.28.0): optional per-value TTL on `MPP.Tempo.Store.put/3` and hosted-fill records |
+| Stripe `livemode` and held SPT (mpp-specs #429, mppx #1441, #1433) | ✓ Task 206 (0.28.0): `livemode` metadata, held SPT in `MPP.Client.Providers.Stripe`, Stripe API `2026-03-04.preview` |
+| x402 Tempo facilitator recipient binding and resource handling (mppx #1432, #1392) | ✓ Task 207 (0.28.0): x402 Tempo `nonce-v1` recipient binding and facilitator resource handling |
+| `Challenge.isSamePayment` (mppx #1431) | ✓ Task 208 (0.28.0): `MPP.Challenge.same_payment?/2` |
+| Proofs from pre-authorized access keys (mppx #1465) | ✓ Task 210 (0.28.0): TIP-1165 pre-authorized access-key verification for zero-amount Tempo proofs |
+| Any replayed PaymentIntent reported as a replayed credential (mpp-rs #825) | ✓ Task 211 (0.28.0): `Idempotent-Replayed` checked before PaymentIntent status in `MPP.Methods.Stripe` |
+| No payment for a request whose body cannot be sent again (mppx #1484) | ✓ Task 212 (0.28.0): `MPP.Client.Req` skips paying non-replayable bodies; `MPP.Client.Spend` documents gas exclusion |
 | Session integrity parity for published upstream advisories | 📋 **Task 50** (done) built the session machinery; residual hardening is tracked as counted open items, never enumerated here |
 
 ---
 
 ## Open hardening items
 
-**5 open items** as of 2026-12-11 (one medium, four low), each held as a private draft advisory: three from the 2026-12-09 upstream sweep, scheduled as Task 197, and two from the 2026-12-11 sweep, scheduled as Task 209.
+**0 open items** as of 2026-12-11.
 
-Previously resolved items: the low draft advisory from the 2026-11-25 upstream sweep shipped in 0.24.0 and was published the same day (`GHSA-4gjv-hw6c-9pxh`: per-issuance challenge nonce, mppx #1273 / mpp-rs #718 — `MPP.Challenge.Meta`, `require_challenge_nonce/2` in `tempo.ex`).
+Previously resolved items: the five draft advisories from the 2026-12-09 and 2026-12-11 upstream sweeps (Tasks 197 and 209) shipped in 0.28.0 and were published the same day (`GHSA-3jq8-c4v9-8rgc`, `GHSA-m9cm-wcwc-4597`, `GHSA-997m-qqc7-78jr`, `GHSA-8vp9-4w6x-q253`, `GHSA-wvfm-h2f7-fmh6`).
+
+Earlier: the low draft advisory from the 2026-11-25 upstream sweep shipped in 0.24.0 and was published the same day (`GHSA-4gjv-hw6c-9pxh`: per-issuance challenge nonce, mppx #1273 / mpp-rs #718 — `MPP.Challenge.Meta`, `require_challenge_nonce/2` in `tempo.ex`).
 
 Earlier: the three low draft advisories from the 2026-11-04 upstream sweep shipped in 0.22.1 and were published after the Hex release (`GHSA-r5w8-h5v2-3g34`, `GHSA-388w-957g-grcq`, `GHSA-4j54-j2qx-w4c9`).
 
