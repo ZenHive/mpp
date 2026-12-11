@@ -509,4 +509,66 @@ defmodule MPP.Client.Transport.WebSocketTest do
       assert state.pay_count == 0
     end
   end
+
+  describe "check_url/1 (HTTPS-only mode)" do
+    test "passes wss and ws to a loopback host" do
+      assert :ok = Transport.check_url("wss://ws.example.com/socket")
+      assert :ok = Transport.check_url("ws://localhost:4000/socket")
+      assert :ok = Transport.check_url("ws://127.0.0.1/socket")
+      assert :ok = Transport.check_url(URI.parse("ws://[::1]:4000/socket"))
+    end
+
+    test "refuses ws and http to any other host" do
+      assert {:error, {:https_required, "ws://ws.example.com"}} = Transport.check_url("ws://ws.example.com/socket")
+      assert {:error, {:https_required, "ws://10.0.0.1:4000"}} = Transport.check_url("WS://10.0.0.1:4000/socket")
+      assert {:error, {:https_required, "http://ws.example.com"}} = Transport.check_url("http://ws.example.com/")
+    end
+  end
+
+  describe "Retry.new/1 with require_https" do
+    test "a plain ws URL outside loopback never pays and never reconnects" do
+      state = Retry.new(require_https: true, url: "ws://ws.example.com/socket")
+
+      refute Retry.should_pay?(state)
+      refute Retry.reconnect?(state)
+      assert {{:fatal, :https_required}, state} = Retry.transition(state, :challenge)
+      assert {{:fatal, :https_required}, state} = Retry.transition(state, :pay_started)
+      assert {{:fatal, :https_required}, state} = Retry.transition(state, :connection_dropped)
+      assert state.pay_count == 0
+      refute state.payment_in_flight?
+    end
+
+    test "a loopback URL with a port outside 0..65535 never pays" do
+      for url <- ["ws://localhost:65536", "http://localhost:65536", %URI{scheme: "ws", host: "127.0.0.1", port: -1}] do
+        state = Retry.new(require_https: true, url: url)
+        refute Retry.should_pay?(state)
+        assert {{:fatal, :https_required}, _state} = Retry.transition(state, :pay_started)
+        assert {:error, {:https_required, _origin}} = Transport.check_url(url)
+      end
+    end
+
+    test "wss and loopback ws URLs pay as usual" do
+      for url <- ["wss://ws.example.com/socket", "ws://127.0.0.1:4000/socket", URI.parse("ws://localhost/socket")] do
+        state = Retry.new(require_https: true, url: url)
+        assert Retry.should_pay?(state)
+        assert {:continue, state} = Retry.transition(state, :pay_started)
+        assert state.pay_count == 1
+      end
+    end
+
+    test "is off by default: a plain ws URL pays" do
+      for opts <- [[], [url: "ws://ws.example.com/socket"], [require_https: false, url: "ws://ws.example.com/socket"]] do
+        assert {:continue, _state} = Retry.transition(Retry.new(opts), :pay_started)
+      end
+    end
+
+    test "needs :url and a boolean" do
+      assert_raise ArgumentError, ~r/:require_https needs :url/, fn -> Retry.new(require_https: true) end
+      assert_raise ArgumentError, ~r/:require_https needs :url/, fn -> Retry.new(require_https: true, url: nil) end
+
+      assert_raise ArgumentError, ~r/Retry.new\/1 :require_https must be a boolean/, fn ->
+        Retry.new(require_https: 1, url: "wss://ws.example.com")
+      end
+    end
+  end
 end

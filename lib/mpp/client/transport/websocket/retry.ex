@@ -37,6 +37,14 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
       one that is running. `:receipt_timeout` while the deadline is armed
       latches `:receipt_timeout`.
 
+  ## HTTPS-only mode
+
+  `new/1` with `require_https: true` takes the socket `:url`. For a plain
+  `ws:` URL outside loopback (`MPP.HTTPS`) the state starts latched with
+  `:https_required`: `should_pay?/1` and `reconnect?/1` are false and every
+  transition, `:pay_started` included, is `{:fatal, :https_required}`, so no
+  credential is created for that socket.
+
   ## Timers are the caller's
 
   This module holds no timer. On `{:arm_receipt_deadline, ms}` the caller
@@ -144,7 +152,8 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
     params: [
       opts: [
         kind: :value,
-        description: "Optional :max_retries, :max_payments, :retry_interval_ms, :handshake_timeout_ms"
+        description:
+          "Optional :max_retries, :max_payments, :retry_interval_ms, :handshake_timeout_ms, :require_https with :url"
       ]
     ],
     returns: %{type: :struct, description: "`MPP.Client.Transport.WebSocket.Retry` state"}
@@ -152,12 +161,34 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
 
   @spec new(keyword()) :: t()
   def new(opts \\ []) when is_list(opts) do
-    struct!(__MODULE__,
+    __MODULE__
+    |> struct!(
       max_retries: Keyword.get(opts, :max_retries, @default_max_retries),
       max_payments: Keyword.get(opts, :max_payments, @default_max_payments),
       retry_interval_ms: Keyword.get(opts, :retry_interval_ms, @default_retry_interval_ms),
       handshake_timeout_ms: Keyword.get(opts, :handshake_timeout_ms, @default_handshake_timeout_ms)
     )
+    |> require_https(opts)
+  end
+
+  # The socket URL is the caller's; a state for a refused one never pays.
+  defp require_https(state, opts) do
+    where = "MPP.Client.Transport.WebSocket.Retry.new/1"
+
+    if MPP.HTTPS.validate_option!(Keyword.get(opts, :require_https, false), where) do
+      case Keyword.fetch(opts, :url) do
+        {:ok, url} when is_binary(url) or is_struct(url, URI) ->
+          case MPP.HTTPS.check_url(url) do
+            :ok -> state
+            {:error, {:https_required, _origin}} -> %{state | fatal?: true, fatal_reason: :https_required}
+          end
+
+        _missing ->
+          raise ArgumentError, "#{where} :require_https needs :url, the socket URL (string or URI)"
+      end
+    else
+      state
+    end
   end
 
   api(:transition, "Apply a connection or payment event and return the next disposition plus updated state.",

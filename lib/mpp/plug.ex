@@ -87,6 +87,18 @@ defmodule MPP.Plug do
       `header="Payment-Authorization"` and credentials are read from that
       field only, leaving `Authorization` free for ordinary authentication
       (mppx / mpp-rs `requiresAuth`)
+    * `:require_https` — (optional, default `false`) HTTPS-only mode. When
+      `true`, a request that did not arrive over HTTPS is answered `400`
+      (`bad-request` problem, no challenge) before any credential is read:
+      the first `X-Forwarded-Proto` value decides when the header is present,
+      otherwise the request passes with an `https` scheme or a loopback host
+      (`localhost`, `127.0.0.0/8`, `::1`). Behind a TLS-terminating proxy,
+      have it set `X-Forwarded-Proto`. See `MPP.HTTPS` (mppx `requireHttps`,
+      mpp-rs `require_https`; set here only, never from an environment
+      variable). `MPP.Transports.JsonRpc.Plug` applies it too; the
+      transport-neutral `MPP.Mcp.call/3` and `MPP.Transports.JsonRpc.call/3`
+      see no request and leave the check (`MPP.HTTPS.allows_request?/1`) to
+      the host
     * `:x402` — (optional) x402 v2 exact interoperability. A keyword list or
       map with `:facilitator` and `:accepts` (exact EVM requirements). When
       set, 402 responses also carry `PAYMENT-REQUIRED`, and a
@@ -191,6 +203,7 @@ defmodule MPP.Plug do
             intent: String.t(),
             session_store: SessionStore.store_ref() | nil,
             requires_auth: boolean(),
+            require_https: boolean(),
             x402: X402Plug.t() | nil
           }
 
@@ -208,6 +221,7 @@ defmodule MPP.Plug do
       intent: "charge",
       session_store: nil,
       requires_auth: false,
+      require_https: false,
       x402: nil
     ]
   end
@@ -262,6 +276,7 @@ defmodule MPP.Plug do
       intent: intent,
       session_store: session_store,
       requires_auth: validate_requires_auth!(Keyword.get(opts, :requires_auth, false)),
+      require_https: MPP.HTTPS.validate_option!(Keyword.get(opts, :require_https, false), "MPP.Plug"),
       x402:
         X402Plug.configure(Keyword.get(opts, :x402),
           digest: digest,
@@ -605,6 +620,23 @@ defmodule MPP.Plug do
   @impl Plug
   @spec call(Plug.Conn.t(), Config.t()) :: Plug.Conn.t()
   def call(conn, %Config{} = config) do
+    case refuse_insecure(conn, config) do
+      {:refused, conn} -> conn
+      :ok -> handshake(conn, config)
+    end
+  end
+
+  @doc false
+  # In HTTPS-only mode neither a challenge nor a credential crosses plain HTTP
+  # (refs/mppx/src/server/Mppx.ts `Https.allowsRequest`, refs/mpp-rs/src/server/axum.rs).
+  @spec refuse_insecure(Plug.Conn.t(), Config.t()) :: :ok | {:refused, Plug.Conn.t()}
+  def refuse_insecure(conn, %Config{require_https: true}) do
+    if MPP.HTTPS.allows_request?(conn), do: :ok, else: {:refused, send_error(conn, MPP.HTTPS.refusal())}
+  end
+
+  def refuse_insecure(_conn, %Config{}), do: :ok
+
+  defp handshake(conn, config) do
     # The credential count is settled before either payment path runs (mppx
     # extracts the credential first, refs/mppx/src/server/Mppx.ts).
     case extract_credential(conn, config) do

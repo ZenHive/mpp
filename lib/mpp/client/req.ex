@@ -9,6 +9,43 @@ defmodule MPP.Client.Req.PaidSend do
   @doc false
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
+    # Request steps ran again for this send and may have changed the URL or
+    # the proxy since the 402 was checked; this is what the adapter would send.
+    case check_https(request) do
+      :ok ->
+        send_paid(request)
+
+      {:error, refusal} ->
+        error = MPP.Client.Req.Error.exception(reason: refusal, message: MPP.HTTPS.refusal_message(refusal))
+        {%{request | response_steps: [], error_steps: []}, error}
+    end
+  end
+
+  # HTTPS-only mode for the URL and proxy `request` has now. `:ok` when the
+  # mode is off.
+  @doc false
+  @spec check_https(Req.Request.t()) :: :ok | {:error, MPP.HTTPS.refusal()}
+  def check_https(%Req.Request{} = request) do
+    case Req.Request.get_private(request, :mpp_client) do
+      %{require_https: true} -> MPP.HTTPS.check_url(request.url, proxy: proxy?(request))
+      _off -> :ok
+    end
+  end
+
+  # Req hands a proxy to Finch from `:connect_options` or from inline `:finch`
+  # pool options (`conn_opts: [proxy: ...]`, Req.Finch `finch_name_options/1`).
+  # Any `:proxy` key inside either counts, wherever it is nested.
+  defp proxy?(request) do
+    Enum.any?([:connect_options, :finch], &(request |> Req.Request.get_option(&1) |> names_proxy?()))
+  end
+
+  defp names_proxy?(%{} = options) when not is_struct(options), do: options |> Map.to_list() |> names_proxy?()
+  defp names_proxy?([_ | _] = options), do: Enum.any?(options, &names_proxy?/1)
+  defp names_proxy?({:proxy, _proxy}), do: true
+  defp names_proxy?({_key, value}), do: names_proxy?(value)
+  defp names_proxy?(_other), do: false
+
+  defp send_paid(request) do
     adapter = Req.Request.get_private(request, :mpp_adapter)
     answered = {__MODULE__, make_ref()}
 
@@ -273,6 +310,21 @@ defmodule MPP.Client.Req do
       in the `:budget` before the provider is asked for a credential. A
       refused payment is `{:error, %MPP.Client.PaymentLimitExceededError{}}`.
       While either is set, only `charge` challenges are paid.
+    * `:require_https` — (default `false`) HTTPS-only mode. When `true`, a 402
+      from a plain `http:` URL is not paid: the result is
+      `{:error, %MPP.Client.Req.Error{reason: {:https_required, origin}}}`
+      before a challenge is selected, so no provider is asked for a credential
+      and none is sent. Loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) stay
+      allowed, unless the request names a proxy in `:connect_options` or in
+      inline `:finch` options (`conn_opts: [proxy: ...]`), which would see the
+      credential. URL and proxy are checked again on the request that carries
+      the credential, after every request step ran: a step that moved it to a
+      refused URL or added a proxy gets the same error and the credential is
+      not sent, though the provider has created it by then. The unpaid first
+      request is sent as usual. A proxy of a pool started elsewhere and passed
+      as `finch: [name: ...]` is not visible here. See
+      `MPP.HTTPS` (mppx `requireHttps`, mpp-rs `require_https`; set here only,
+      never from an environment variable)
   """
   @spec attach(Req.Request.t(), keyword()) :: Req.Request.t()
   def attach(%Req.Request{} = request, opts) when is_list(opts) do
@@ -305,7 +357,8 @@ defmodule MPP.Client.Req do
       max_retries: max_retries,
       replayable_body: replayable_body_from_opts(opts),
       on_payment_required: approval_from_opts(opts),
-      spend: Spend.new(opts)
+      spend: Spend.new(opts),
+      require_https: MPP.HTTPS.validate_option!(Keyword.get(opts, :require_https, false), "MPP.Client.Req.attach/2")
     }
   end
 
@@ -525,6 +578,7 @@ defmodule MPP.Client.Req do
 
   defp pay_and_retry(request, response, config, retries, problem) do
     with :ok <- ensure_resendable_body(request, config, response),
+         :ok <- ensure_https(request),
          :ok <- ensure_same_origin(request),
          :ok <- ensure_not_redirected(request),
          {:ok, selection} <- selection_for(request, config),
@@ -607,6 +661,12 @@ defmodule MPP.Client.Req do
     |> Req.Request.delete_option(:follow_redirects)
     |> Req.Request.put_option(:redirect, false)
   end
+
+  # Refused before a challenge is selected, so nothing is signed or paid
+  # (refs/mppx/src/client/internal/Fetch.ts `Https.assertSecureUrl`,
+  # refs/mpp-rs/src/client/flow.rs `insecure`). `PaidSend` checks again what
+  # the paid retry sends, after its request steps ran.
+  defp ensure_https(request), do: PaidSend.check_https(request)
 
   defp ensure_same_origin(request) do
     original = Req.Request.get_private(request, :mpp_request_origin)
@@ -726,6 +786,8 @@ defmodule MPP.Client.Req do
   defp error_message(:payment_declined), do: "payment was declined by on_payment_required"
 
   defp error_message(:challenge_expired), do: "refusing to pay an expired challenge under a spending limit"
+
+  defp error_message({:https_required, _origin} = refusal), do: MPP.HTTPS.refusal_message(refusal)
 
   defp error_message({:untrusted_proof_realm, realm, origin}) do
     "refusing to sign a Tempo proof for realm #{inspect(realm)} from #{origin}; " <>

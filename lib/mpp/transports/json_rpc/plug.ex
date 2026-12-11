@@ -22,6 +22,10 @@ defmodule MPP.Transports.JsonRpc.Plug do
   and the MPP transport spec's `error.data.httpStatus: 402` field. Payment-gated
   notifications (JSON-RPC requests with no `id`) are dropped with HTTP 204.
 
+  With `require_https: true`, a request that did not arrive over HTTPS is
+  answered HTTP 400 with a `bad-request` problem before the body is read
+  (`MPP.HTTPS`).
+
   With `digest: true`, challenges omit the digest. The HTTP body is the
   JSON-RPC envelope, which carries the credential on retry.
   """
@@ -56,7 +60,14 @@ defmodule MPP.Transports.JsonRpc.Plug do
 
   @impl Plug
   @spec call(Plug.Conn.t(), state()) :: Plug.Conn.t()
-  def call(%Plug.Conn{} = conn, %{config: config, handler: handler}) do
+  def call(%Plug.Conn{} = conn, %{config: config} = state) do
+    case MPP.Plug.refuse_insecure(conn, config) do
+      {:refused, conn} -> conn
+      :ok -> handle(conn, state)
+    end
+  end
+
+  defp handle(conn, %{config: config, handler: handler}) do
     case read_json_rpc(conn) do
       {:ok, conn, request} when is_map(request) ->
         cond do

@@ -2113,4 +2113,202 @@ defmodule MPP.Client.ReqTest do
       end
     end
   end
+
+  # refs/mppx/src/client/internal/Fetch.ts `Https.assertSecureUrl` (before a
+  # credential is created), refs/mpp-rs/src/client/flow.rs `insecure`.
+  describe "require_https" do
+    defp counting_paid_plug do
+      header = challenge_header("tempo")
+      test_pid = self()
+
+      fn conn ->
+        authorization = Plug.Conn.get_req_header(conn, "authorization")
+        send(test_pid, {:request, conn.scheme, conn.host, authorization})
+
+        case authorization do
+          [] ->
+            conn
+            |> Plug.Conn.put_resp_header("www-authenticate", header)
+            |> Plug.Conn.send_resp(402, "pay")
+
+          ["Payment " <> _blob] ->
+            Plug.Conn.send_resp(conn, 200, "paid")
+        end
+      end
+    end
+
+    defp https_only_client(opts \\ []) do
+      client(counting_paid_plug(), [provider: {ProbedProvider, %{test_pid: self()}}, require_https: true] ++ opts)
+    end
+
+    test "refuses to pay a 402 from plain HTTP to a non-loopback host, before any provider is asked" do
+      assert {:error, %ClientReq.Error{reason: {:https_required, "http://example.com"}} = error} =
+               Req.get(https_only_client(), url: "http://example.com/resource")
+
+      assert Exception.message(error) ==
+               "refusing to send a payment credential to http://example.com: HTTPS is required"
+
+      # Only the unpaid request was sent; no challenge was selected, nothing was paid.
+      assert_received {:request, :http, "example.com", []}
+      refute_received {:request, _scheme, _host, _authorization}
+      refute_received {:supports?, _method}
+      refute_received {:paid, _method}
+    end
+
+    test "refuses before the approval hook and the spending limits see the challenge" do
+      req = https_only_client(on_payment_required: fn _challenge -> flunk("approval asked for a refused URL") end)
+
+      assert {:error, %ClientReq.Error{reason: {:https_required, "http://10.0.0.1:8080"}}} =
+               Req.get(req, url: "http://10.0.0.1:8080/resource")
+
+      refute_received {:paid, _method}
+    end
+
+    test "pays over https" do
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} =
+               Req.get(https_only_client(), url: "https://example.com/resource")
+
+      assert_received {:request, :https, "example.com", []}
+      assert_received {:request, :https, "example.com", ["Payment " <> _]}
+      assert_received {:paid, "tempo"}
+    end
+
+    test "pays plain HTTP to a loopback host" do
+      for url <- ["http://localhost:4000/resource", "http://127.0.0.1/resource", "http://[::1]:4000/resource"] do
+        assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(https_only_client(), url: url)
+        assert_received {:paid, "tempo"}
+      end
+    end
+
+    test "refuses plain HTTP to a loopback host when the request goes through a proxy" do
+      req = Req.merge(https_only_client(), connect_options: [proxy: {:http, "proxy.example", 8080, []}])
+
+      assert {:error, %ClientReq.Error{reason: {:https_required, "http://localhost:4000"}}} =
+               Req.get(req, url: "http://localhost:4000/resource")
+
+      refute_received {:paid, _method}
+
+      assert {:ok, %Req.Response{status: 200}} = Req.get(req, url: "https://example.com/resource")
+      assert_received {:paid, "tempo"}
+    end
+
+    test "refuses plain HTTP to a loopback host for a proxy in inline :finch options" do
+      for finch <- [
+            [conn_opts: [proxy: {:http, "proxy.example", 8080, []}]],
+            [size: 2, conn_opts: [transport_opts: [], proxy: {:https, "proxy.example", 443, []}]],
+            [pools: %{default: [conn_opts: [proxy: {:http, "proxy.example", 8080, []}]]}]
+          ] do
+        req = Req.merge(https_only_client(), finch: finch)
+
+        assert {:error, %ClientReq.Error{reason: {:https_required, "http://127.0.0.1:4000"}}} =
+                 Req.get(req, url: "http://127.0.0.1:4000/resource")
+
+        # No provider call and no send that carries a credential.
+        assert_received {:request, :http, "127.0.0.1", []}
+        refute_received {:request, _scheme, _host, _authorization}
+        refute_received {:supports?, _method}
+        refute_received {:paid, _method}
+      end
+    end
+
+    test "a :connect_options proxy leaves no provider call and no credential-bearing send" do
+      req = Req.merge(https_only_client(), connect_options: [timeout: 1_000, proxy: {:http, "proxy.example", 8080, []}])
+
+      assert {:error, %ClientReq.Error{reason: {:https_required, "http://[::1]:4000"}}} =
+               Req.get(req, url: "http://[::1]:4000/resource")
+
+      assert_received {:request, :http, "::1", []}
+      refute_received {:request, _scheme, _host, _authorization}
+      refute_received {:supports?, _method}
+      refute_received {:paid, _method}
+    end
+
+    test "inline :finch options without a proxy still pay a loopback URL" do
+      req = Req.merge(https_only_client(), finch: [conn_opts: [transport_opts: [timeout: 1_000]]])
+
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(req, url: "http://localhost:4000/resource")
+      assert_received {:paid, "tempo"}
+    end
+
+    # The paid retry runs every request step again. What a step turns the
+    # request into is checked where it is handed to the adapter.
+    defp changed_on_paid_retry(change) do
+      step = fn request ->
+        if Req.Request.get_header(request, "authorization") == [], do: request, else: change.(request)
+      end
+
+      Req.Request.append_request_steps(https_only_client(), change_paid_retry: step)
+    end
+
+    test "a request step that moves the paid retry to plain HTTP never reaches the adapter with the credential" do
+      req = changed_on_paid_retry(fn request -> %{request | url: URI.parse("http://example.com/resource")} end)
+
+      assert {:error, %ClientReq.Error{reason: {:https_required, "http://example.com"}} = error} =
+               Req.get(req, url: "https://example.com/resource")
+
+      assert Exception.message(error) =~ "HTTPS is required"
+
+      # The 402 came over HTTPS and was paid for; the credential then went nowhere.
+      assert_received {:request, :https, "example.com", []}
+      assert_received {:paid, "tempo"}
+      refute_received {:request, _scheme, _host, _authorization}
+    end
+
+    test "a request step that adds a proxy to a loopback paid retry never reaches the adapter with the credential" do
+      for change <- [
+            &Req.Request.put_option(&1, :connect_options, proxy: {:http, "proxy.example", 8080, []}),
+            &Req.Request.put_option(&1, :finch, conn_opts: [proxy: {:http, "proxy.example", 8080, []}])
+          ] do
+        assert {:error, %ClientReq.Error{reason: {:https_required, "http://localhost:4000"}}} =
+                 Req.get(changed_on_paid_retry(change), url: "http://localhost:4000/resource")
+
+        assert_received {:request, :http, "localhost", []}
+        assert_received {:paid, "tempo"}
+        refute_received {:request, _scheme, _host, _authorization}
+      end
+    end
+
+    test "a request step that keeps the paid retry on an allowed URL is sent" do
+      req = changed_on_paid_retry(fn request -> %{request | url: URI.parse("https://example.com/resource?paid=1")} end)
+
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(req, url: "https://example.com/resource")
+      assert_received {:request, :https, "example.com", ["Payment " <> _]}
+    end
+
+    test "without require_https the paid retry is not checked at the adapter" do
+      step = fn request ->
+        if Req.Request.get_header(request, "authorization") == [],
+          do: request,
+          else: %{request | url: URI.parse("http://example.com/resource")}
+      end
+
+      req =
+        counting_paid_plug()
+        |> client(provider: {ProbedProvider, %{test_pid: self()}})
+        |> Req.Request.append_request_steps(change_paid_retry: step)
+
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(req, url: "https://example.com/resource")
+    end
+
+    test "a non-402 answer over plain HTTP passes through" do
+      plug = fn conn -> Plug.Conn.send_resp(conn, 200, "free") end
+      req = client(plug, provider: {ProbedProvider, %{test_pid: self()}}, require_https: true)
+
+      assert {:ok, %Req.Response{status: 200, body: "free"}} = Req.get(req, url: "http://example.com/free")
+    end
+
+    test "is off by default and when false" do
+      for opts <- [[], [require_https: false]] do
+        req = client(counting_paid_plug(), [provider: {ProbedProvider, %{test_pid: self()}}] ++ opts)
+        assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(req, url: "http://example.com/resource")
+        assert_received {:paid, "tempo"}
+      end
+    end
+
+    test "raises on a value that is not a boolean" do
+      assert_raise ArgumentError, ~r/MPP.Client.Req.attach\/2 :require_https must be a boolean/, fn ->
+        ClientReq.attach(Req.new(), provider: TempoProvider, require_https: "true")
+      end
+    end
+  end
 end

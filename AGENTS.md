@@ -599,6 +599,7 @@ MPP.Discovery.PaymentInfo  — Parse/normalize the x-payment-info discovery exte
 MPP.Telemetry              — Server-side payment telemetry events for challenges, verification, receipts
 MPP.Expires                — Expiration helpers: seconds/minutes/hours/days/weeks/months/years, assert!
 MPP.DID                    — DID helpers for EVM credential sources
+MPP.HTTPS                  — HTTPS-only mode rules behind `require_https: true` (loopback_host?, allows_request?, check_url); never an environment variable
 MPP.Demo.Method            — Toy payment method accepting "demo-token" (for mix mpp.demo)
 MPP.Demo.Router            — Plug.Router demo server with protected /resource endpoint
 ```

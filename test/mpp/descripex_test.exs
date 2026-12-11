@@ -38,6 +38,7 @@ defmodule MPP.DescripexTest do
     MPP.Amount,
     MPP.Expires,
     MPP.DID,
+    MPP.HTTPS,
     MPP.JCS,
     MPP.Verifier,
     MPP.Mcp,

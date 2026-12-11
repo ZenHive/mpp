@@ -416,6 +416,24 @@ plug MPP.Plug,
 
 Every key must be at least 32 bytes. Remove the old key once the challenges issued under it have expired (`:expires_in`, 300 seconds by default). The same option works for `MPP.Mcp`, `MPP.Transports.JsonRpc`, `MPP.Transports.WebSocket` and `MPP.Verifier`.
 
+### HTTPS-only mode
+
+`require_https: true` refuses Payment over plain HTTP. It is off by default and is set only as an option; no environment variable is read.
+
+```elixir
+plug MPP.Plug,
+  require_https: true,
+  secret_key: secret,
+  realm: "api.example.com",
+  method: MPP.Methods.Stripe,
+  amount: "1000",
+  currency: "usd"
+```
+
+`MPP.Plug` then answers a request that did not arrive over HTTPS with `400` and no challenge. The first `X-Forwarded-Proto` value decides when the header is present, so a TLS-terminating proxy must set it; without the header the request passes with an `https` scheme or a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+
+On the client, `MPP.Client.Req.attach(req, provider: provider, require_https: true)` returns an error instead of paying a 402 from a plain `http:` URL outside loopback, before any credential is created. `MPP.Client.MCP.new/1` takes the option with `:url`, and `MPP.Client.Transport.WebSocket.Retry.new/1` with the socket `:url`. The rules are in `MPP.HTTPS`.
+
 ### Recurring subscriptions
 
 Set `intent: "subscription"` with `period_unit` and `period_count` to use the
@@ -497,6 +515,7 @@ The server can offer multiple payment methods in a single 402 response. The agen
 | `MPP.Amount` | Amount/decimals helpers: `parse_units`, `with_base_units`, `parse_dollar_amount` |
 | `MPP.Expires` | Expiration helpers: `seconds`, `minutes`, `hours`, `days`, `weeks`, `months`, `years`, `assert!` |
 | `MPP.DID` | DID helpers for EVM credential sources |
+| `MPP.HTTPS` | HTTPS-only mode rules behind `require_https: true`: loopback hosts, `X-Forwarded-Proto`, client URL check |
 | `MPP.Method` | Behaviour for pluggable payment methods |
 | `MPP.Intents.Charge` | Charge intent request schema |
 | `MPP.Intents.Session` | Session intent request schema (pay-as-you-go) |

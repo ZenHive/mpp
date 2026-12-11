@@ -267,4 +267,53 @@ defmodule MPP.Transports.JsonRpc.PlugTest do
       RpcPlug.init(secret_key: @secret_key, realm: @realm, method: DemoMethod, amount: "1", currency: "usd")
     end
   end
+
+  describe "require_https" do
+    defp https_only_post(url, headers \\ []) do
+      opts =
+        RpcPlug.init(
+          handler: &PaidRouter.handle/1,
+          secret_key: @secret_key,
+          realm: @realm,
+          method: DemoMethod,
+          amount: "1000",
+          currency: "usd",
+          store: false,
+          require_https: true
+        )
+
+      body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_chainId", "params" => []})
+
+      headers
+      |> Enum.reduce(conn(:post, url, body), fn {name, value}, conn -> put_req_header(conn, name, value) end)
+      |> RpcPlug.call(opts)
+    end
+
+    test "answers plain HTTP to a non-loopback host with a 400 problem and no challenge" do
+      conn = https_only_post("http://rpc.example.com/rpc")
+
+      assert conn.halted
+      assert conn.status == 400
+      assert get_resp_header(conn, "www-authenticate") == []
+
+      assert decode(conn) == %{
+               "type" => "https://paymentauth.org/problems/bad-request",
+               "title" => "Bad Request",
+               "status" => 400,
+               "detail" => "Payment requires HTTPS"
+             }
+    end
+
+    test "passes https, a forwarded https and a loopback host to the payment handshake" do
+      for {url, headers} <- [
+            {"https://rpc.example.com/rpc", []},
+            {"http://rpc.example.com/rpc", [{"x-forwarded-proto", "https"}]},
+            {"http://127.0.0.1:4000/rpc", []}
+          ] do
+        conn = https_only_post(url, headers)
+        assert conn.status == 200
+        assert decode(conn)["error"]["code"] == JsonRpc.payment_required_code()
+      end
+    end
+  end
 end

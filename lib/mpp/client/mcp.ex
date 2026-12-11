@@ -21,6 +21,11 @@ defmodule MPP.Client.MCP do
   string in the provider's `:trusted_tempo_proof_realms`
   (see `MPP.Client.Providers.Tempo`).
 
+  With `require_https: true` the client pays only for an endpoint `:url` that
+  HTTPS-only mode allows (`MPP.HTTPS`): a payment-required answer from a plain
+  `http:` or `ws:` endpoint outside loopback is `{:error, {:https_required, origin}}`
+  before a challenge is selected, so no credential is created or sent.
+
   Approval runs **after** challenge selection and **before** each payment —
   matching `refs/mppx/src/mcp/client/McpClient.ts`. A declined approval neither
   pays nor retries.
@@ -49,11 +54,18 @@ defmodule MPP.Client.MCP do
           provider: MultiProvider.t(),
           selection: SelectionPolicy.t(),
           on_payment_required: approval() | nil,
-          spend: Spend.t() | nil
+          spend: Spend.t() | nil,
+          require_https: boolean(),
+          url: String.t() | URI.t() | :local | nil
         }
 
   @enforce_keys [:provider]
-  defstruct provider: nil, selection: SelectionPolicy.default(), on_payment_required: nil, spend: nil
+  defstruct provider: nil,
+            selection: SelectionPolicy.default(),
+            on_payment_required: nil,
+            spend: nil,
+            require_https: false,
+            url: nil
 
   api(:new, "Build a payment-aware MCP client from provider and policy options.",
     params: [
@@ -84,14 +96,28 @@ defmodule MPP.Client.MCP do
       in the `:budget` before the provider is asked for a credential. A
       refused payment is `{:error, %MPP.Client.PaymentLimitExceededError{}}`.
       While either is set, only `charge` challenges are paid.
+    * `:require_https` — (default `false`) HTTPS-only mode, see `MPP.HTTPS`
+      (mppx `requireHttps`, mpp-rs `require_https`; set here only, never from
+      an environment variable). Needs `:url`.
+    * `:url` — the endpoint `send_fun` sends to, as a string or `URI`
+      (`https:`, `http:`, `wss:` or `ws:`), or `:local` for a transport that
+      does not leave the machine (stdio, in-process). Read only under
+      `:require_https`, where it is required: `send_fun` is opaque, so the
+      endpoint cannot be checked without it. The caller keeps `:url` and
+      `send_fun` in step, and `send_fun` must not follow a redirect to
+      another origin.
   """
   @spec new(keyword()) :: t()
   def new(opts) when is_list(opts) do
+    require_https = MPP.HTTPS.validate_option!(Keyword.get(opts, :require_https, false), "MPP.Client.MCP.new/1")
+
     %__MODULE__{
       provider: normalize_provider!(Keyword.get(opts, :provider)),
       selection: selection_from_opts(opts),
       on_payment_required: approval_from_opts(opts, :new),
-      spend: Spend.new(opts)
+      spend: Spend.new(opts),
+      require_https: require_https,
+      url: url_from_opts!(opts, require_https)
     }
   end
 
@@ -114,6 +140,7 @@ defmodule MPP.Client.MCP do
     },
     errors: [
       :payment_declined,
+      :https_required,
       :no_supported_challenge,
       :legacy_unicode_escape,
       :malformed_envelope,
@@ -175,7 +202,8 @@ defmodule MPP.Client.MCP do
   defp payable?(response, _payments_made), do: MCPTransport.rechallenge?(response)
 
   defp pay_and_continue(client, request, response, send_fun, hook, payments_made) do
-    with :ok <- check_broadcast_credential(request, response),
+    with :ok <- check_https(client),
+         :ok <- check_broadcast_credential(request, response),
          {:ok, challenges} <- MCPTransport.get_challenges(response),
          {:ok, challenge} <- Transport.select_challenge(challenges, client.provider, selection: client.selection),
          {:ok, _requirement} <- Spend.check(client.spend, challenge),
@@ -187,6 +215,28 @@ defmodule MPP.Client.MCP do
         {:ok, next} -> handle_response(client, paid, next, send_fun, hook, payments_made + 1)
         {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(client.provider, credential, cause: cause)}
       end
+    end
+  end
+
+  # Refused before a challenge is selected, so nothing is signed or paid
+  # (refs/mppx/src/mcp/client/McpClient.ts `assertTransport`,
+  # refs/mpp-rs/src/mcp/client.rs `https_refusal`).
+  defp check_https(%__MODULE__{require_https: true, url: :local}), do: :ok
+  defp check_https(%__MODULE__{require_https: true, url: url}), do: MPP.HTTPS.check_url(url)
+  defp check_https(%__MODULE__{}), do: :ok
+
+  defp url_from_opts!(opts, require_https) do
+    case Keyword.get(opts, :url) do
+      nil when require_https ->
+        raise ArgumentError,
+              "MPP.Client.MCP.new/1 :require_https needs :url, the endpoint send_fun sends to " <>
+                "(or :local for a stdio or in-process transport)"
+
+      url when is_nil(url) or url == :local or is_binary(url) or is_struct(url, URI) ->
+        url
+
+      other ->
+        raise ArgumentError, "MPP.Client.MCP.new/1 :url must be a string, a URI or :local, got: #{inspect(other)}"
     end
   end
 

@@ -2843,4 +2843,224 @@ defmodule MPP.PlugTest do
   defp session_sign(amount) do
     SessionSigning.sign_voucher(@session_channel_id, amount, @session_escrow, 42_431)
   end
+
+  # Rules: refs/mppx/src/server/Mppx.ts `Https.allowsRequest` / `Https.refusal`,
+  # refs/mpp-rs/src/https.rs `allows_http_request`.
+  describe "require_https" do
+    defp assert_https_refusal(conn) do
+      assert conn.halted
+      assert conn.status == 400
+      assert Plug.Conn.get_resp_header(conn, "www-authenticate") == []
+      assert Plug.Conn.get_resp_header(conn, "payment-required") == []
+      assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+      assert ["application/problem+json" <> _] = Plug.Conn.get_resp_header(conn, "content-type")
+
+      assert decode_json_body(conn) == %{
+               "type" => "https://paymentauth.org/problems/bad-request",
+               "title" => "Bad Request",
+               "status" => 400,
+               "detail" => "Payment requires HTTPS"
+             }
+    end
+
+    defp assert_challenged(conn) do
+      assert conn.status == 402
+      assert [_challenge] = Plug.Conn.get_resp_header(conn, "www-authenticate")
+    end
+
+    test "answers plain HTTP to a non-loopback host with 400 and no challenge" do
+      config = init_config(require_https: true)
+
+      :get
+      |> Plug.Test.conn("http://api.test.com/premium")
+      |> call_plug(config)
+      |> assert_https_refusal()
+    end
+
+    test "does not accept a valid credential over plain HTTP" do
+      config = init_config(require_https: true)
+
+      conn =
+        :get
+        |> Plug.Test.conn("http://api.test.com/premium")
+        |> Plug.Conn.put_req_header("authorization", build_authorization_header(config))
+        |> call_plug(config)
+
+      assert_https_refusal(conn)
+      refute Map.has_key?(conn.assigns, :mpp_receipt)
+    end
+
+    test "passes an https request: challenge without and receipt with a credential" do
+      config = init_config(require_https: true)
+
+      :get |> Plug.Test.conn("https://api.test.com/premium") |> call_plug(config) |> assert_challenged()
+
+      paid =
+        :get
+        |> Plug.Test.conn("https://api.test.com/premium")
+        |> Plug.Conn.put_req_header("authorization", build_authorization_header(config))
+        |> call_plug(config)
+
+      refute paid.halted
+      assert %Receipt{} = paid.assigns.mpp_receipt
+    end
+
+    test "passes when the first X-Forwarded-Proto value is https" do
+      config = init_config(require_https: true)
+
+      for value <- ["https", "HTTPS", " https ", "https, http", " Https ,http"] do
+        :get
+        |> Plug.Test.conn("http://api.test.com/premium")
+        |> Plug.Conn.put_req_header("x-forwarded-proto", value)
+        |> call_plug(config)
+        |> assert_challenged()
+      end
+    end
+
+    test "a present X-Forwarded-Proto that is not https refuses, whatever scheme and host say" do
+      config = init_config(require_https: true)
+
+      for value <- ["http", "http, https", "", "wss"],
+          url <- ["http://api.test.com/premium", "https://api.test.com/premium", "http://localhost/premium"] do
+        :get
+        |> Plug.Test.conn(url)
+        |> Plug.Conn.put_req_header("x-forwarded-proto", value)
+        |> call_plug(config)
+        |> assert_https_refusal()
+      end
+    end
+
+    test "passes plain HTTP to a loopback host" do
+      config = init_config(require_https: true)
+
+      for url <- [
+            "http://localhost/premium",
+            "http://LOCALHOST:4000/premium",
+            "http://127.0.0.1:4000/premium",
+            "http://127.9.9.9/premium",
+            "http://[::1]:4000/premium"
+          ] do
+        :get |> Plug.Test.conn(url) |> call_plug(config) |> assert_challenged()
+      end
+
+      # Cowboy hands a bracketed IPv6 host to Plug.
+      conn = %{Plug.Test.conn(:get, "/premium") | host: "[::1]"}
+      conn |> call_plug(config) |> assert_challenged()
+    end
+
+    test "refuses hosts that only look like loopback" do
+      config = init_config(require_https: true)
+
+      for host <- ["localhost.", "app.localhost", "127.0.0.1.example.com", "10.0.0.1", "[::ffff:127.0.0.1]"] do
+        conn = %{Plug.Test.conn(:get, "/premium") | host: host}
+        conn |> call_plug(config) |> assert_https_refusal()
+      end
+    end
+
+    test "refuses malformed hosts that start like a loopback host" do
+      config = init_config(require_https: true)
+
+      for host <- [
+            "[::1]evil.com",
+            "[::1]:abc",
+            "[::1]:65536",
+            "[localhost]",
+            "[127.0.0.1]",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "localhost:99999",
+            "localhost:evil.com",
+            "localhost@evil.com",
+            " localhost"
+          ] do
+        conn = %{Plug.Test.conn(:get, "/premium") | host: host}
+        conn |> call_plug(config) |> assert_https_refusal()
+
+        paying = Plug.Conn.put_req_header(conn, "authorization", build_authorization_header(config))
+        paying = call_plug(paying, config)
+        assert_https_refusal(paying)
+        refute Map.has_key?(paying.assigns, :mpp_receipt)
+      end
+    end
+
+    test "refuses an x402 payment over plain HTTP before the facilitator is called" do
+      test_pid = self()
+
+      facilitator = %{
+        verify: fn payload, _requirements ->
+          send(test_pid, {:facilitator, :verify})
+          {:ok, %{"isValid" => true, "payer" => get_in(payload, ["payload", "authorization", "from"])}}
+        end,
+        settle: fn payload, requirements ->
+          send(test_pid, {:facilitator, :settle})
+
+          {:ok,
+           %{
+             "success" => true,
+             "transaction" => "0x" <> String.duplicate("ab", 32),
+             "network" => requirements["network"],
+             "payer" => get_in(payload, ["payload", "authorization", "from"])
+           }}
+        end
+      }
+
+      accept = %{
+        "scheme" => "exact",
+        "network" => "eip155:84532",
+        "amount" => "10000",
+        "asset" => "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+        "payTo" => "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "maxTimeoutSeconds" => 300,
+        "extra" => %{"name" => "USDC", "version" => "2"}
+      }
+
+      config = init_config(require_https: true, x402: [facilitator: facilitator, accepts: [accept]])
+
+      # A payment the route accepts: signed for the offer it makes over HTTPS.
+      offered = :get |> Plug.Test.conn("https://api.test.com/premium") |> call_plug(config)
+      assert offered.status == 402
+      [required] = Plug.Conn.get_resp_header(offered, "payment-required")
+      assert {:ok, [challenge]} = MPP.X402.challenges_from_header(required)
+
+      assert {:ok, payload} =
+               MPP.X402.Exact.sign(challenge, %{private_key: MPP.Test.EVMAuthorization.private_key(), networks: [84_532]})
+
+      {:ok, signature} = MPP.X402.Headers.encode_payment_signature(payload)
+
+      :get
+      |> Plug.Test.conn("http://api.test.com/premium")
+      |> Plug.Conn.put_req_header("payment-signature", signature)
+      |> call_plug(config)
+      |> assert_https_refusal()
+
+      refute_received {:facilitator, _call}
+
+      # The same signature over HTTPS reaches the facilitator and settles.
+      paid =
+        :get
+        |> Plug.Test.conn("https://api.test.com/premium")
+        |> Plug.Conn.put_req_header("payment-signature", signature)
+        |> call_plug(config)
+
+      refute paid.halted
+      assert paid.assigns.x402_settlement["success"]
+      assert_received {:facilitator, :verify}
+      assert_received {:facilitator, :settle}
+    end
+
+    test "is off by default and when false" do
+      for config <- [init_config(), init_config(require_https: false)] do
+        refute config.require_https
+        :get |> Plug.Test.conn("http://api.test.com/premium") |> call_plug(config) |> assert_challenged()
+      end
+    end
+
+    test "raises on a value that is not a boolean" do
+      for value <- ["true", 1, nil, :yes] do
+        assert_raise ArgumentError, ~r/MPP.Plug :require_https must be a boolean/, fn ->
+          init_config(require_https: value)
+        end
+      end
+    end
+  end
 end

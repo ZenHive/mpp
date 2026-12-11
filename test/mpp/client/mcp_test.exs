@@ -995,4 +995,114 @@ defmodule MPP.Client.MCPTest do
       end
     end
   end
+
+  # refs/mppx/src/mcp/client/McpClient.ts `assertTransport` (before a challenge
+  # is selected), refs/mpp-rs/src/mcp/client.rs
+  # `https_only_mode_refuses_to_pay_plain_http_resources`.
+  describe "require_https" do
+    defp counting_server do
+      server = local_server()
+      test_pid = self()
+
+      fn request ->
+        send(test_pid, {:sent, ClientTransportMCP.credential?(request)})
+        server.(request)
+      end
+    end
+
+    defp https_only(url, opts \\ []) do
+      ClientMCP.new([provider: {DemoProvider, %{test_pid: self()}}, require_https: true, url: url] ++ opts)
+    end
+
+    test "refuses to pay for a plain http or ws endpoint outside loopback, before a credential is created" do
+      for {url, origin} <- [
+            {"http://mcp.example.test/mcp", "http://mcp.example.test"},
+            {"ws://mcp.example.test:9000/mcp", "ws://mcp.example.test:9000"},
+            {URI.parse("http://10.0.0.1/mcp"), "http://10.0.0.1"},
+            {"http://localhost:65536", "http://localhost:65536"},
+            {"ws://localhost:65536/mcp", "ws://localhost:65536"},
+            {%URI{scheme: "http", host: "localhost", port: -1}, "http://localhost:-1"}
+          ] do
+        hook = fn _challenge -> flunk("approval asked for a refused endpoint") end
+
+        assert {:error, {:https_required, ^origin}} =
+                 ClientMCP.call(https_only(url, on_payment_required: hook), json_rpc_request(), counting_server())
+
+        # Only the unpaid call was sent.
+        assert_received {:sent, false}
+        refute_received {:sent, _credential?}
+        refute_received {:paid, _method, _id}
+        refute_received {:handled, _id}
+      end
+    end
+
+    test "refuses a -32043 re-challenge the same way" do
+      challenge = make_challenge("demo")
+
+      send_fun = fn request ->
+        send(self(), {:sent, ClientTransportMCP.credential?(request)})
+
+        %{
+          "jsonrpc" => "2.0",
+          "id" => request["id"],
+          "error" => Mcp.verification_failed_error([challenge], MPP.Errors.new(:verification_failed, "no"))
+        }
+      end
+
+      assert {:error, {:https_required, "http://mcp.example.test"}} =
+               ClientMCP.call(https_only("http://mcp.example.test/mcp"), json_rpc_request(), send_fun)
+
+      assert_received {:sent, false}
+      refute_received {:sent, _credential?}
+      refute_received {:paid, _method, _id}
+    end
+
+    test "pays for https, wss, loopback and :local endpoints" do
+      for url <- [
+            "https://mcp.example.test/mcp",
+            "wss://mcp.example.test/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "ws://localhost:8080/mcp",
+            "http://[::1]:8080/mcp",
+            :local
+          ] do
+        assert {:ok, %{"result" => %{"content" => [_]}}} =
+                 ClientMCP.call(https_only(url), json_rpc_request(), counting_server())
+
+        assert_received {:sent, false}
+        assert_received {:sent, true}
+        assert_received {:paid, "demo", _id}
+      end
+    end
+
+    test "a call that needs no payment passes for any endpoint" do
+      send_fun = fn request -> %{"jsonrpc" => "2.0", "id" => request["id"], "result" => %{"content" => []}} end
+
+      assert {:ok, %{"result" => %{"content" => []}}} =
+               ClientMCP.call(https_only("http://mcp.example.test/mcp"), json_rpc_request(), send_fun)
+    end
+
+    test "is off by default: a plain http endpoint is paid" do
+      for opts <- [[], [url: "http://mcp.example.test/mcp"], [require_https: false, url: "http://mcp.example.test/mcp"]] do
+        client = ClientMCP.new([provider: {DemoProvider, %{test_pid: self()}}] ++ opts)
+        refute client.require_https
+        assert {:ok, %{"result" => _}} = ClientMCP.call(client, json_rpc_request(), local_server())
+        assert_received {:paid, "demo", _id}
+      end
+    end
+
+    test "new/1 needs :url under require_https and validates both options" do
+      assert_raise ArgumentError, ~r/:require_https needs :url/, fn ->
+        ClientMCP.new(provider: DemoProvider, require_https: true)
+      end
+
+      assert_raise ArgumentError, ~r/:url must be a string, a URI or :local/, fn ->
+        ClientMCP.new(provider: DemoProvider, require_https: true, url: 42)
+      end
+
+      assert_raise ArgumentError, ~r/MPP.Client.MCP.new\/1 :require_https must be a boolean/, fn ->
+        ClientMCP.new(provider: DemoProvider, require_https: "true", url: "https://mcp.example.test")
+      end
+    end
+  end
 end

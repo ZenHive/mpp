@@ -59,6 +59,7 @@ defmodule MPP do
     * `MPP.Amount` — Amount/decimals helpers (parse_units, dollar parsing)
     * `MPP.Expires` — Expiration timestamp helpers (duration offsets, assert!)
     * `MPP.DID` — DID helpers for EVM credential sources
+    * `MPP.HTTPS` — HTTPS-only mode rules (`require_https: true`): loopback hosts, X-Forwarded-Proto, client URLs
     * `MPP.JCS` — RFC 8785 JSON Canonicalization Scheme for HMAC interop
     * `MPP.Verifier` — Transport-neutral payment credential verification
     * `MPP.Mcp` — MCP (JSON-RPC) transport constants and helpers
@@ -112,6 +113,7 @@ defmodule MPP do
       MPP.Amount,
       MPP.Expires,
       MPP.DID,
+      MPP.HTTPS,
       MPP.JCS,
       MPP.Verifier,
       MPP.Mcp,
