@@ -5233,15 +5233,22 @@ shipped_in = "6074e0b03db2e95a3c44b57c9633c848ade50aa7"
 id = "204"
 phase = 4
 bundle = "tempo"
-status = "pending"
+status = "done"
 title = "Tempo charge: late hash grace, lost-response recovery and skipping unpayable offers"
 scores = { d = 6, b = 6, u = 5 }
 acceptance_criteria = ["An opt-in grace period (default 0) accepts a hash credential presented after challenge expiry when its transaction was included before expiry", "A settled credential resent after a lost response gets the stored receipt once per challenge, only for GET/HEAD or digest-bound challenges", "The client skips a Tempo offer it cannot pay (push-only, or splits it cannot build) and falls through to a payable offer instead of failing", "Live Moderato test for the grace path"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = 'Three payer-protection features both references have and we lack. Grace: mppx #1378 (7e3094a, credentialGraceMs in refs/mppx/src/tempo/server/Charge.ts) and mpp-rs #798 (7ce584a, refs/mpp-rs/src/protocol/methods/tempo/method/hash_credential.rs); our expiry is hard (lib/mpp/verifier.ex) and the _mppx_expiry_grace marker is only rejected as reserved, so a hash mined in time but presented late is lost money for the payer. Recovery: mppx #1380 (06446e3, refs/mppx/src/internal/PaymentReplay.ts); here a resent settled credential gets "already used". It needs a per-value expiry on the store. Offer skipping: mppx #1372 canHandleChallenge (refs/mppx/src/tempo/client/Charge.ts); our MultiProvider selects by method and intent only, and the client validates split recipients without building split transfers. Read the current upstream code; the cited commits were followed by fixes.'
+implemented = "Added opt-in Tempo charge credential_grace_ms (default 0, signed _mppx_expiry_grace marker, on-chain block timestampMillis check before expiry, extended hash replay TTL), one-shot lost-response receipt recovery for GET/HEAD or digest-bound Tempo charge challenges via MPP.Methods.Tempo.PaymentReplay, unpayable Tempo offer skipping (push-only, splits, pin mismatches) in Providers.Tempo/SelectionPolicy, and live Moderato grace integration test"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "format, compile --warnings-as-errors, 1089/1089 focused unit tests, live Moderato grace test (blocks 48395829 accepted & 48395860 rejected) + 4 live Moderato recovery tests, Claude review APPROVE"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "9f6bc25e610c788bfa8fa42b632492b2da49c23f"
 
 [[task]]
 id = "205"
