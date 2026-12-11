@@ -5127,7 +5127,7 @@ shipped_in = "48a4fad8784956abcd56fb4baf8b335ffc5f8ef4"
 id = "199"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Per-request body digest route option"
 scores = { d = 6, b = 7, u = 6 }
 acceptance_criteria = ["A route with digest: true issues each challenge with the digest of that request's raw body and rejects a credential presented with a different body", "A request without a body gets no digest on such a route", "x402 on a digest challenge requires the route-bound extension even under resource binding, and a bodiless request is handled the same on the native and x402 paths of a static-digest route", "Tests cover Plug, MCP and JSON-RPC transports"]
@@ -5135,8 +5135,15 @@ out_of_scope = ["Method-specific rules for digest challenges that Task 197 cover
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Our :digest Plug option is a static string per route, so a digest route accepts exactly one body. mppx #1379 (3d1c254) added digest: true: the server hashes each request's body at issuance and requires the credential's challenge digest to match the body of the paid request (refs/mppx/src/server/Mppx.ts, digest route option). mpp-rs #797 (a4f52c5) refines it: a request without a body binds no digest (refs/mpp-rs/src/server/mod.rs). The x402 side requires extensions.mppx on a digest challenge (refs/mppx/src/x402/server/EvmCharge.ts). MPP.BodyReader already keeps the raw body. Depends on the RFC 9530 digest task for the emitted form. Read the current upstream code for the exact rules before designing the option."
+implemented = "Added per-request digest: true route option across Plug, Verifier, MCP, JSON-RPC, and x402: hashes raw request body on issuance, omits digest for bodiless requests (and JSON-RPC/MCP envelopes), enforces extensions.mppx on x402 digest challenges even under resource binding, and aligns bodiless static-digest behavior across native and x402 paths."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-review:rev-199"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "850011e8c90465128dc4d4fdc7dfa78207aa12b2"
 
 [[task]]
 id = "200"

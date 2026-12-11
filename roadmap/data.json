@@ -8191,7 +8191,7 @@
       "id": "199",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Per-request body digest route option",
       "scores": {
         "d": 6,
@@ -8214,9 +8214,16 @@
       "out_of_scope": [
         "Method-specific rules for digest challenges that Task 197 covers"
       ],
+      "shipped_in": "850011e8c90465128dc4d4fdc7dfa78207aa12b2",
       "body": "Our :digest Plug option is a static string per route, so a digest route accepts exactly one body. mppx #1379 (3d1c254) added digest: true: the server hashes each request's body at issuance and requires the credential's challenge digest to match the body of the paid request (refs/mppx/src/server/Mppx.ts, digest route option). mpp-rs #797 (a4f52c5) refines it: a request without a body binds no digest (refs/mpp-rs/src/server/mod.rs). The x402 side requires extensions.mppx on a digest challenge (refs/mppx/src/x402/server/EvmCharge.ts). MPP.BodyReader already keeps the raw body. Depends on the RFC 9530 digest task for the emitted form. Read the current upstream code for the exact rules before designing the option.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Added per-request digest: true route option across Plug, Verifier, MCP, JSON-RPC, and x402: hashes raw request body on issuance, omits digest for bodiless requests (and JSON-RPC/MCP envelopes), enforces extensions.mppx on x402 digest challenges even under resource binding, and aligns bodiless static-digest behavior across native and x402 paths.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-199",
       "cross_repo": []
     },
     {
