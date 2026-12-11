@@ -316,6 +316,13 @@ defmodule MPP.Headers do
   # `Payment` followed by `=` is an auth-param of the scheme before it. Other
   # elements are skipped to their comma; an unterminated quoted parameter
   # value ends the scan of the value.
+  @doc false
+  @spec payment_credentials(String.t()) :: [String.t()]
+  def payment_credentials(value) when byte_size(value) <= @max_credential_value_len,
+    do: payment_credentials(value, true, [])
+
+  def payment_credentials(_value), do: []
+
   defp payment_credentials(value, first?, acc) do
     case skip_list_separators(value) do
       <<>> -> Enum.reverse(acc)

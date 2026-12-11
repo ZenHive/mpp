@@ -145,16 +145,17 @@ defmodule MPP.Credential do
 
   def parse_hash_payload(payload) when is_map(payload), do: {:error, :not_hash_payload}
 
-  # Deserializes a string-keyed map into a credential struct.
-  defp from_map(%{"challenge" => challenge_map, "payload" => payload} = map)
-       when is_map(challenge_map) and is_map(payload) do
+  @doc false
+  @spec from_map(term()) :: {:ok, t()} | {:error, atom()}
+  def from_map(%{"challenge" => challenge_map, "payload" => payload} = map)
+      when is_map(challenge_map) and is_map(payload) do
     with :ok <- validate_optional_string(map["source"]),
          {:ok, challenge} <- challenge_from_map(challenge_map) do
       {:ok, %__MODULE__{challenge: challenge, payload: payload, source: map["source"]}}
     end
   end
 
-  defp from_map(_), do: {:error, :missing_required_fields}
+  def from_map(_), do: {:error, :missing_required_fields}
 
   # Validates and reconstructs a Challenge struct from the echoed challenge map.
   # After confirming the required keys are present strings and the optional keys
@@ -203,7 +204,7 @@ defmodule MPP.Credential do
   # against a challenge whose opaque is that encoding (mpp-rs #490). Nested
   # maps, numbers, and lists are left for `validate_optional_challenge_fields/1`
   # to reject.
-  defp normalize_legacy_opaque(%{"opaque" => opaque} = map) when is_map(opaque) do
+  defp normalize_legacy_opaque(%{"opaque" => opaque} = map) when is_map(opaque) and not is_struct(opaque) do
     if flat_string_map?(opaque) do
       encoded = opaque |> JCS.canonicalize() |> Base.url_encode64(padding: false)
       Map.put(map, "opaque", encoded)

@@ -58,18 +58,22 @@ end
 
 defmodule MPP.Client.Req.RecordSend do
   @moduledoc false
-  # Req adapter that records the Accept-Payment header of the request as it is
-  # handed to the adapter that sends it, after every request step ran.
+  # Records the payment headers handed to the adapter after all request steps.
+
+  alias MPP.Client.Transport.HTTP
 
   @doc false
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
-    sent = {:sent, header(request)}
     adapter = Req.Request.get_private(request, :mpp_send_adapter)
+    {returned, result} = send_with(adapter, request)
 
-    # Recorded on the request the adapter returns, which response steps receive.
-    {request, result} = send_with(adapter, request)
-    {Req.Request.put_private(request, :mpp_sent_accept_payment, sent), result}
+    attached =
+      if match?(%Req.Response{status: 402}, result) and is_nil(Req.Request.get_private(request, :mpp_paid_send)) do
+        HTTP.attached_payment(request, result)
+      end
+
+    {Req.Request.put_private(returned, :mpp_sent_payment, {header(request), attached}), result}
   end
 
   # Repeated field lines combine into one list (RFC 9110 §5.3).
@@ -156,6 +160,7 @@ defmodule MPP.Client.Req do
   alias MPP.Client.AcceptPolicy
   alias MPP.Client.MultiProvider
   alias MPP.Client.PaymentLimitExceededError
+  alias MPP.Client.PaymentOutcomeUnknownError
   alias MPP.Client.Req.PaidSend
   alias MPP.Client.Req.RecordSend
   alias MPP.Client.SelectionPolicy
@@ -233,6 +238,7 @@ defmodule MPP.Client.Req do
       mpp_accept_payment: &put_accept_payment/1,
       mpp_record_send: &record_send/1
     )
+    |> keep_paid_response_on_decode_error()
     |> Req.Request.append_response_steps(mpp_payment: &handle_payment/1)
   end
 
@@ -327,8 +333,8 @@ defmodule MPP.Client.Req do
   # replaced the adapter leaves no record, and then what the server was sent is
   # unknown: nothing is paid.
   defp sent_accept_payment(request) do
-    case Req.Request.get_private(request, :mpp_sent_accept_payment) do
-      {:sent, header} -> {:ok, header}
+    case Req.Request.get_private(request, :mpp_sent_payment) do
+      {accept, _attached} -> {:ok, accept}
       nil -> {:error, :unrecorded_accept_payment}
     end
   end
@@ -396,48 +402,83 @@ defmodule MPP.Client.Req do
   # Request steps rerun on redirect hops and on the paid retry; the adapter is
   # wrapped once, and `PaidSend` wraps this wrapper.
   defp record_send(%Req.Request{adapter: adapter} = request) when adapter in [RecordSend, PaidSend] do
-    Req.Request.put_private(request, :mpp_sent_accept_payment, nil)
+    Req.Request.put_private(request, :mpp_sent_payment, nil)
   end
 
   defp record_send(%Req.Request{adapter: adapter} = request) do
     recording =
       request
       |> Req.Request.put_private(:mpp_send_adapter, adapter)
-      |> Req.Request.put_private(:mpp_sent_accept_payment, nil)
+      |> Req.Request.put_private(:mpp_sent_payment, nil)
 
     %{recording | adapter: RecordSend}
   end
 
-  defp handle_payment({request, response}) do
-    config = Req.Request.get_private(request, :mpp_client)
-    retries = Req.Request.get_private(request, :mpp_payment_retries, 0)
+  # A paid 402 can still be handled by its headers when its body cannot be decoded.
+  defp keep_paid_response_on_decode_error(%Req.Request{response_steps: steps} = request) do
+    default_decoder = &Req.Steps.decode_body/1
 
-    cond do
-      not HTTP.payment_required?(response) ->
-        {request, response}
+    steps =
+      Enum.map(steps, fn
+        {:decode_body, ^default_decoder} -> {:decode_body, &decode_response/1}
+        step -> step
+      end)
 
-      # The payment behind a sent credential may already be settled; paying the
-      # fresh challenge would pay twice (mppx client/internal/Fetch.ts).
-      (retries > 0 or HTTP.credential?(request)) and HTTP.invalid_challenge?(response) ->
-        {request, response}
+    %{request | response_steps: steps}
+  end
 
-      retries >= config.max_retries ->
-        {request, response}
+  defp decode_response({request, %Req.Response{status: 402} = response} = pair) do
+    case Req.Steps.decode_body(pair) do
+      {_, %{__exception__: true}} = failure ->
+        if Req.Request.get_private(request, :mpp_paid_send) || attached_payment(request, response),
+          do: pair,
+          else: failure
 
-      true ->
-        pay_and_retry(request, response, config, retries)
+      decoded ->
+        decoded
     end
   end
 
-  defp pay_and_retry(request, response, config, retries) do
+  defp decode_response(pair), do: Req.Steps.decode_body(pair)
+
+  defp handle_payment({request, %Req.Response{status: 402} = response}) do
+    config = Req.Request.get_private(request, :mpp_client)
+    retries = Req.Request.get_private(request, :mpp_payment_retries, 0)
+    problem = HTTP.payment_problem(response)
+
+    attached = if retries == 0, do: attached_payment(request, response)
+
+    cond do
+      problem == :invalid_challenge and (retries > 0 or not is_nil(attached)) ->
+        {request, response}
+
+      match?(%PaymentOutcomeUnknownError{}, attached) ->
+        Req.Request.halt(request, %{attached | response: response})
+
+      retries >= config.max_retries or (attached == :present and head?(request)) ->
+        {request, response}
+
+      true ->
+        pay_and_retry(request, response, config, retries, problem)
+    end
+  end
+
+  defp handle_payment(result), do: result
+
+  defp attached_payment(request, response) do
+    case Req.Request.get_private(request, :mpp_sent_payment) do
+      {_accept, payment} -> payment
+      nil -> HTTP.attached_payment(request, response)
+    end
+  end
+
+  defp pay_and_retry(request, response, config, retries, problem) do
     with :ok <- ensure_same_origin(request),
          :ok <- ensure_not_redirected(request),
          {:ok, selection} <- selection_for(request, config),
          {:ok, challenges} <- fetch_challenges(request, response, retries),
          {:ok, challenge} <- select_or_passthrough(challenges, config.provider, selection, retries, response),
-         {:ok, _requirement} <- Spend.check(config.spend, challenge),
-         :ok <- Transport.approve(challenge, config.on_payment_required),
-         {:ok, credential} <- Spend.pay(config.spend, config.provider, challenge, %{request_url: request.url}) do
+         {:ok, credential} <- retry_credential(request, response, config, challenge, problem) do
       paid =
         request
         |> HTTP.set_credential(credential)
@@ -454,11 +495,45 @@ defmodule MPP.Client.Req do
       {:passthrough, passthrough_response} ->
         {request, passthrough_response}
 
+      {:error, %PaymentOutcomeUnknownError{} = unknown} ->
+        Req.Request.halt(request, unknown)
+
       {:error, %PaymentLimitExceededError{} = refused} ->
         Req.Request.halt(request, refused)
 
       {:error, reason} ->
         Req.Request.halt(request, %Error{reason: reason, message: error_message(reason)})
+    end
+  end
+
+  defp retry_credential(request, response, config, challenge, problem) do
+    case Req.Request.get_private(request, :mpp_paid_send) do
+      {_provider, previous} ->
+        cond do
+          error = PaymentOutcomeUnknownError.from_broadcast_credential(previous, response) ->
+            {:error, error}
+
+          Map.delete(previous.challenge, :description) == Map.delete(challenge, :description) ->
+            with {:ok, _requirement} <- Spend.check(config.spend, challenge), do: {:ok, previous}
+
+          problem == :unclassified or head?(request) ->
+            {:passthrough, response}
+
+          true ->
+            pay(request, config, challenge)
+        end
+
+      nil ->
+        pay(request, config, challenge)
+    end
+  end
+
+  defp head?(request), do: String.downcase(to_string(request.method)) == "head"
+
+  defp pay(request, config, challenge) do
+    with {:ok, _requirement} <- Spend.check(config.spend, challenge),
+         :ok <- Transport.approve(challenge, config.on_payment_required) do
+      Spend.pay(config.spend, config.provider, challenge, %{request_url: request.url})
     end
   end
 

@@ -146,18 +146,18 @@ defmodule MPP.Client.MCP do
 
     case send_fun.(request) do
       response when is_map(response) ->
-        handle_response(client, request, response, send_fun, hook, 0, MCPTransport.credential?(request))
+        handle_response(client, request, response, send_fun, hook, 0)
 
       _other ->
         {:error, :malformed_envelope}
     end
   end
 
-  defp handle_response(client, request, response, send_fun, hook, payments_made, credential_sent?) do
+  defp handle_response(client, request, response, send_fun, hook, payments_made) do
     cond do
       # The payment behind a sent credential may already be settled; paying the
       # fresh challenge would pay twice (mppx mcp/client/McpClient.ts).
-      credential_sent? and MCPTransport.invalid_challenge?(response) ->
+      MCPTransport.credential?(request) and MCPTransport.invalid_challenge?(response) ->
         {:ok, response}
 
       payments_made < @max_payment_attempts and payable?(response, payments_made) ->
@@ -175,22 +175,29 @@ defmodule MPP.Client.MCP do
   defp payable?(response, _payments_made), do: MCPTransport.rechallenge?(response)
 
   defp pay_and_continue(client, request, response, send_fun, hook, payments_made) do
-    with {:ok, challenges} <- MCPTransport.get_challenges(response),
+    with :ok <- check_broadcast_credential(request, response),
+         {:ok, challenges} <- MCPTransport.get_challenges(response),
          {:ok, challenge} <- Transport.select_challenge(challenges, client.provider, selection: client.selection),
          {:ok, _requirement} <- Spend.check(client.spend, challenge),
          :ok <- Transport.approve(challenge, hook),
          {:ok, credential} <- Spend.pay(client.spend, client.provider, challenge, %{request_url: nil}) do
-      case send_paid(request, credential, send_fun) do
-        {:ok, next} -> handle_response(client, request, next, send_fun, hook, payments_made + 1, true)
+      paid = MCPTransport.set_credential(request, credential)
+
+      case sent(paid, send_fun) do
+        {:ok, next} -> handle_response(client, paid, next, send_fun, hook, payments_made + 1)
         {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(client.provider, credential, cause: cause)}
       end
     end
   end
 
-  # The credential leaves here. A send that raises, exits, throws or returns
-  # something that is no response leaves open whether the server settled it.
-  defp send_paid(request, credential, send_fun) do
-    request |> MCPTransport.set_credential(credential) |> sent(send_fun)
+  defp check_broadcast_credential(request, response) do
+    with {:ok, credential} <- MCPTransport.get_credential(request),
+         %PaymentOutcomeUnknownError{} = error <-
+           PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) do
+      {:error, error}
+    else
+      _other -> :ok
+    end
   end
 
   # A struct is a transport's own response or error, never a JSON-RPC response.

@@ -200,6 +200,16 @@ defmodule MPP.Client.Providers.Tempo do
   defp ensure_counted_chain(_details, %{spend_checked: true}), do: {:error, :chain_id_required}
   defp ensure_counted_chain(_details, _config), do: :ok
 
+  @doc false
+  @spec broadcast_hash(Credential.t()) :: String.t() | nil
+  def broadcast_hash(%Credential{
+        challenge: %Challenge{method: "tempo", intent: "charge"},
+        payload: %{"type" => type, "hash" => hash}
+      })
+      when type in ["hash", "zone"] and is_binary(hash) and hash != "", do: hash
+
+  def broadcast_hash(%Credential{}), do: nil
+
   # A push credential carries the broadcast hash. A pull credential's hash is
   # final only for a sender-signed 0x76 transaction in canonical bytes that no
   # fee payer still has to co-sign (mppx `tempo/client/Charge.ts` `transactionHash`).

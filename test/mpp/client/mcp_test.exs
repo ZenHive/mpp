@@ -559,6 +559,133 @@ defmodule MPP.Client.MCPTest do
       refute_received {:paid, _}
     end
 
+    test "returns the attached Tempo broadcast hash for payment-required errors and tool results" do
+      challenge = make_challenge("tempo")
+      error = Mcp.payment_required_error(make_challenge("demo"))
+      tool_result = %{"_meta" => %{Mcp.payment_required_meta_key() => error["data"]}}
+
+      client =
+        ClientMCP.new(
+          provider: {DemoProvider, %{test_pid: self()}},
+          on_payment_required: fn _ -> flunk("approval called") end
+        )
+
+      for type <- ["hash", "zone"],
+          request <- [json_rpc_request(), json_rpc_request()["params"]],
+          response <- [%{"error" => error}, %{"result" => tool_result}] do
+        credential = %Credential{challenge: challenge, payload: %{"type" => type, "hash" => "confirmed-hash"}}
+        attached = ClientTransportMCP.set_credential(request, credential)
+        path = if Map.has_key?(request, "params"), do: ["params"], else: []
+        path = path ++ ["_meta", Mcp.credential_meta_key()]
+
+        attached =
+          attached
+          |> put_in(path ++ ["source"], nil)
+          |> put_in(path ++ ["challenge", "opaque"], nil)
+          |> put_in(path ++ ["challenge", "meta"], nil)
+
+        assert {:error,
+                %PaymentOutcomeUnknownError{
+                  challenge: ^challenge,
+                  credential: ^credential,
+                  transaction_hash: "confirmed-hash",
+                  response: ^response
+                }} =
+                 ClientMCP.call(client, attached, fn ^attached -> response end)
+
+        refute_received {:paid, _, _}
+      end
+    end
+
+    test "returns invalid-challenge as the final response to an attached broadcast credential" do
+      error = Mcp.payment_required_error(make_challenge("tempo"))
+      error = put_in(error, ["data", "problem"], %{"type" => "https://paymentauth.org/problems/invalid-challenge"})
+      response = %{"error" => error}
+
+      credential = %Credential{
+        challenge: make_challenge("tempo"),
+        payload: %{"type" => "zone", "hash" => "confirmed-hash"}
+      }
+
+      request = ClientTransportMCP.set_credential(json_rpc_request(), credential)
+      client = ClientMCP.new(provider: {TempoProvider, %{test_pid: self()}})
+
+      assert {:ok, ^response} = ClientMCP.call(client, request, fn ^request -> response end)
+      refute_received {:paid, _}
+    end
+
+    test "preserves decoded MCP metadata on an attached broadcast credential" do
+      metadata = %{"label" => String.duplicate("x", 70 * 1024)}
+
+      credential = %Credential{
+        challenge: make_challenge("tempo"),
+        payload: %{"type" => "hash", "hash" => "confirmed-hash"}
+      }
+
+      request = ClientTransportMCP.set_credential(json_rpc_request()["params"], credential)
+      path = ["_meta", Mcp.credential_meta_key(), "challenge"]
+      response = %{"error" => Mcp.payment_required_error(make_challenge("demo"))}
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+
+      for {fields, expected} <- [
+            {%{"opaque" => metadata, "meta" => %{"count" => 1}}, metadata},
+            {%{"opaque" => nil, "meta" => metadata}, metadata},
+            {%{"meta" => [1, "two"]}, [1, "two"]}
+          ] do
+        opaque = expected |> MPP.JCS.canonicalize() |> Base.url_encode64(padding: false)
+        attached = update_in(request, path, &Map.merge(&1, fields))
+
+        assert {:error, %PaymentOutcomeUnknownError{challenge: %{opaque: ^opaque}, transaction_hash: "confirmed-hash"}} =
+                 ClientMCP.call(client, attached, fn ^attached -> response end)
+
+        refute_received {:paid, _, _}
+      end
+    end
+
+    test "classifies only decoded credentials with valid source and opaque fields" do
+      credential = %Credential{
+        challenge: make_challenge("tempo"),
+        payload: %{"type" => "hash", "hash" => "confirmed-hash"}
+      }
+
+      request = ClientTransportMCP.set_credential(json_rpc_request()["params"], credential)
+      key = Mcp.credential_meta_key()
+      response = %{"error" => Mcp.payment_required_error(make_challenge("demo"))}
+      client = ClientMCP.new(provider: DemoProvider, on_payment_required: fn _ -> false end)
+
+      for attached <- [
+            put_in(request, ["_meta", key, "source"], 42),
+            put_in(request, ["_meta", key, "challenge", "opaque"], %{"order" => 42})
+          ] do
+        assert {:error, :payment_declined} = ClientMCP.call(client, attached, fn ^attached -> response end)
+      end
+    end
+
+    test "continues payment selection for attached credentials without a Tempo charge broadcast hash" do
+      tempo = make_challenge("tempo")
+      response = %{"error" => Mcp.payment_required_error(make_challenge("demo"))}
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+
+      for {challenge, payload} <- [
+            {tempo, %{"type" => "hash", "hash" => ""}},
+            {tempo, %{"type" => "zone"}},
+            {tempo, %{"type" => "proof", "hash" => "other"}},
+            {%{tempo | intent: "subscription"}, %{"type" => "hash", "hash" => "other"}},
+            {make_challenge("evm"), %{"type" => "hash", "hash" => "other"}}
+          ] do
+        attached =
+          ClientTransportMCP.set_credential(json_rpc_request(), %Credential{challenge: challenge, payload: payload})
+
+        assert {:ok, %{"result" => %{}}} =
+                 ClientMCP.call(client, attached, fn
+                   ^attached -> response
+                   _paid -> %{"result" => %{}}
+                 end)
+
+        assert_received {:paid, "demo", _}
+      end
+    end
+
     test "does not pay an invalid-challenge tool result answering a caller-attached credential" do
       [challenge] = Mcp.payment_required_error(make_challenge("tempo"))["data"]["challenges"]
 

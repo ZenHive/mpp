@@ -140,6 +140,35 @@ defmodule MPP.Methods.TempoFullFlowTest do
       assert parsed.reference == receipt.reference
     end
 
+    test "a sponsored challenge with a body digest requires attribution on the call and receipt" do
+      start_supervised!(TempoMemoryStore)
+      sponsor = Keyword.fetch!(fee_payer_config(), :method_config)
+      digest = MPP.BodyDigest.compute("")
+      config = init_tempo_config(digest: digest, method_config: Map.put(sponsor, "store", TempoMemoryStore))
+      challenge = request_challenge!(config)
+      assert challenge.digest == digest
+      memo = bound_memo(challenge)
+
+      payload = fn calldata ->
+        call = build_call(@token_address, calldata)
+        tx_hex = build_tempo_tx(calls: [call], chain_id: @chain_id, fee_payer: true)
+        %{"type" => "transaction", "signature" => tx_hex}
+      end
+
+      stub_broadcast_and_receipt(success_receipt())
+      plain = payload.(transfer_calldata(@recipient, 1_000_000))
+      error = submit_challenge!(config, challenge, plain)
+      assert error["detail"] == "Payment memo is not bound to this challenge"
+
+      bound = payload.(transfer_with_memo_calldata(@recipient, 1_000_000, memo))
+      error = submit_challenge!(config, challenge, bound)
+      assert error["detail"] == "No matching Transfer event found in transaction"
+
+      stub_broadcast_and_receipt(success_receipt(logs: [transfer_with_memo_log(memo: memo)]))
+      conn = submit_challenge_expect_success!(config, challenge, bound)
+      assert conn.assigns.mpp_receipt.status == "success"
+    end
+
     test "transaction path: accepts matching transferWithMemo" do
       config = init_tempo_config_with_store()
       challenge = request_challenge!(config)
@@ -376,6 +405,7 @@ defmodule MPP.Methods.TempoFullFlowTest do
       realm: @realm,
       method: Tempo,
       amount: Keyword.get(overrides, :amount, @amount),
+      digest: Keyword.get(overrides, :digest),
       currency: Keyword.get(overrides, :currency, @token_address),
       recipient: Keyword.get(overrides, :recipient, @recipient),
       method_config: method_config

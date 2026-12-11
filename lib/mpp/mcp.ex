@@ -296,6 +296,22 @@ defmodule MPP.Mcp do
   @spec extract_credential(map()) :: {:error, :no_credential}
   def extract_credential(%{}), do: {:error, :no_credential}
 
+  @doc false
+  @spec decode_attached_credential(term()) :: {:ok, Credential.t()} | {:error, atom()}
+  def decode_attached_credential(%{"challenge" => %{"request" => request} = challenge} = credential) do
+    opaque =
+      case {challenge["opaque"], challenge["meta"]} do
+        {nil, nil} -> nil
+        {nil, meta} -> encode_json_parameter(meta)
+        {opaque, _meta} -> opaque
+      end
+
+    challenge = Map.merge(challenge, %{"request" => encode_request(request), "opaque" => opaque})
+    Credential.from_map(%{credential | "challenge" => challenge})
+  end
+
+  def decode_attached_credential(_credential), do: {:error, :invalid_credential}
+
   api(
     :payment_required_error,
     "Build a JSON-RPC error map for payment required (`-32042`) with one or more challenges.",
@@ -697,22 +713,24 @@ defmodule MPP.Mcp do
   # RFC 8785 JCS ensures cross-SDK HMAC interop (matching mppx/mpp-rs canonicalization).
   # Rejects maps containing floats — MPP amounts are strings in base units, floats are
   # a protocol violation. Returns :invalid (same as non-map/non-binary clause below).
-  defp encode_request(request) when is_map(request) do
-    if jcs_compatible?(request) do
-      request |> JCS.canonicalize() |> Base.url_encode64(padding: false)
+  defp encode_request(request) when is_map(request), do: encode_json_parameter(request)
+  defp encode_request(request) when is_binary(request), do: request
+  defp encode_request(_request), do: :invalid
+
+  defp encode_json_parameter(value) do
+    if jcs_compatible?(value) do
+      value |> JCS.canonicalize() |> Base.url_encode64(padding: false)
     else
       :invalid
     end
   end
-
-  defp encode_request(request) when is_binary(request), do: request
-  defp encode_request(_request), do: :invalid
 
   # Checks that a term contains only JCS-supported types (no floats).
   # Mirrors JCS.canonicalize/1 clause coverage: map, list, binary, integer, boolean, nil.
   # Keys must be strings: `JCS.canonicalize/1` raises on non-string map keys
   # (RFC 8785 contract), so a non-binary key must fail this pre-check and
   # surface as `:invalid` / `{:error, :invalid_challenge}` instead of raising.
+  defp jcs_compatible?(term) when is_struct(term), do: false
   defp jcs_compatible?(term) when is_map(term), do: Enum.all?(term, fn {k, v} -> is_binary(k) and jcs_compatible?(v) end)
   defp jcs_compatible?(term) when is_list(term), do: Enum.all?(term, &jcs_compatible?/1)
   defp jcs_compatible?(term) when is_binary(term), do: true

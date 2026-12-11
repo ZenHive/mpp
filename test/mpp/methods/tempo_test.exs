@@ -868,51 +868,55 @@ defmodule MPP.Methods.TempoTest do
       refute_received {:rpc, _}
     end
 
-    test "a pull transaction pays with a plain transfer, a memo not in attribution format, or the bound memo",
-         %{charge: charge} do
+    test "an unsponsored payment call requires the bound memo before simulation", %{charge: charge} do
+      record_chain_mismatch_rpc_calls()
       bound = attribution_memo(@realm, @challenge_id)
-      # Version byte 0x02 is not the attribution format.
       other_version = "0x" <> binary_part(strip_0x(bound), 0, 8) <> "02" <> binary_part(strip_0x(bound), 10, 54)
 
-      cases = [
-        {transfer_calldata(@recipient, 1_000_000), [transfer_log(from: test_sender_address())]},
-        {transfer_with_memo_calldata(@recipient, 1_000_000, @test_memo),
-         [transfer_with_memo_log(from: test_sender_address(), memo: @test_memo)]},
-        {transfer_with_memo_calldata(@recipient, 1_000_000, other_version),
-         [transfer_with_memo_log(from: test_sender_address(), memo: other_version)]},
-        {transfer_with_memo_calldata(@recipient, 1_000_000, bound),
-         [transfer_with_memo_log(from: test_sender_address(), memo: bound)]}
-      ]
-
-      for {calldata, logs} <- cases do
+      for calldata <- [
+            transfer_calldata(@recipient, 1_000_000),
+            transfer_with_memo_calldata(@recipient, 1_000_000, @test_memo),
+            transfer_with_memo_calldata(@recipient, 1_000_000, other_version)
+          ] do
         tx_hex = build_tempo_tx(calls: [build_call(@token_address, calldata)], chain_id: 42_431)
-        stub_broadcast_and_receipt(success_receipt(logs: logs))
 
-        assert {:ok, %Receipt{}} =
+        assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} =
                  TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
       end
+
+      refute_received {:rpc_call, _method}
     end
 
-    test "a settled pull receipt whose counted transfer carries another challenge's memo is not accepted",
-         %{charge: charge} do
-      foreign = attribution_memo(@realm, "another-challenge")
+    test "a transaction with partial challenge context cannot settle", %{charge: charge} do
+      {payload, _key} = bound_transaction_payload()
+      record_chain_mismatch_rpc_calls()
 
-      tx_hex =
-        build_tempo_tx(calls: [build_call(@token_address, transfer_calldata(@recipient, 1_000_000))], chain_id: 42_431)
+      for missing <- ["realm", "challenge_id"] do
+        partial = update_in(charge.method_details, &Map.delete(&1, missing))
 
-      stub_broadcast_and_receipt(
-        success_receipt(
-          logs: [
-            transfer_log(from: test_sender_address()),
-            transfer_with_memo_log(from: test_sender_address(), memo: foreign)
-          ]
-        )
-      )
+        assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} =
+                 TempoTestHelpers.verify_nonced(payload, partial)
+      end
 
-      assert {:error, %Errors{} = error} =
-               TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
+      refute_received {:rpc_call, _method}
+    end
 
-      assert error.detail =~ "No matching Transfer"
+    test "an unsponsored payment receipt requires the bound memo", %{charge: charge} do
+      {payload, _key} = bound_transaction_payload()
+
+      for logs <- [
+            [transfer_log(from: test_sender_address())],
+            [transfer_with_memo_log(memo: @test_memo)],
+            [transfer_log(from: test_sender_address()), transfer_with_memo_log(memo: attribution_memo(@realm, "other"))]
+          ] do
+        stub_broadcast_and_receipt(success_receipt(logs: logs))
+
+        assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} =
+                 TempoTestHelpers.verify_nonced(payload, charge)
+      end
+
+      stub_broadcast_and_receipt(bound_receipt())
+      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
     end
 
     test "a bound transfer does not pay while another counted transfer carries another challenge's memo",
@@ -1222,15 +1226,15 @@ defmodule MPP.Methods.TempoTest do
   describe "verify/2 — transaction credential" do
     setup %{charge: charge} do
       # Build a valid 0x76 transaction with a transfer call matching the charge
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
 
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
-      {:ok, tx_hex: tx_hex, charge: charge}
+      {:ok, tx_hex: tx_hex, charge: bind_challenge(charge)}
     end
 
     test "returns receipt on valid transaction credential", %{charge: charge, tx_hex: tx_hex} do
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, %Receipt{} = receipt} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -1239,7 +1243,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "accepts a transaction credential when supported_modes includes pull", %{charge: charge, tx_hex: tx_hex} do
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
       charge = %{charge | method_details: Map.put(charge.method_details, "supported_modes", ["pull"])}
 
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
@@ -1247,7 +1251,7 @@ defmodule MPP.Methods.TempoTest do
 
     test "preserves external_id in transaction receipt", %{charge: charge, tx_hex: tx_hex} do
       charge = %{charge | external_id: "tx-order-99"}
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, %Receipt{} = receipt} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -1272,7 +1276,7 @@ defmodule MPP.Methods.TempoTest do
       record_chain_mismatch_rpc_calls()
 
       # Build tx with wrong chain_id
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       wrong_chain_tx = build_tempo_tx(calls: [call], chain_id: 9999)
 
@@ -1293,7 +1297,7 @@ defmodule MPP.Methods.TempoTest do
               chain_id <- 1..100_000 |> StreamData.integer() |> StreamData.filter(&(&1 != 42_431)),
               max_runs: @property_runs
             ) do
-        calldata = transfer_calldata(@recipient, 1_000_000)
+        calldata = bound_calldata()
         tx_hex = build_tempo_tx(calls: [build_call(@token_address, calldata)], chain_id: chain_id)
 
         result = TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
@@ -1384,7 +1388,7 @@ defmodule MPP.Methods.TempoTest do
 
           _ ->
             # eth_sendRawTransactionSync returns the full receipt directly
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -1403,11 +1407,11 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "returns receipt on a valid transferWithMemo transaction", %{charge: charge} do
-      calldata = transfer_with_memo_calldata(@recipient, 1_000_000, @test_memo)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      receipt = success_receipt(logs: [transfer_with_memo_log(memo: @test_memo)])
+      receipt = bound_receipt()
       stub_broadcast_and_receipt(receipt)
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
@@ -1468,10 +1472,10 @@ defmodule MPP.Methods.TempoTest do
 
   describe "verify/2 — pre-broadcast simulation gate (fee-payer DoS guard)" do
     setup %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
-      {:ok, tx_hex: tx_hex, charge: charge}
+      {:ok, tx_hex: tx_hex, charge: bind_challenge(charge)}
     end
 
     test "confirmation path rejects a reverting transaction BEFORE broadcasting", %{charge: charge, tx_hex: tx_hex} do
@@ -1526,7 +1530,7 @@ defmodule MPP.Methods.TempoTest do
       assert_received {:rpc_call, "eth_call", [call, "latest"]}
       assert Onchain.Address.equal?(call["from"], sender)
       assert Onchain.Address.equal?(call["to"], @token_address)
-      assert call["input"] == "0x" <> Base.encode16(transfer_calldata(@recipient, 1_000_000), case: :lower)
+      assert call["input"] == "0x" <> Base.encode16(bound_calldata(), case: :lower)
       assert call["calls"] == []
       # The signed gas budget is simulated, so an underfunded envelope fails.
       assert {:ok, %Transaction{gas_limit: gas_limit, nonce: nonce}} = Transaction.deserialize(tx_hex)
@@ -1577,7 +1581,7 @@ defmodule MPP.Methods.TempoTest do
           Req.Test.json(conn, eth_call_response)
 
         "eth_sendRawTransactionSync" ->
-          Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
       end
     end)
   end
@@ -1591,11 +1595,11 @@ defmodule MPP.Methods.TempoTest do
       }
 
       # Build a valid 0x76 transaction with a transfer call matching the charge
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      {:ok, charge: charge, tx_hex: tx_hex}
+      {:ok, charge: bind_challenge(charge), tx_hex: tx_hex}
     end
 
     test "returns optimistic receipt after simulation + async broadcast", %{charge: charge, tx_hex: tx_hex} do
@@ -1784,7 +1788,7 @@ defmodule MPP.Methods.TempoTest do
       dex_address = dex_address()
       approve_call = build_call(@token_address, approve_calldata(dex_address, 1_000_000))
       swap_call = build_call(dex_address, swap_calldata(@token_address, @token_address, 1_000_000, 1_000_000))
-      transfer_call = build_call(@token_address, transfer_calldata(@recipient, 1_000_000))
+      transfer_call = build_call(@token_address, bound_calldata())
 
       tx_hex = build_tempo_tx(calls: [approve_call, swap_call, transfer_call], chain_id: 42_431)
 
@@ -1819,8 +1823,8 @@ defmodule MPP.Methods.TempoTest do
 
   describe "verify/2 — transaction credential with machine tokens" do
     test "accepts the canonical [approve, swapTo] route", %{charge: charge} do
-      charge = enable_machine_token(charge)
-      memo = @test_memo
+      charge = charge |> bind_challenge() |> enable_machine_token()
+      memo = attribution_memo(@realm, @challenge_id)
       tx_hex = build_tempo_tx(calls: machine_token_calls(1_000_000, memo), chain_id: 42_431)
 
       stub_broadcast_and_receipt(
@@ -1835,16 +1839,11 @@ defmodule MPP.Methods.TempoTest do
 
     test "MACH transaction route preserves funding currency and memo checks", %{charge: charge} do
       [mach, _legacy] = MachineToken.deployments(42_431)
-      charge = enable_machine_token(charge)
-
-      charge = %{
-        charge
-        | method_details: Map.merge(charge.method_details, %{"realm" => @realm, "challenge_id" => @challenge_id})
-      }
+      charge = charge |> bind_challenge() |> enable_machine_token()
 
       for {memo, expected} <- [
             {attribution_memo(@realm, @challenge_id), :ok},
-            {"0x" <> String.duplicate("ff", 32), :ok},
+            {"0x" <> String.duplicate("ff", 32), :error},
             {attribution_memo(@realm, "another-challenge"), :error}
           ] do
         calls = [
@@ -1868,10 +1867,10 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "falls through to TIP-20 transfer matching when the route does not match", %{charge: charge} do
-      charge = enable_machine_token(charge)
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = charge |> bind_challenge() |> enable_machine_token()
+      calldata = bound_calldata()
       tx_hex = build_tempo_tx(calls: [build_call(@token_address, calldata)], chain_id: 42_431)
-      stub_broadcast_and_receipt(success_receipt(logs: [transfer_log(from: test_sender_address())]))
+      stub_broadcast_and_receipt(bound_receipt())
 
       assert {:ok, %Receipt{} = receipt} =
                TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
@@ -1880,8 +1879,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "rejects a mutated machine-token route that is not a TIP-20 transfer", %{charge: charge} do
-      charge = enable_machine_token(charge)
-      memo = @test_memo
+      charge = charge |> bind_challenge() |> enable_machine_token()
+      memo = attribution_memo(@realm, @challenge_id)
       [_approve, swap] = machine_token_calls(1_000_000, memo)
       tx_hex = build_tempo_tx(calls: [swap], chain_id: 42_431)
 
@@ -1936,11 +1935,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "transaction path rejects replay of already-used signed tx", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
 
@@ -1954,7 +1954,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "two encodings of the same signed tx reserve one slot and yield one receipt", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       canonical_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       raw_hex = to_raw_recovery_id(canonical_hex)
@@ -1980,7 +1981,7 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransactionSync" ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -2003,7 +2004,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "alternate encodings of the same signed tx reserve one slot and yield one receipt", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       canonical_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       alternate_hex = with_alternate_signature_encoding(canonical_hex)
@@ -2029,7 +2031,7 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransactionSync" ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -2051,7 +2053,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "a padded-zero re-encoding of a signed tx is rejected before it can claim a reserve key", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       canonical_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       padded_hex = with_padded_zero_nonce(canonical_hex)
@@ -2060,7 +2063,7 @@ defmodule MPP.Methods.TempoTest do
       refute String.downcase(padded_hex) == String.downcase(canonical_hex)
       refute canonical_hash == keccak256_hex(padded_hex)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       assert {:error, %Errors{} = error} =
                TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => padded_hex}, charge)
@@ -2136,6 +2139,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "post-broadcast dedup records on-chain hash when it differs from input", %{charge: charge} do
+      charge = bind_challenge(charge)
       # Stub broadcast to return a DIFFERENT tx hash than the input
       different_on_chain_hash = "0x" <> String.duplicate("cd", 32)
 
@@ -2152,12 +2156,12 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransactionSync" ->
-            receipt = %{success_receipt() | "transactionHash" => different_on_chain_hash}
+            receipt = %{bound_receipt() | "transactionHash" => different_on_chain_hash}
             Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1})
         end
       end)
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
@@ -2173,6 +2177,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "keeps a distinct on-chain hash marked until the challenge expires, past the store TTL", %{charge: charge} do
+      charge = bind_challenge(charge)
       cache = :"#{__MODULE__}.OnchainHashTtl.#{System.unique_integer([:positive])}"
       start_supervised!(ConCacheStore.child_spec(name: cache, ttl: 20, ttl_check_interval: 10), id: cache)
       expires = DateTime.utc_now() |> DateTime.shift(hour: 1) |> DateTime.to_iso8601()
@@ -2198,12 +2203,12 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransactionSync" ->
-            receipt = %{success_receipt() | "transactionHash" => different_on_chain_hash}
+            receipt = %{bound_receipt() | "transactionHash" => different_on_chain_hash}
             Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1})
         end
       end)
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
@@ -2243,11 +2248,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "concurrent requests with same signed tx — only one succeeds", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
 
@@ -2273,7 +2279,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "definitive simulate rejection releases the slot so the same bytes retry", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       payload = %{"type" => "transaction", "signature" => tx_hex}
@@ -2304,13 +2311,14 @@ defmodule MPP.Methods.TempoTest do
       assert error.detail =~ "Pre-broadcast simulation rejected"
       assert :not_found = TempoMemoryStore.get(expected_key)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
       assert {:ok, _} = TempoMemoryStore.get(expected_key)
     end
 
     test "stale release does not remove a later attempt's reservation", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       payload = %{"type" => "transaction", "signature" => tx_hex}
@@ -2346,6 +2354,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "raising delete/2 keeps the original error and the reserved slot", %{charge: charge} do
+      charge = bind_challenge(charge)
       start_supervised!({FaultyDeleteStore, [mode: :raise]})
 
       charge = %{
@@ -2353,7 +2362,7 @@ defmodule MPP.Methods.TempoTest do
         | method_details: Map.put(charge.method_details, "store", FaultyDeleteStore)
       }
 
-      {payload, expected_key} = simulate_reject_payload()
+      {payload, expected_key} = bound_transaction_payload()
       stub_simulate_reject()
 
       log =
@@ -2365,12 +2374,13 @@ defmodule MPP.Methods.TempoTest do
       assert log =~ "dedup reserve release failed"
       assert {:ok, _} = FaultyDeleteStore.get(expected_key)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
       assert {:error, %Errors{} = retry_error} = TempoTestHelpers.verify_nonced(payload, charge)
       assert retry_error.detail =~ "already used"
     end
 
     test "exiting delete/2 keeps the original error and the reserved slot", %{charge: charge} do
+      charge = bind_challenge(charge)
       start_supervised!({FaultyDeleteStore, [mode: :exit]})
 
       charge = %{
@@ -2378,7 +2388,7 @@ defmodule MPP.Methods.TempoTest do
         | method_details: Map.put(charge.method_details, "store", FaultyDeleteStore)
       }
 
-      {payload, expected_key} = simulate_reject_payload()
+      {payload, expected_key} = bound_transaction_payload()
       stub_simulate_reject()
 
       log =
@@ -2390,12 +2400,13 @@ defmodule MPP.Methods.TempoTest do
       assert log =~ "dedup reserve release exited"
       assert {:ok, _} = FaultyDeleteStore.get(expected_key)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
       assert {:error, %Errors{} = retry_error} = TempoTestHelpers.verify_nonced(payload, charge)
       assert retry_error.detail =~ "already used"
     end
 
     test "delete/2 error return keeps the original error and the reserved slot", %{charge: charge} do
+      charge = bind_challenge(charge)
       start_supervised!({FaultyDeleteStore, [mode: :error]})
 
       charge = %{
@@ -2403,7 +2414,7 @@ defmodule MPP.Methods.TempoTest do
         | method_details: Map.put(charge.method_details, "store", FaultyDeleteStore)
       }
 
-      {payload, expected_key} = simulate_reject_payload()
+      {payload, expected_key} = bound_transaction_payload()
       stub_simulate_reject()
 
       log =
@@ -2418,7 +2429,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "an ambiguous sync send recovers the confirmed receipt within the polling bound", %{charge: charge} do
-      {payload, expected_key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, expected_key} = bound_transaction_payload()
       test_pid = self()
       {:ok, lookups} = Agent.start_link(fn -> 0 end)
 
@@ -2429,7 +2441,7 @@ defmodule MPP.Methods.TempoTest do
         end,
         fn ->
           # The receipt shows up on the third lookup.
-          if Agent.get_and_update(lookups, &{&1, &1 + 1}) >= 2, do: success_receipt()
+          if Agent.get_and_update(lookups, &{&1, &1 + 1}) >= 2, do: bound_receipt()
         end
       )
 
@@ -2441,6 +2453,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "each ambiguous send error recovers the receipt", %{charge: charge} do
+      charge = bind_challenge(charge)
+
       outcomes = [
         &Req.Test.transport_error(&1, :timeout),
         &Req.Test.transport_error(&1, :closed),
@@ -2461,14 +2475,15 @@ defmodule MPP.Methods.TempoTest do
       ]
 
       for {outcome, nonce} <- Enum.with_index(outcomes) do
-        {payload, _key} = plain_transaction_payload(gas_limit: 21_000 + nonce)
-        stub_send_outcome(fn conn, _method -> outcome.(conn) end, fn -> success_receipt() end)
+        {payload, _key} = bound_transaction_payload(gas_limit: 21_000 + nonce)
+        stub_send_outcome(fn conn, _method -> outcome.(conn) end, fn -> bound_receipt() end)
         assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
       end
     end
 
     test "a definitive rejection is not polled for a receipt", %{charge: charge} do
-      {payload, expected_key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, expected_key} = bound_transaction_payload()
       test_pid = self()
 
       stub_send_outcome(
@@ -2493,8 +2508,9 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "an unresolved sync send names the transaction hash and validBefore", %{charge: charge} do
+      charge = bind_challenge(charge)
       valid_before = System.os_time(:second) + 600
-      {payload, _key} = plain_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
+      {payload, _key} = bound_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
       stub_send_outcome(fn conn, _method -> Req.Test.transport_error(conn, :timeout) end, fn -> nil end)
 
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -2504,9 +2520,10 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "an unresolved async send names the transaction hash and validBefore", %{charge: charge} do
+      charge = bind_challenge(charge)
       charge = put_in(charge.method_details["wait_for_confirmation"], false)
       valid_before = System.os_time(:second) + 600
-      {payload, _key} = plain_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
+      {payload, _key} = bound_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
       stub_send_outcome(fn conn, "eth_sendRawTransaction" -> Req.Test.transport_error(conn, :timeout) end, fn -> nil end)
 
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -2514,9 +2531,10 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "an expired validBefore ends polling with one final lookup", %{charge: charge} do
+      charge = bind_challenge(charge)
       charge = put_in(charge.method_details["confirmation_timeout_ms"], 60_000)
       valid_before = System.os_time(:second) - 10
-      {payload, _key} = plain_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
+      {payload, _key} = bound_transaction_payload(valid_before: valid_before, nonce_key: expiring_nonce_key())
       {:ok, lookups} = Agent.start_link(fn -> 0 end)
 
       stub_send_outcome(fn conn, _method -> Req.Test.transport_error(conn, :timeout) end, fn ->
@@ -2532,7 +2550,7 @@ defmodule MPP.Methods.TempoTest do
 
     test "a retry after an unresolved send recovers the receipt, and only once", %{charge: charge} do
       charge = bind_challenge(charge)
-      {payload, expected_key} = plain_transaction_payload()
+      {payload, expected_key} = bound_transaction_payload()
       {:ok, mined?} = Agent.start_link(fn -> false end)
       test_pid = self()
 
@@ -2550,7 +2568,7 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.transport_error(conn, :timeout)
           end
         end,
-        fn -> if Agent.get(mined?, & &1), do: success_receipt() end
+        fn -> if Agent.get(mined?, & &1), do: bound_receipt() end
       )
 
       assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
@@ -2578,8 +2596,45 @@ defmodule MPP.Methods.TempoTest do
       refute_received :broadcast_issued
     end
 
+    test "a recorded unsponsored send can settle its original challenge with a plain transfer", %{charge: charge} do
+      charge = bind_challenge(charge)
+
+      for {already_included?, gas} <- [{true, 21_000}, {false, 22_000}] do
+        {payload, key} = plain_transaction_payload(gas_limit: gas)
+        hash = keccak256_hex(payload["signature"])
+        record = "mpp:charge:broadcast:" <> hash
+        :ok = TempoMemoryStore.put(record, @challenge_id)
+
+        other = put_in(charge.method_details["challenge_id"], "another-challenge")
+
+        assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} =
+                 TempoTestHelpers.verify_nonced(payload, other)
+
+        if already_included? do
+          Req.Test.stub(Tempo, fn conn ->
+            {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+            case Jason.decode!(body)["method"] do
+              "eth_simulateV1" ->
+                Req.Test.json(conn, simulate_success_body())
+
+              "eth_getTransactionReceipt" ->
+                Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            end
+          end)
+        else
+          stub_send_outcome(fn conn, _method -> Req.Test.json(conn, already_known_body()) end, fn -> success_receipt() end)
+        end
+
+        assert {:ok, %Receipt{reference: ^hash}} = TempoTestHelpers.verify_nonced(payload, charge)
+        assert {:ok, _holder} = TempoMemoryStore.get(key)
+        assert :not_found = TempoMemoryStore.get(record)
+      end
+    end
+
     test "a concurrent retry during an in-flight send is rejected, so one send settles once", %{charge: charge} do
-      {payload, _key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, _key} = bound_transaction_payload()
       parent = self()
 
       stub_send_outcome(
@@ -2592,7 +2647,7 @@ defmodule MPP.Methods.TempoTest do
             to_timeout(second: 5) -> Req.Test.transport_error(conn, :timeout)
           end
         end,
-        fn -> success_receipt() end
+        fn -> bound_receipt() end
       )
 
       first = Task.async(fn -> TempoTestHelpers.verify_nonced(payload, charge) end)
@@ -2603,7 +2658,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "a transaction that is already included is a replayed credential and is not sent", %{charge: charge} do
-      {payload, expected_key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, expected_key} = bound_transaction_payload()
       test_pid = self()
 
       Req.Test.stub(Tempo, fn conn ->
@@ -2620,7 +2676,7 @@ defmodule MPP.Methods.TempoTest do
             })
 
           "eth_getTransactionReceipt" ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -2638,7 +2694,7 @@ defmodule MPP.Methods.TempoTest do
       duplicate = fn conn, _method -> Req.Test.json(conn, already_known_body()) end
 
       # No memo: the node holds it already, so it was not this server's send.
-      {payload, key} = plain_transaction_payload()
+      {payload, key} = bound_transaction_payload()
       record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
       stub_send_outcome(duplicate, fn -> success_receipt(logs: [transfer_log(from: test_sender_address())]) end)
 
@@ -2663,13 +2719,13 @@ defmodule MPP.Methods.TempoTest do
 
     test "a duplicate answer without a receipt leaves nothing a retry could settle as its own", %{charge: charge} do
       charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "wait_for_confirmation"], false)
-      {payload, key} = plain_transaction_payload()
+      {payload, key} = bound_transaction_payload()
       record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
       {:ok, mined?} = Agent.start_link(fn -> false end)
 
       stub_send_outcome(
         fn conn, "eth_sendRawTransaction" -> Req.Test.json(conn, already_known_body()) end,
-        fn -> if Agent.get(mined?, & &1), do: success_receipt(logs: [transfer_log(from: test_sender_address())]) end
+        fn -> if Agent.get(mined?, & &1), do: bound_receipt() end
       )
 
       assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
@@ -2684,13 +2740,13 @@ defmodule MPP.Methods.TempoTest do
 
     test "the broadcast record belongs to one challenge and ends with a definitive rejection", %{charge: charge} do
       charge = bind_challenge(charge)
-      {payload, _key} = plain_transaction_payload()
+      {payload, _key} = bound_transaction_payload()
       record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
       {:ok, mined?} = Agent.start_link(fn -> false end)
 
       stub_send_outcome(
         fn conn, _method -> Req.Test.transport_error(conn, :timeout) end,
-        fn -> if Agent.get(mined?, & &1), do: success_receipt(logs: [transfer_log(from: test_sender_address())]) end
+        fn -> if Agent.get(mined?, & &1), do: bound_receipt() end
       )
 
       assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
@@ -2698,10 +2754,13 @@ defmodule MPP.Methods.TempoTest do
 
       assert {:ok, @challenge_id} = TempoMemoryStore.get(record)
 
-      # Another challenge presenting the same signed transaction is a replay once it is included.
+      # The recorded transaction belongs to the original challenge.
       Agent.update(mined?, fn _ -> true end)
       other = put_in(charge.method_details["challenge_id"], "another-challenge")
-      assert {:error, %Errors{detail: "Transaction hash already used"}} = TempoTestHelpers.verify_nonced(payload, other)
+
+      assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} =
+               TempoTestHelpers.verify_nonced(payload, other)
+
       assert {:ok, @challenge_id} = TempoMemoryStore.get(record)
 
       # The challenge that sent it settles it, once.
@@ -2709,7 +2768,7 @@ defmodule MPP.Methods.TempoTest do
       assert :not_found = TempoMemoryStore.get(record)
       assert {:error, %Errors{detail: "Transaction hash already used"}} = TempoTestHelpers.verify_nonced(payload, charge)
 
-      {rejected, _key} = plain_transaction_payload(gas_limit: 22_000)
+      {rejected, _key} = bound_transaction_payload(gas_limit: 22_000)
       rejected_record = "mpp:charge:broadcast:" <> keccak256_hex(rejected["signature"])
 
       stub_send_outcome(
@@ -2731,7 +2790,7 @@ defmodule MPP.Methods.TempoTest do
 
     test "a pending broadcast another challenge holds is not sent for this one", %{charge: charge} do
       charge = bind_challenge(charge)
-      {payload, expected_key} = plain_transaction_payload()
+      {payload, expected_key} = bound_transaction_payload()
       record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
       test_pid = self()
 
@@ -2743,12 +2802,7 @@ defmodule MPP.Methods.TempoTest do
         fn -> nil end
       )
 
-      other = put_in(charge.method_details["challenge_id"], "another-challenge")
-
-      assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
-               TempoTestHelpers.verify_nonced(payload, other)
-
-      assert_received {:sent, "eth_sendRawTransactionSync"}
+      :ok = TempoMemoryStore.put(record, "another-challenge")
 
       assert {:error, %Errors{detail: "Transaction hash already used"}} =
                TempoTestHelpers.verify_nonced(payload, charge)
@@ -2760,7 +2814,7 @@ defmodule MPP.Methods.TempoTest do
 
     test "an unreadable broadcast record is a store fault, never a used hash", %{charge: charge} do
       charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "store"], BroadcastRecordFaultStore)
-      {payload, expected_key} = plain_transaction_payload()
+      {payload, expected_key} = bound_transaction_payload()
       test_pid = self()
 
       Req.Test.stub(Tempo, fn conn ->
@@ -2793,9 +2847,23 @@ defmodule MPP.Methods.TempoTest do
       assert :not_found = TempoMemoryStore.get(expected_key)
     end
 
+    test "a failed duplicate receipt keeps the reservation until its broadcast record is cleared", %{charge: charge} do
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "store"], BroadcastRecordFaultStore)
+      {payload, key} = bound_transaction_payload()
+      stub_send_outcome(fn conn, _method -> Req.Test.json(conn, already_known_body()) end, fn -> success_receipt() end)
+      Process.put(:broadcast_delete_fault, true)
+
+      assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
+
+      assert {:ok, _reservation} = TempoMemoryStore.get(key)
+      Process.delete(:broadcast_delete_fault)
+      assert {:error, %Errors{detail: "Transaction hash already used"}} = TempoTestHelpers.verify_nonced(payload, charge)
+    end
+
     test "a refused send whose broadcast record cannot be removed keeps its reservation", %{charge: charge} do
       charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "store"], BroadcastRecordFaultStore)
-      {payload, expected_key} = plain_transaction_payload()
+      {payload, expected_key} = bound_transaction_payload()
       record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
       {:ok, mined?} = Agent.start_link(fn -> false end)
 
@@ -2807,7 +2875,7 @@ defmodule MPP.Methods.TempoTest do
             "id" => 1
           })
         end,
-        fn -> if Agent.get(mined?, & &1), do: success_receipt(logs: [transfer_log(from: test_sender_address())]) end
+        fn -> if Agent.get(mined?, & &1), do: bound_receipt() end
       )
 
       Process.put(:broadcast_delete_fault, true)
@@ -2829,29 +2897,23 @@ defmodule MPP.Methods.TempoTest do
       assert detail =~ "already used"
     end
 
-    test "a send without a challenge keeps no broadcast record", %{charge: charge} do
-      {payload, _key} = plain_transaction_payload()
-      record = "mpp:charge:broadcast:" <> keccak256_hex(payload["signature"])
-      {:ok, mined?} = Agent.start_link(fn -> false end)
+    test "an unsponsored transaction needs challenge context before sending", %{charge: charge} do
+      record_chain_mismatch_rpc_calls()
 
-      stub_send_outcome(
-        fn conn, _method -> Req.Test.transport_error(conn, :timeout) end,
-        fn -> if Agent.get(mined?, & &1), do: success_receipt() end
-      )
+      for {payload, key} <- [plain_transaction_payload(), bound_transaction_payload()] do
+        assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} =
+                 Tempo.verify(payload, charge)
 
-      assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
-               TempoTestHelpers.verify_nonced(payload, charge)
+        assert :not_found = TempoMemoryStore.get(key)
+        assert :not_found = TempoMemoryStore.get("mpp:charge:broadcast:" <> keccak256_hex(payload["signature"]))
+      end
 
-      assert :not_found = TempoMemoryStore.get(record)
-
-      Agent.update(mined?, fn _ -> true end)
-
-      assert {:error, %Errors{detail: "Transaction hash already used"}} =
-               TempoTestHelpers.verify_nonced(payload, charge)
+      refute_received {:rpc_call, _method}
     end
 
     test "a failed receipt lookup ahead of the send stops the payment before anything is sent", %{charge: charge} do
-      {payload, expected_key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, expected_key} = bound_transaction_payload()
       test_pid = self()
 
       Req.Test.stub(Tempo, fn conn ->
@@ -2866,7 +2928,7 @@ defmodule MPP.Methods.TempoTest do
 
           method ->
             send(test_pid, {:rpc, method})
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -2878,7 +2940,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "a recovered receipt that reverted is not accepted", %{charge: charge} do
-      {payload, expected_key} = plain_transaction_payload()
+      charge = bind_challenge(charge)
+      {payload, expected_key} = bound_transaction_payload()
       stub_send_outcome(fn conn, _method -> Req.Test.transport_error(conn, :timeout) end, fn -> reverted_receipt() end)
 
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -2887,7 +2950,8 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "missing rpc_url after reserve leaves the signed tx retriable", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       payload = %{"type" => "transaction", "signature" => tx_hex}
@@ -2899,17 +2963,18 @@ defmodule MPP.Methods.TempoTest do
       assert error.detail =~ "rpc_url"
       assert :not_found = TempoMemoryStore.get(expected_key)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
     end
 
     test "concurrent duplicate during the reserved window is rejected exactly once against ConCacheStore",
          %{charge: charge} do
+      charge = bind_challenge(charge)
       store = start_sponsor_store()
       charge = %{charge | method_details: Map.put(charge.method_details, "store", store)}
       {ConCacheStore, store_opts} = store
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
       payload = %{"type" => "transaction", "signature" => tx_hex}
@@ -2935,7 +3000,7 @@ defmodule MPP.Methods.TempoTest do
             end
 
           "eth_sendRawTransactionSync" ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -2951,6 +3016,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "a settled-hash mark crash fails closed and frees the transaction for a retry", %{charge: charge} do
+      charge = bind_challenge(charge)
       # Store that accepts the pre-broadcast reservation but raises on the
       # post-broadcast mark of the distinct on-chain hash
       defmodule CrashingPutStore do
@@ -3022,12 +3088,12 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransactionSync" ->
-            receipt = %{success_receipt() | "transactionHash" => different_hash}
+            receipt = %{bound_receipt() | "transactionHash" => different_hash}
             Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1})
         end
       end)
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
@@ -3046,6 +3112,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "post-broadcast dead store process does not fail the request", %{charge: charge} do
+      charge = bind_challenge(charge)
       # Store with a real Agent for check_and_mark, but we kill it before post-broadcast
       defmodule DeadProcessStore do
         @moduledoc false
@@ -3102,12 +3169,12 @@ defmodule MPP.Methods.TempoTest do
             # We can't time it precisely, so we kill it here — the post-broadcast put will hit a dead process.
             Agent.stop(DeadProcessStore)
 
-            receipt = %{success_receipt() | "transactionHash" => different_hash}
+            receipt = %{bound_receipt() | "transactionHash" => different_hash}
             Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1})
         end
       end)
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
@@ -3189,11 +3256,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "transaction path stores and rejects replay", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
 
@@ -3251,6 +3319,7 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "named ConCacheStore tuple works for transaction path (atomic reserve)", %{charge: charge} do
+      charge = bind_challenge(charge)
       custom_name = :tx_path_dedup
       start_supervised!(ConCacheStore.child_spec(name: custom_name, ttl: to_timeout(second: 10)))
 
@@ -3259,11 +3328,11 @@ defmodule MPP.Methods.TempoTest do
         | method_details: Map.put(charge.method_details, "store", {ConCacheStore, name: custom_name})
       }
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
 
@@ -3276,11 +3345,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "check_and_mark is atomic — concurrent tx submissions", %{charge: charge} do
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      charge = bind_challenge(charge)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
 
@@ -3318,17 +3388,18 @@ defmodule MPP.Methods.TempoTest do
 
   describe "verify/2 — atomic store unexpected error" do
     test "unexpected check_and_mark error surfaces as verification_failed", %{charge: charge} do
+      charge = bind_challenge(charge)
       # FailingPutStore has check_and_mark returning {:error, :unexpected_store_error}
       charge = %{
         charge
         | method_details: Map.put(charge.method_details, "store", FailingPutStore)
       }
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -3364,13 +3435,14 @@ defmodule MPP.Methods.TempoTest do
 
   describe "verify/2 — simulation unexpected response" do
     test "malformed RPC response without result or error keys", %{charge: charge} do
+      charge = bind_challenge(charge)
       # Simulation only runs on async path (wait_for_confirmation: false)
       charge = %{
         charge
         | method_details: Map.put(charge.method_details, "wait_for_confirmation", false)
       }
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
@@ -3389,7 +3461,7 @@ defmodule MPP.Methods.TempoTest do
             Req.Test.json(conn, %{"jsonrpc" => "2.0", "unexpected" => "field", "id" => 1})
 
           _ ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => success_receipt(), "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => bound_receipt(), "id" => 1})
         end
       end)
 
@@ -4327,39 +4399,44 @@ defmodule MPP.Methods.TempoTest do
       assert :not_found = SponsorLifecycleStore.get("mpp:charge:" <> keccak256_hex(tx_hex))
     end
 
-    test "an async resend the node already holds settles by its receipt and frees the reservation", %{
-      charge: charge
-    } do
-      charge = %{charge | method_details: Map.put(charge.method_details, "wait_for_confirmation", false)}
+    test "sponsorship without challenge context accepts only unattributed calls and receipts", %{charge: charge} do
+      charge = update_in(charge.method_details, &Map.merge(&1, %{"challenge_id" => nil, "realm" => nil}))
+      {tagged, _key} = bound_transaction_payload(fee_payer: true)
+      assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} = Tempo.verify(tagged, charge)
+
+      {plain, _key} = plain_transaction_payload(fee_payer: true)
+      stub_broadcast_and_receipt(bound_receipt())
+      assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} = Tempo.verify(plain, charge)
+
+      stub_broadcast_and_receipt(success_receipt())
+      assert {:ok, %Receipt{}} = Tempo.verify(plain, charge)
+    end
+
+    test "a sponsored duplicate receipt requires challenge context", %{charge: charge} do
       {:ok, tx_hex} = build_sponsored_client_tx(nonce: 11)
-      sent = :atomics.new(1, [])
+      payload = %{"type" => "transaction", "signature" => tx_hex}
+      stub_send_outcome(fn conn, _method -> Req.Test.json(conn, already_known_body()) end, fn -> bound_receipt() end)
 
-      Req.Test.stub(Tempo, fn conn ->
-        {:ok, body, conn} = Plug.Conn.read_body(conn)
+      assert {:error, %Errors{detail: "Payment memo is not bound to this challenge"}} = Tempo.verify(payload, charge)
+    end
 
-        case Jason.decode!(body)["method"] do
-          "eth_simulateV1" ->
-            Req.Test.json(conn, simulate_success_body())
+    test "a sponsored duplicate requires a bound receipt unless this challenge owns the earlier send", %{charge: charge} do
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "wait_for_confirmation"], false)
+      {:ok, tx_hex} = build_sponsored_client_tx(nonce: 11)
+      payload = %{"type" => "transaction", "signature" => tx_hex}
+      duplicate = fn conn, "eth_sendRawTransaction" -> Req.Test.json(conn, already_known_body()) end
+      stub_send_outcome(duplicate, fn -> success_receipt() end)
 
-          "eth_call" ->
-            Req.Test.json(conn, eth_call_success_body())
+      assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
 
-          "eth_getTransactionReceipt" ->
-            result = if :atomics.get(sent, 1) == 1, do: success_receipt()
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => result, "id" => 1})
+      stub_send_outcome(fn conn, "eth_sendRawTransaction" -> Req.Test.transport_error(conn, :timeout) end, fn -> nil end)
 
-          "eth_sendRawTransaction" ->
-            :atomics.put(sent, 1, 1)
+      assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
 
-            Req.Test.json(conn, %{
-              "jsonrpc" => "2.0",
-              "error" => %{"code" => -32_000, "message" => "already known"},
-              "id" => 1
-            })
-        end
-      end)
-
-      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
+      stub_send_outcome(duplicate, fn -> success_receipt() end)
+      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
       assert sponsor_budget_state(charge, @fee_payer_private_key) in [:not_found, {:ok, %{reservations: %{}}}]
     end
 
@@ -4482,13 +4559,13 @@ defmodule MPP.Methods.TempoTest do
 
     test "passes through when fee_payer is false (no co-signing)", %{charge: charge} do
       # Disable fee_payer
-      charge = %{charge | method_details: Map.put(charge.method_details, "fee_payer", false)}
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "fee_payer"], false)
 
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -4699,15 +4776,15 @@ defmodule MPP.Methods.TempoTest do
 
     test "passes through when fee_payer is false (no scope validation)", %{charge: charge} do
       # Disable fee_payer — rogue calls should not be rejected
-      charge = %{charge | method_details: Map.put(charge.method_details, "fee_payer", false)}
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "fee_payer"], false)
 
       # Two transfers would fail scope validation, but fee_payer is false
-      calldata = transfer_calldata(@recipient, 1_000_000)
+      calldata = bound_calldata()
       call1 = build_call(@token_address, calldata)
       call2 = build_call(@token_address, calldata)
       tx_hex = build_tempo_tx(calls: [call1, call2], chain_id: 42_431)
 
-      stub_broadcast_and_receipt(success_receipt())
+      stub_broadcast_and_receipt(bound_receipt())
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
@@ -4789,11 +4866,11 @@ defmodule MPP.Methods.TempoTest do
 
     setup %{charge: charge} do
       details = Map.merge(charge.method_details, %{"chain_id" => 4217, "machine_token_enabled" => true})
-      {:ok, charge: %{charge | method_details: details}}
+      {:ok, charge: bind_challenge(%{charge | method_details: details})}
     end
 
     defp mach_payment(chain_id, deployment \\ :mach) do
-      memo = Base.decode16!(String.trim_leading(@test_memo, "0x"), case: :mixed)
+      memo = Base.decode16!(String.trim_leading(attribution_memo(@realm, @challenge_id), "0x"), case: :mixed)
 
       {:ok, calls} =
         MachineToken.settlement_calls(chain_id, @token_address, 1_000_000, @recipient, memo, deployment)
@@ -4959,6 +5036,20 @@ defmodule MPP.Methods.TempoTest do
     {%{"type" => "transaction", "signature" => tx_hex}, "mpp:charge:" <> keccak256_hex(tx_hex)}
   end
 
+  defp bound_calldata do
+    transfer_with_memo_calldata(@recipient, 1_000_000, attribution_memo(@realm, @challenge_id))
+  end
+
+  defp bound_transaction_payload(opts \\ []) do
+    plain_transaction_payload(Keyword.put(opts, :calls, [build_call(@token_address, bound_calldata())]))
+  end
+
+  defp bound_receipt do
+    success_receipt(
+      logs: [transfer_with_memo_log(from: test_sender_address(), memo: attribution_memo(@realm, @challenge_id))]
+    )
+  end
+
   # Simulation passes, the send answers with `send.(conn, method)`, and each
   # receipt lookup answers with `receipt.()` (nil while the transaction is unknown).
   # Before the first send the chain does not hold the transaction, so the
@@ -5020,14 +5111,6 @@ defmodule MPP.Methods.TempoTest do
           Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => nil, "id" => 1, "_method" => other})
       end
     end)
-  end
-
-  defp simulate_reject_payload do
-    calldata = transfer_calldata(@recipient, 1_000_000)
-    call = build_call(@token_address, calldata)
-    tx_hex = build_tempo_tx(calls: [call], chain_id: 42_431)
-    payload = %{"type" => "transaction", "signature" => tx_hex}
-    {payload, "mpp:charge:" <> keccak256_hex(tx_hex)}
   end
 
   defp stub_simulate_reject do
@@ -6240,10 +6323,10 @@ defmodule MPP.Methods.TempoTest do
     test "a hosted fill that cannot be recorded is not sent and frees the transaction", %{charge: charge} do
       start_supervised!(ConCacheStore.child_spec(name: HostedRecordFaultStore.cache()))
       charge = %{charge | method_details: Map.put(charge.method_details, "store", HostedRecordFaultStore)}
-      {:ok, tx_hex} = build_hosted_client_tx()
+      charge = bind_challenge(charge)
+      {%{"signature" => tx_hex} = payload, _key} = bound_transaction_payload(fee_payer: true)
       {:ok, tx} = Transaction.deserialize(tx_hex)
-      chain = stub_hosted_chain(hosted_fill_tx_map(tx), mined: true)
-      payload = %{"type" => "transaction", "signature" => tx_hex}
+      chain = stub_hosted_chain(hosted_fill_tx_map(tx), mined: true, receipt: bound_receipt())
 
       Process.put(:hosted_record_fault, :put)
 
@@ -6259,12 +6342,13 @@ defmodule MPP.Methods.TempoTest do
     test "a settled hosted fill whose record cannot be removed still settles", %{charge: charge} do
       start_supervised!(ConCacheStore.child_spec(name: HostedRecordFaultStore.cache()))
       charge = %{charge | method_details: Map.put(charge.method_details, "store", HostedRecordFaultStore)}
-      {:ok, tx_hex} = build_hosted_client_tx()
+      charge = bind_challenge(charge)
+      {%{"signature" => tx_hex} = payload, _key} = bound_transaction_payload(fee_payer: true)
       {:ok, tx} = Transaction.deserialize(tx_hex)
-      stub_hosted_chain(hosted_fill_tx_map(tx), mined: true)
+      stub_hosted_chain(hosted_fill_tx_map(tx), mined: true, receipt: bound_receipt())
 
       Process.put(:hosted_record_fault, :delete)
-      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
+      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
       assert {:ok, "0x" <> _raw} = HostedRecordFaultStore.get("mpp:charge:hosted:" <> keccak256_hex(tx_hex))
     end
 
@@ -6299,12 +6383,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     test "a settled sponsored transaction claims its on-chain hash against a hash credential", %{charge: charge} do
-      {:ok, tx_hex} = build_hosted_client_tx()
+      charge = bind_challenge(charge)
+      {%{"signature" => tx_hex} = payload, _key} = bound_transaction_payload(fee_payer: true)
       {:ok, tx} = Transaction.deserialize(tx_hex)
       {ConCacheStore, store_opts} = charge.method_details["store"]
-      chain = stub_hosted_chain(hosted_fill_tx_map(tx), mined: true)
+      chain = stub_hosted_chain(hosted_fill_tx_map(tx), mined: true, receipt: bound_receipt())
 
-      payload = %{"type" => "transaction", "signature" => tx_hex}
       assert {:ok, %Receipt{reference: reference}} = TempoTestHelpers.verify_nonced(payload, charge)
       assert reference == Agent.get(chain, & &1.sent_hash)
       refute reference == keccak256_hex(tx_hex)
@@ -6699,8 +6783,10 @@ defmodule MPP.Methods.TempoTest do
   # A hosted fee payer and node: fills with `fill_tx`, times out every send
   # while the transaction is unmined and answers "already included" once it
   # is, and serves the receipt of the sent transaction only once mined.
-  defp stub_hosted_chain(fill_tx, mined: mined?) do
-    chain = start_supervised!({Agent, fn -> %{mined?: mined?, sent_hash: nil} end}, id: make_ref())
+  defp stub_hosted_chain(fill_tx, opts) do
+    mined? = Keyword.fetch!(opts, :mined)
+    receipt = Keyword.get(opts, :receipt, success_receipt())
+    chain = start_supervised!({Agent, fn -> %{mined?: mined?, sent_hash: nil, receipt: receipt} end}, id: make_ref())
 
     Req.Test.stub(Tempo, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
@@ -6731,8 +6817,8 @@ defmodule MPP.Methods.TempoTest do
   defp hosted_send_answer(conn, true = _mined?), do: Req.Test.json(conn, already_included_body())
   defp hosted_send_answer(conn, false), do: Req.Test.transport_error(conn, :timeout)
 
-  defp hosted_receipt(%{mined?: true, sent_hash: hash}) when is_binary(hash),
-    do: %{success_receipt() | "transactionHash" => hash}
+  defp hosted_receipt(%{mined?: true, sent_hash: hash, receipt: receipt}) when is_binary(hash),
+    do: %{receipt | "transactionHash" => hash}
 
   defp hosted_receipt(_state), do: nil
 

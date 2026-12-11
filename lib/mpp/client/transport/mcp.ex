@@ -123,16 +123,23 @@ defmodule MPP.Client.Transport.MCP do
   )
 
   @spec credential?(term()) :: boolean()
-  def credential?(%{} = request) do
+  def credential?(%{} = request), do: not is_nil(attached_credential(request))
+  def credential?(_request), do: false
+
+  @doc false
+  @spec get_credential(map()) :: {:ok, Credential.t()} | {:error, atom()}
+  def get_credential(%{} = request) do
+    request |> attached_credential() |> Mcp.decode_attached_credential()
+  end
+
+  defp attached_credential(request) do
     params = if json_rpc_request?(request), do: Map.get(request, "params"), else: request
 
     case params do
-      %{"_meta" => %{} = meta} -> not is_nil(meta[Mcp.credential_meta_key()])
-      _other -> false
+      %{"_meta" => %{} = meta} -> Map.get(meta, Mcp.credential_meta_key())
+      _other -> nil
     end
   end
-
-  def credential?(_request), do: false
 
   defp json_rpc_request?(request) do
     Map.has_key?(request, "jsonrpc") or Map.has_key?(request, "params") or

@@ -1,7 +1,7 @@
 defmodule MPP.Client.PaymentOutcomeUnknownError do
   @moduledoc """
   A payment credential was sent and the request carrying it ended without a
-  verdict: the server answered 5xx, or the request failed in transport.
+  confirmed payment outcome.
 
   The payment may have settled. Do not pay again before reconciling it: look
   up `transaction_hash` when it is set, or ask the server about `credential`.
@@ -16,17 +16,19 @@ defmodule MPP.Client.PaymentOutcomeUnknownError do
     * `:transaction_hash` - the on-chain hash the payment has if it settled,
       when the provider can derive it from the credential
       (`c:MPP.Client.PaymentProvider.transaction_hash/2`), else `nil`
-    * `:response` - the 5xx response, when there was one
+    * `:response` - the response to the credential, when available
     * `:cause` - what the request failed with, when there was no response
   """
 
   alias MPP.Client.MultiProvider
+  alias MPP.Client.Providers.Tempo
+  alias MPP.Credential
 
   defexception [:challenge, :credential, :transaction_hash, :response, :cause, reason: :payment_outcome_unknown]
 
   @type t :: %__MODULE__{
           challenge: MPP.Challenge.t(),
-          credential: MPP.Credential.t(),
+          credential: Credential.t(),
           transaction_hash: String.t() | nil,
           response: term(),
           cause: term(),
@@ -44,8 +46,8 @@ defmodule MPP.Client.PaymentOutcomeUnknownError do
   @doc """
   Build the error for `credential`, asking `provider` for the transaction hash.
   """
-  @spec new(MultiProvider.t(), MPP.Credential.t(), keyword()) :: t()
-  def new(%MultiProvider{} = provider, %MPP.Credential{} = credential, fields \\ []) do
+  @spec new(MultiProvider.t(), Credential.t(), keyword()) :: t()
+  def new(%MultiProvider{} = provider, %Credential{} = credential, fields \\ []) do
     struct!(
       __MODULE__,
       [
@@ -54,5 +56,13 @@ defmodule MPP.Client.PaymentOutcomeUnknownError do
         transaction_hash: MultiProvider.transaction_hash(provider, credential)
       ] ++ fields
     )
+  end
+
+  @doc false
+  @spec from_broadcast_credential(Credential.t(), term()) :: t() | nil
+  def from_broadcast_credential(%Credential{} = credential, response) do
+    if hash = Tempo.broadcast_hash(credential) do
+      %__MODULE__{challenge: credential.challenge, credential: credential, transaction_hash: hash, response: response}
+    end
   end
 end

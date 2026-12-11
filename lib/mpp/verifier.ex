@@ -112,6 +112,7 @@ defmodule MPP.Verifier do
       method_config
       |> Map.put("challenge_id", credential.challenge.id)
       |> Map.put("challenge_expires", credential.challenge.expires)
+      |> Map.put("challenge_digest", credential.challenge.digest)
       |> Map.put("challenge_nonce", ChallengeMeta.nonce?(credential.challenge.opaque))
       |> Map.put("realm", realm)
       |> Map.put("credential_source", credential.source)

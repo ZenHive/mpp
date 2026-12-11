@@ -487,7 +487,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
   end
 
   describe "memo rules of the charge draft on Moderato" do
-    test "a pull payment with a plain transfer settles once and is a replay afterwards", %{
+    test "an unsponsored pull payment requires the challenge memo", %{
       recipient: recipient_address,
       rpc_url: rpc_url
     } do
@@ -509,30 +509,10 @@ defmodule MPP.Methods.TempoIntegrationTest do
         )
 
       payload = %{"type" => "transaction", "signature" => signed_tx}
-      conn = submit_credential_conn(config, challenge, payload)
-      assert conn.status == nil, "A plain transfer should pay a pull credential, got: #{inspect(conn.resp_body)}"
-      assert %Receipt{status: "success", reference: tx_hash} = conn.assigns[:mpp_receipt]
-
-      # The settled transfer carries no memo at all.
-      assert [] = logged_memos!(tx_hash, recipient_address, rpc_url)
-
-      # The same signed transaction is spent: under its own challenge and under a fresh one.
-      for replay <- [challenge, request_challenge!(config)] do
-        body = submit_credential!(config, replay, payload)
-        assert body["type"] =~ "invalid-challenge"
-        assert body["detail"] =~ "already used"
-      end
-
-      # A server that never saw it finds it included on Moderato and refuses it before sending.
-      stop_supervised!(TempoMemoryStore)
-      start_supervised!(TempoMemoryStore)
-      body = submit_credential!(config, payload)
-      assert body["type"] =~ "invalid-challenge"
-      assert body["detail"] =~ "already used"
-
-      # Presented by hash it has no challenge-bound memo.
-      body = submit_credential!(tempo_config(recipient_address, rpc_url, %{}), %{"type" => "hash", "hash" => tx_hash})
+      body = submit_credential!(config, challenge, payload)
       assert body["type"] =~ "verification-failed"
+      assert body["detail"] == "Payment memo is not bound to this challenge"
+      assert :not_found = TempoMemoryStore.get("mpp:charge:" <> TempoTestHelpers.keccak256_hex(signed_tx))
     end
 
     test "the built-in provider sends exactly methodDetails.memo, and Moderato emits it", %{

@@ -141,7 +141,7 @@ defmodule MPP.Test.SecurityMutations do
         "tempo-duplicate-memo-optional",
         "tempo-memo-binding",
         "lib/mpp/methods/tempo.ex",
-        "  defp duplicate_memo_policy(_pending, config), do: if(fee_payer_enabled?(config), do: :optional, else: :required)\n",
+        "  defp duplicate_memo_policy(_pending, _config), do: :required\n",
         "  defp duplicate_memo_policy(_pending, _config), do: :optional\n",
         ["test/mpp/methods/tempo_test.exs"],
         false

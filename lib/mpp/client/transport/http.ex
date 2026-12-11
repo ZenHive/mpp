@@ -44,9 +44,11 @@ defmodule MPP.Client.Transport.HTTP do
   alias MPP.AcceptPayment
   alias MPP.Challenge
   alias MPP.Client.AcceptPolicy
+  alias MPP.Client.PaymentOutcomeUnknownError
   alias MPP.Client.Transport
   alias MPP.Credential
   alias MPP.Headers
+  alias MPP.Mcp
   alias MPP.X402
   alias MPP.X402.Headers, as: X402Headers
 
@@ -83,8 +85,16 @@ defmodule MPP.Client.Transport.HTTP do
   (mppx `client/internal/Fetch.ts` `isInvalidChallengeResponse`).
   """
   @spec invalid_challenge?(Req.Response.t()) :: boolean()
-  def invalid_challenge?(%Req.Response{body: body} = response) do
-    problem_json?(response) and problem_type(body) == @invalid_challenge_type
+  def invalid_challenge?(response), do: payment_problem(response) == :invalid_challenge
+
+  @doc false
+  @spec payment_problem(Req.Response.t()) :: :invalid_challenge | :other | :unclassified
+  def payment_problem(%Req.Response{body: body} = response) do
+    case problem_json?(response) && problem_type(body) do
+      @invalid_challenge_type -> :invalid_challenge
+      type when is_binary(type) and type != "" -> :other
+      _ -> :unclassified
+    end
   end
 
   defp problem_json?(response) do
@@ -125,11 +135,40 @@ defmodule MPP.Client.Transport.HTTP do
       header_set?(request, "payment-signature")
   end
 
-  # `Authorization` may list several schemes; one of them is `Payment` with a token.
+  @doc false
+  @spec attached_payment(Req.Request.t(), Req.Response.t()) :: PaymentOutcomeUnknownError.t() | :present | nil
+  def attached_payment(request, response) do
+    attached_broadcast_error(request, response) || attached_mcp_payment(request.body, response) ||
+      if(credential?(request), do: :present)
+  end
+
+  defp attached_broadcast_error(request, response) do
+    (Req.Request.get_header(request, "payment-authorization") ++ Req.Request.get_header(request, "authorization"))
+    |> Stream.flat_map(&Headers.payment_credentials/1)
+    |> Enum.find_value(fn candidate ->
+      case Headers.parse_credential(candidate) do
+        {:ok, credential} -> PaymentOutcomeUnknownError.from_broadcast_credential(credential, response)
+        {:error, _reason} -> nil
+      end
+    end)
+  end
+
+  defp attached_mcp_payment(body, response) when is_binary(body) or is_list(body) do
+    with {:ok, %{"jsonrpc" => "2.0", "params" => %{"_meta" => %{} = meta}}} <- Jason.decode(body),
+         value when not is_nil(value) <- meta[Mcp.credential_meta_key()] do
+      case Mcp.decode_attached_credential(value) do
+        {:ok, credential} -> PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) || :present
+        {:error, _reason} -> :present
+      end
+    else
+      _other -> nil
+    end
+  end
+
+  defp attached_mcp_payment(_body, _response), do: nil
+
   defp payment_scheme?(request) do
-    request
-    |> Req.Request.get_header("authorization")
-    |> Enum.any?(&Regex.match?(~r/(?:\A|,)[ \t]*payment[ \t]+[^ \t,]/i, &1))
+    request |> Req.Request.get_header("authorization") |> Enum.any?(&(Headers.payment_credentials(&1) != []))
   end
 
   defp header_set?(request, name) do

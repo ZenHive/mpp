@@ -33,7 +33,11 @@ defmodule MPP.Methods.Tempo.Broadcast do
   alias Onchain.Tempo.RPC
 
   @ambiguous_message ~r/\balready ?known\b|\bknown transaction\b|\bExpiringNonceReplay\b|\balready included\b/i
-  @nonce_used_message ~r/\bnonce too low\b/i
+  @nonce_used_message ~r/\bnonce (?:too low|already used)\b/i
+  @message_keys ~w(data detail details error errors message reason)
+  @max_json_bytes 64 * 1024
+  @max_json_depth 16
+  @max_json_strings 256
   @eip7966_timeout 4
   @validity_grace_ms 2_000
 
@@ -208,7 +212,7 @@ defmodule MPP.Methods.Tempo.Broadcast do
   # The send is never retried: a resend after a lost answer is the caller's
   # receipt recovery, not a transport retry.
   defp rpc(method, raw_hex, rpc_url, req_options, budget_ms) do
-    case request(method, raw_hex, rpc_url, req_options, budget_ms) do
+    case request(method, raw_hex, rpc_url, Keyword.put(req_options, :decode_body, false), budget_ms) do
       {:ok, response} -> classify_response(response)
       :timeout -> {:error, :ambiguous}
     end
@@ -222,26 +226,102 @@ defmodule MPP.Methods.Tempo.Broadcast do
     within(budget_ms, fn -> Req.request(http, req_options) end)
   end
 
-  defp classify_response(response) do
-    case response do
-      {:ok, %Req.Response{status: status, body: %{"result" => result}}} when status in 200..299 -> {:ok, result}
-      {:ok, %Req.Response{status: status}} when status >= 500 -> {:error, :ambiguous}
-      {:ok, %Req.Response{body: %{"error" => error}}} -> {:error, classify(error)}
-      {:ok, %Req.Response{status: status}} when status in 200..299 -> {:error, :ambiguous}
-      {:ok, %Req.Response{}} -> {:error, :rejected}
-      {:error, _exception} -> {:error, :ambiguous}
+  defp classify_response({:error, _exception}), do: {:error, :ambiguous}
+
+  defp classify_response({:ok, %Req.Response{status: status, body: body}}) do
+    raw = if is_binary(body), do: body, else: Jason.encode!(body)
+
+    case rpc_envelope(raw) do
+      {:ok, %{"result" => result}} when status in 200..299 ->
+        {:ok, result}
+
+      {:ok, %{"error" => %{"code" => @eip7966_timeout}}} when status not in 500..599 ->
+        {:error, :ambiguous}
+
+      {:ok, %{"error" => error}} ->
+        {:error, duplicate_rpc_message(error) || duplicate_json(raw) || rpc_failure(error, status)}
+
+      _other ->
+        {:error, duplicate_json(raw) || http_failure(status)}
     end
   end
 
-  defp classify(%{"code" => @eip7966_timeout}), do: :ambiguous
+  # Large successful receipts still need ordinary RPC decoding. Other JSON
+  # values are inspected only by the bounded duplicate classifier.
+  defp rpc_envelope(<<?{, _::binary>> = raw), do: Jason.decode(raw)
+  defp rpc_envelope(<<space, rest::binary>>) when space in [32, 9, 10, 13], do: rpc_envelope(rest)
+  defp rpc_envelope(_raw), do: :not_rpc
 
-  defp classify(%{"message" => message}) when is_binary(message) do
+  defp duplicate_rpc_message(%{"message" => message, "code" => code}) when is_binary(message) and is_integer(code),
+    do: duplicate_message(message)
+
+  defp duplicate_rpc_message(_other), do: nil
+
+  defp rpc_failure(%{"code" => -32_603}, _status), do: :ambiguous
+  defp rpc_failure(_error, status) when status >= 500, do: :ambiguous
+  defp rpc_failure(_error, _status), do: :rejected
+
+  defp http_failure(status) when status in 200..299 or status >= 500, do: :ambiguous
+  defp http_failure(_status), do: :rejected
+
+  defp duplicate_message(text) do
     cond do
-      already_held?(message) -> :held
-      Regex.match?(@nonce_used_message, message) -> :nonce_used
-      true -> :rejected
+      already_held?(text) -> :held
+      Regex.match?(@nonce_used_message, text) -> :nonce_used
+      true -> nil
     end
   end
 
-  defp classify(_error), do: :rejected
+  defp duplicate_json(raw) do
+    duplicate_message(raw) || decoded_duplicate(raw)
+  end
+
+  defp decoded_duplicate(raw) when byte_size(raw) <= @max_json_bytes do
+    with true <- String.contains?(raw, "\\"),
+         {:ok, value} <- Jason.decode(raw, objects: :ordered_objects),
+         found when found in [:held, :nonce_used] <- scan(value, 0, @max_json_strings, true) do
+      found
+    else
+      _ -> nil
+    end
+  end
+
+  defp decoded_duplicate(_raw), do: nil
+
+  # The traversal counts keys and values in wire order. Only message fields
+  # and array elements on their paths contribute decoded text.
+  defp scan(text, _depth, left, in_message?) when is_binary(text) do
+    cond do
+      left == 0 -> :limit
+      in_message? -> duplicate_message(text) || left - 1
+      true -> left - 1
+    end
+  end
+
+  defp scan(%Jason.OrderedObject{values: fields}, depth, left, in_message?) do
+    scan_children(fields, depth, left, fn
+      _field, 0 ->
+        :limit
+
+      {key, value}, budget ->
+        scan(value, depth + 1, budget - 1, in_message? and String.downcase(key, :ascii) in @message_keys)
+    end)
+  end
+
+  defp scan(items, depth, left, in_message?) when is_list(items) do
+    scan_children(items, depth, left, fn value, budget -> scan(value, depth + 1, budget, in_message?) end)
+  end
+
+  defp scan(_scalar, _depth, left, _in_message?), do: left
+
+  defp scan_children(_children, @max_json_depth, _left, _visit), do: :limit
+
+  defp scan_children(children, _depth, left, visit) do
+    Enum.reduce_while(children, left, fn child, budget ->
+      case visit.(child, budget) do
+        left when is_integer(left) -> {:cont, left}
+        stop -> {:halt, stop}
+      end
+    end)
+  end
 end

@@ -159,10 +159,10 @@ defmodule MPP.Methods.Tempo do
     * `type="hash"` — the counted transfer must carry this challenge's
       attribution memo (`TransferWithMemo`). That memo is what ties a transfer
       the client broadcast to one challenge.
-    * `type="transaction"` — the memo is optional. A plain `transfer`, or a
-      memo that is not in attribution format, pays the challenge. An
-      attribution memo for another realm or challenge does not, and is rejected
-      before anything is signed or sent.
+    * `type="transaction"` — both the payment call and the settled transfer
+      must carry the challenge's attribution memo. For a challenge without
+      a body digest, sponsorship or a recorded send for the same challenge
+      makes the memo optional. Any attribution memo must match the challenge.
 
   Before sending a `type="transaction"` credential the server looks up the
   transaction's hash. One that is already included was not sent by this
@@ -177,9 +177,8 @@ defmodule MPP.Methods.Tempo do
   reservation stays held until it expires, so the record never settles it.
   A caller of `verify/2` without a `"challenge_id"` keeps no record. When
   the node answers the send
-  with "already known", the transaction came from elsewhere and its transfer
-  must carry this challenge's memo, unless the server co-signed it as fee
-  payer.
+  with "already known", the transfer must carry this challenge's memo unless
+  this challenge holds a record of an earlier send and has no body digest.
 
   ## Recurring subscriptions
 
@@ -426,7 +425,7 @@ defmodule MPP.Methods.Tempo do
          {:ok, receipt} <- rpc_fetch_receipt(hash, rpc_url, rpc_options(config)),
          :ok <- Shared.check_receipt_status(receipt),
          {:ok, sender_policy} <- hash_sender_policy(hash, rpc_url, config),
-         {:ok, transfer} <- find_matching_transfer(receipt, charge, source, sender_policy, :required),
+         {:ok, transfer} <- find_matching_transfer(receipt, charge, source, sender_policy, :hash),
          :ok <- commit_hash_used(store, hash, config) do
       {:ok,
        Receipt.new(
@@ -1415,14 +1414,13 @@ defmodule MPP.Methods.Tempo do
   defp prepare_sponsored_transaction(tx, payment, config, store) do
     with {:ok, tx, hash} <- canonicalize_transaction(tx),
          :ok <- maybe_validate_fee_payer_envelope(tx, config),
-         :ok <- check_call_memo(payment, config),
          {:ok, token} <- reserve_hash_atomic(store, hash, config) do
-      finish_reserved_transaction(tx, config, store, hash, token)
+      finish_reserved_transaction(tx, payment, config, store, hash, token)
     end
   end
 
-  defp finish_reserved_transaction(tx, config, store, hash, token) do
-    case complete_reserved_transaction(tx, config, store, hash) do
+  defp finish_reserved_transaction(tx, payment, config, store, hash, token) do
+    case complete_reserved_transaction(tx, payment, config, store, hash) do
       {:ok, tx, rpc_url} ->
         {:ok, tx, rpc_url, hash, token}
 
@@ -1432,8 +1430,9 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  defp complete_reserved_transaction(tx, config, store, hash) do
-    with :ok <- check_sponsored_validity(tx, config),
+  defp complete_reserved_transaction(tx, payment, config, store, hash) do
+    with :ok <- check_call_memo(payment, config, store, hash),
+         :ok <- check_sponsored_validity(tx, config),
          {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "Tempo") do
       case recorded_hosted_fill(store, hash, config) do
         {:ok, filled} -> {:ok, filled, rpc_url}
@@ -1490,7 +1489,10 @@ defmodule MPP.Methods.Tempo do
     case broadcast_state(store, transaction_hash(filled), config) do
       :own ->
         funding_currency = transaction_funding_currency(filled, payment, charge, config)
-        settle_recorded_fill(filled, receipt, hash, charge, config, store, funding_currency)
+
+        with :ok <- check_call_memo(payment, config, store, transaction_hash(filled)) do
+          settle_recorded_fill(filled, receipt, hash, charge, config, store, funding_currency)
+        end
 
       :none ->
         {:error, Errors.new(:invalid_challenge, "Transaction hash already used")}
@@ -1506,7 +1508,7 @@ defmodule MPP.Methods.Tempo do
 
       with {:ok, tx_hash} <-
              filled
-             |> verify_settled_receipt(filled_hash, receipt, charge, config, :optional)
+             |> verify_settled_receipt(filled_hash, receipt, charge, config, transaction_memo_policy(true, config))
              |> close_own_broadcast(store, filled, config),
            :ok <- claim_settled_hash(store, tx_hash, hash, config) do
         drop_hosted_fill(store, hash, filled, config)
@@ -1520,6 +1522,9 @@ defmodule MPP.Methods.Tempo do
            funding_currency: funding_currency
          )}
       else
+        {:error, {:record_kept, reason}} ->
+          {:error, reason}
+
         {:error, _reason} = error ->
           safe_dedup_release(store, hash, token)
           error
@@ -1693,7 +1698,10 @@ defmodule MPP.Methods.Tempo do
   defp settle_or_send({:included, receipt}, tx, _rpc_url, config, charge, _wait?, %{budget: budget, store: store}) do
     tx_hash = transaction_hash(tx)
     safe_budget_settle(budget, tx_hash)
-    tx |> verify_settled_receipt(tx_hash, receipt, charge, config, :optional) |> close_own_broadcast(store, tx, config)
+
+    tx
+    |> verify_settled_receipt(tx_hash, receipt, charge, config, transaction_memo_policy(true, config))
+    |> close_own_broadcast(store, tx, config)
   end
 
   defp settle_or_send({:pending, state}, tx, rpc_url, config, charge, wait?, %{budget: budget, store: store}) do
@@ -1814,9 +1822,11 @@ defmodule MPP.Methods.Tempo do
   # it: a retry must not settle the same receipt as this server's own.
   defp close_own_broadcast({:ok, _tx_hash} = settled, _store, _tx, _config), do: settled
 
-  defp close_own_broadcast(failed, store, tx, config) do
-    drop_own_broadcast(store, tx, config)
-    failed
+  defp close_own_broadcast({:error, reason} = failed, store, tx, config) do
+    case drop_own_broadcast(store, tx, config) do
+      :ok -> failed
+      :kept -> {:error, {:record_kept, reason}}
+    end
   end
 
   # A definitive rejection ends the record. So does a duplicate answer with no
@@ -1829,12 +1839,12 @@ defmodule MPP.Methods.Tempo do
 
   defp forget_own_broadcast(_outcome, _tx, _config, _pending), do: :ok
 
-  # A transaction submitted elsewhere counts only when a counted transfer
-  # carries this challenge's attribution memo. A sponsored transaction carries
-  # this server's fee-payer signature, so nobody else can have built it
-  # (mppx Charge.ts:1104-1114).
-  defp duplicate_memo_policy(%{own?: true}, _config), do: :optional
-  defp duplicate_memo_policy(_pending, config), do: if(fee_payer_enabled?(config), do: :optional, else: :required)
+  defp duplicate_memo_policy(%{own?: true}, config), do: transaction_memo_policy(true, config)
+  defp duplicate_memo_policy(_pending, _config), do: :required
+
+  defp transaction_memo_policy(own?, config) do
+    if is_nil(config["challenge_digest"]) and (own? or fee_payer_enabled?(config)), do: :optional, else: :required
+  end
 
   defp begin_budget_broadcast(nil), do: :ok
   defp begin_budget_broadcast(%{adopted_hash: _hash}), do: :ok
@@ -1858,7 +1868,7 @@ defmodule MPP.Methods.Tempo do
         safe_budget_settle(budget, tx_hash)
 
         tx
-        |> verify_settled_receipt(tx_hash, receipt, charge, config, :optional)
+        |> verify_settled_receipt(tx_hash, receipt, charge, config, transaction_memo_policy(pending.own?, config))
         |> close_own_broadcast(pending.store, tx, config)
 
       {:duplicate, tx_hash, receipt} ->
@@ -1878,6 +1888,7 @@ defmodule MPP.Methods.Tempo do
 
   defp verify_settled_receipt(tx, tx_hash, receipt, charge, config, memo_policy) do
     with :ok <- Shared.check_receipt_status(receipt),
+         :ok <- check_transaction_memo_context(config, memo_policy),
          {:ok, sender_policy} <- transaction_sender_policy(tx, config),
          {:ok, _transfer} <- find_matching_transfer(receipt, charge, nil, sender_policy, memo_policy) do
       {:ok, tx_hash}
@@ -2354,15 +2365,8 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  # Finds the counted transfer under the charge draft's memo rules
-  # (draft-tempo-charge-00 "Memo Requirements by Credential Type"; mppx
-  # `isChallengeBound`, refs/mppx/src/tempo/server/Charge.ts:2098-2110).
-  # `:required` (hash credentials, and a pull transaction submitted elsewhere)
-  # counts only a transfer carrying this challenge's attribution memo.
-  # `:optional` (pull) also counts a plain transfer or a memo that is not in
-  # attribution format, but never while a matching transfer carries another
-  # challenge's attribution memo. A configured static memo is not consulted
-  # (mppx #904 / mpp-rs #421).
+  # A required memo binds the counted transfer to the challenge. An optional
+  # memo may be absent or untagged, but any attribution memo must match.
   # `sender_policy` is the mpp-rs ReceiptSenderPolicy: when machine tokens are
   # enabled, a transfer `from` either canonical swapper is accepted if the
   # transaction sender equals the expected payer.
@@ -2510,6 +2514,9 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
+  defp select_counted_transfer(counted, config, :hash)
+       when not is_map_key(config, "challenge_id") or not is_map_key(config, "realm"), do: List.first(counted)
+
   defp select_counted_transfer(counted, config, memo_policy) do
     counted
     |> Enum.reduce_while(nil, fn transfer, bound ->
@@ -2526,34 +2533,63 @@ defmodule MPP.Methods.Tempo do
   defp selected_transfer(nil, counted, :optional), do: List.first(counted)
   defp selected_transfer(selected, _counted, _memo_policy), do: selected
 
-  # The payment call of a pull transaction, checked before anything is signed
-  # or sent: its memo is optional, but an attribution memo for another realm
-  # or challenge does not pay this one.
-  defp check_call_memo(payment, config) do
-    case memo_binding(Map.fetch(payment, :memo), config) do
-      :foreign -> {:error, Errors.new(:verification_failed, "Payment memo is not bound to this challenge")}
-      _bound_or_none -> :ok
+  defp check_call_memo(payment, config, store, hash) do
+    with :ok <- check_transaction_memo_context(config, transaction_memo_policy(false, config)) do
+      case memo_binding(Map.fetch(payment, :memo), config) do
+        :bound -> :ok
+        :foreign -> unbound_call_memo()
+        :none -> check_unattributed_call(config, store, hash)
+      end
     end
   end
 
-  # `:bound` is this challenge's attribution memo, `:foreign` an attribution
-  # memo for another realm or challenge, `:none` no memo or one that is not in
-  # attribution format. Without a challenge to bind to, every transfer counts.
-  defp memo_binding({:ok, memo}, %{"challenge_id" => challenge_id, "realm" => realm}) do
+  defp check_transaction_memo_context(%{"challenge_id" => id, "realm" => realm}, _policy)
+       when is_binary(id) and id != "" and is_binary(realm) and realm != "", do: :ok
+
+  defp check_transaction_memo_context(config, :optional) do
+    if is_nil(config["challenge_id"]) and is_nil(config["realm"]), do: :ok, else: unbound_call_memo()
+  end
+
+  defp check_transaction_memo_context(_config, :required), do: unbound_call_memo()
+
+  defp check_unattributed_call(%{"challenge_digest" => digest}, _store, _hash) when not is_nil(digest),
+    do: unbound_call_memo()
+
+  defp check_unattributed_call(config, store, hash) do
+    if fee_payer_enabled?(config) do
+      :ok
+    else
+      case broadcast_state(store, hash, config) do
+        :own -> :ok
+        :none -> unbound_call_memo()
+        :fault -> {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
+      end
+    end
+  end
+
+  defp unbound_call_memo, do: {:error, Errors.new(:verification_failed, "Payment memo is not bound to this challenge")}
+
+  defp memo_binding({:ok, memo}, config) do
     with {:ok, bytes} <- decode_memo(memo),
          {:ok, server, nonce} <- decode_attribution_parts(bytes) do
-      bound? =
-        server == binary_part(Onchain.Hash.keccak(realm), 0, @attribution_server_fingerprint_length) and
-          nonce == binary_part(Onchain.Hash.keccak(challenge_id), 0, @attribution_nonce_length)
-
-      if bound?, do: :bound, else: :foreign
+      attribution_binding(server, nonce, config)
     else
       _not_attribution -> :none
     end
   end
 
-  defp memo_binding(:error, %{"challenge_id" => _challenge_id, "realm" => _realm}), do: :none
-  defp memo_binding(_memo, _config), do: :bound
+  defp memo_binding(:error, _config), do: :none
+
+  defp attribution_binding(server, nonce, %{"challenge_id" => id, "realm" => realm})
+       when is_binary(id) and is_binary(realm) do
+    bound? =
+      server == binary_part(Onchain.Hash.keccak(realm), 0, @attribution_server_fingerprint_length) and
+        nonce == binary_part(Onchain.Hash.keccak(id), 0, @attribution_nonce_length)
+
+    if bound?, do: :bound, else: :foreign
+  end
+
+  defp attribution_binding(_server, _nonce, _config), do: :foreign
 
   defp decode_attribution_parts(<<@attribution_tag, @attribution_version, rest::binary>>) do
     server = binary_part(rest, 0, @attribution_server_fingerprint_length)

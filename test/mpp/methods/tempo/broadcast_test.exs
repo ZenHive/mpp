@@ -82,13 +82,68 @@ defmodule MPP.Methods.Tempo.BroadcastTest do
       assert {:ok, @hash, _receipt} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
     end
 
-    test "an HTTP 5xx is ambiguous even with a JSON-RPC error body" do
+    test "an HTTP 5xx with an unclassified message uses receipt recovery" do
       stub(
         &(&1 |> Plug.Conn.put_status(503) |> Req.Test.json(%{"jsonrpc" => "2.0", "error" => "upstream timeout"})),
         fn -> @receipt end
       )
 
       assert {:ok, @hash, _receipt} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+    end
+
+    test "HTTP 503 recovers the receipt and distinguishes duplicate RPC messages" do
+      for {code, message, outcome} <- [
+            {-32_000, "upstream unavailable", :ok},
+            {-32_000, "already known", :duplicate},
+            {4, "already known", :duplicate}
+          ] do
+        response = rpc_error(code, message)
+        stub(fn conn -> response.(Plug.Conn.put_status(conn, 503)) end, fn -> @receipt end)
+
+        assert {^outcome, @hash, %{status: 1}} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+        assert lookups() == 1
+      end
+    end
+
+    test "recognizes duplicate messages in node and gateway responses" do
+      error = %{"code" => -32_603, "message" => "node response", "data" => %{"DETAILS" => ["node:\nalready known"]}}
+
+      for status <- [200, 400, 503] do
+        stub(&(&1 |> Plug.Conn.put_status(status) |> Req.Test.json(%{"error" => error})), fn -> @receipt end)
+        assert {:duplicate, @hash, %{status: 1}} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+      end
+
+      stub(rpc_error(-32_000, "Nonce already used"), fn -> @receipt end)
+      assert {:duplicate, @hash, %{status: 1}} = Broadcast.send_async(@raw, @hash, @rpc_url, opts())
+    end
+
+    test "a pooled transaction timeout takes precedence over its message and data" do
+      error = %{"code" => 4, "message" => "already known", "data" => "nonce too low"}
+      stub(&Req.Test.json(&1, %{"error" => error}), fn -> @receipt end)
+      assert {:ok, @hash, %{status: 1}} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+    end
+
+    test "decoded duplicate messages follow message keys and respect wire limits" do
+      message = ~S("node:\nalready known")
+      nested = fn depth -> String.duplicate("[", depth) <> message <> String.duplicate("]", depth) end
+      strings = fn n -> "[" <> String.duplicate(~S("",), n - 2) <> ~s({"MESSAGE":#{message}}]) end
+      sized = fn n -> message <> String.duplicate(" ", n - byte_size(message)) end
+
+      for {body, tag} <- [
+            {~s({"error":{"data":{"reason":#{message}}}}), :duplicate},
+            {~s({"hint":{"reason":#{message}}}), :ok},
+            {~S({"detail":"unknown transaction"}), :ok},
+            {nested.(16), :duplicate},
+            {nested.(17), :ok},
+            {strings.(256), :duplicate},
+            {strings.(257), :ok},
+            {sized.(65_536), :duplicate},
+            {sized.(65_537), :ok},
+            {String.duplicate(" ", 65_536) <> ~S("already known"), :duplicate}
+          ] do
+        stub(&Plug.Conn.send_resp(&1, 502, body), fn -> @receipt end)
+        assert {^tag, @hash, %{status: 1}} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+      end
     end
 
     test "a stalled send or lookup cannot outlast the confirmation budget" do
