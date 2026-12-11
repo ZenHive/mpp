@@ -8266,7 +8266,7 @@
       "id": "201",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Opt-in HTTPS-only mode for servers and clients",
       "scores": {
         "d": 3,
@@ -8285,9 +8285,16 @@
         "With the option on, MPP.Client.Req, MPP.Client.MCP and the WebSocket client transport refuse http: / ws: to a non-loopback host before a credential is created",
         "The option is explicit configuration, never an environment variable"
       ],
+      "shipped_in": "54194be75a430537e2fc58c68f21e84eb10ee7dd",
       "body": "mppx #1412 (6419914, refs/mppx/src/internal/https.ts) and mpp-rs #784 (c66e6a3, refs/mpp-rs/src/https.rs) add a mode that refuses Payment over plain HTTP. We have none. Upstream reads an environment variable; per library-design.md ours is an explicit option. Read both references for the loopback and forwarded-proto rules.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Added explicit require_https boolean option (never env var) with MPP.HTTPS helper: MPP.Plug and JSON-RPC Plug return 400 bad-request without challenge on plain HTTP to non-loopback hosts (allowing https scheme, first X-Forwarded-Proto https, or canonical loopback hosts); MPP.Client.Req, MPP.Client.MCP, and WebSocket Retry refuse http:/ws: to non-loopback (including Req connect_options/inline finch proxies) before credential creation, plus adapter defense-in-depth",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "format, compile --warnings-as-errors, 442/442 focused tests across HTTPS/Plug/JSON-RPC/Req/MCP/WS/x402, Codex review APPROVE after fix round",
       "cross_repo": []
     },
     {
