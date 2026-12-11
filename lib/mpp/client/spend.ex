@@ -119,6 +119,15 @@ defmodule MPP.Client.Spend do
     end
   end
 
+  @doc false
+  @spec selection_provider(t() | nil, MultiProvider.t()) :: MultiProvider.t()
+  def selection_provider(nil, multi), do: multi
+
+  def selection_provider(%__MODULE__{}, %MultiProvider{providers: providers} = multi) do
+    # Ask about the same funding route that pay/4 uses after checking the limit.
+    %{multi | providers: Enum.map(providers, fn {mod, cfg} -> {mod, Map.put(cfg, :spend_checked, true)} end)}
+  end
+
   api(:check, "Check a selected challenge against the per-payment limit before approval and payment.",
     params: [
       spend: [kind: :value, description: "MPP.Client.Spend struct or nil"],

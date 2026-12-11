@@ -9,6 +9,7 @@ defmodule MPP.VerifierTest do
   alias MPP.Intents.Session
   alias MPP.JCS
   alias MPP.Methods.Stripe
+  alias MPP.Methods.Tempo
   alias MPP.Receipt
   alias MPP.Session.ETSStore
   alias MPP.Test.SessionSigning
@@ -202,6 +203,28 @@ defmodule MPP.VerifierTest do
       ],
       overrides
     )
+  end
+
+  test "an expired challenge requires the Tempo hash marker and a current grace window" do
+    marked = MPP.Challenge.Meta.with_hash_grace(nil)
+    old = Base.url_encode64(~s({"_mppx_expiry_grace":"1"}), padding: false)
+    expires = DateTime.utc_now() |> DateTime.shift(second: -5) |> DateTime.to_iso8601()
+    hash = %{"type" => "hash", "hash" => "0x" <> String.duplicate("aa", 32)}
+
+    for {method, opaque, payload, ms} <- [
+          {Tempo, nil, hash, 30_000},
+          {Tempo, old, hash, 30_000},
+          {Tempo, marked, hash, 0},
+          {Tempo, marked, hash, 1_000},
+          {Tempo, marked, %{"type" => "transaction"}, 30_000},
+          {Tempo, marked, %{"type" => "proof"}, 30_000},
+          {MockHashMethod, marked, hash, 30_000}
+        ] do
+      credential = build_credential(method_name: method.method_name(), opaque: opaque, expires: expires, payload: payload)
+      opts = verify_opts(method: method, method_config: %{"credential_grace_ms" => ms})
+      assert {:error, %Errors{type: type}} = Verifier.verify(credential, opts)
+      assert type =~ "payment-expired"
+    end
   end
 
   describe "verify/2 success" do

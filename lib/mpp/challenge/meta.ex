@@ -8,10 +8,8 @@ defmodule MPP.Challenge.Meta do
   #   * `_mpp_nonce` — 16 random bytes, base64url without padding, fresh per issued
   #     challenge. `_mppx_nonce` is the key of earlier mppx releases.
   #   * `_mppx_scope` — the route a challenge is bound to.
-  #   * `_mppx_identity`, `_mppx_expiry_grace` — issuance-only markers of the reference
-  #     SDKs. They are not issued here and are ignored when a route is matched, as
-  #     both SDKs do, so a challenge of an mppx or mpp-rs instance holding the same
-  #     secret matches its route.
+  #   * `_mppx_identity`, `_mppx_expiry_grace` — issuance-only markers. A Tempo
+  #     charge issued with hash grace carries the string "2".
   #
   # The nonce lives inside `opaque`, which the challenge HMAC already covers, so the
   # HMAC input layout is the one every SDK computes.
@@ -21,7 +19,8 @@ defmodule MPP.Challenge.Meta do
   @nonce_key "_mpp_nonce"
   @legacy_nonce_key "_mppx_nonce"
   @scope_key "_mppx_scope"
-  @issuance_keys [@nonce_key, @legacy_nonce_key, "_mppx_identity", "_mppx_expiry_grace"]
+  @grace_key "_mppx_expiry_grace"
+  @issuance_keys [@nonce_key, @legacy_nonce_key, "_mppx_identity", @grace_key]
   @nonce_bytes 16
 
   @typedoc "An `opaque` in the form routes are matched in."
@@ -44,6 +43,19 @@ defmodule MPP.Challenge.Meta do
         opaque
     end
   end
+
+  @doc "Adds the current hash expiry grace marker when the opaque can carry metadata."
+  @spec with_hash_grace(String.t() | nil) :: String.t() | nil
+  def with_hash_grace(opaque) do
+    case members(opaque) do
+      {:ok, members} -> encode(Map.put(members, @grace_key, "2"))
+      :error -> opaque
+    end
+  end
+
+  @doc "Whether a challenge was issued with the grace version covering hash credentials."
+  @spec hash_grace?(String.t() | nil) :: boolean()
+  def hash_grace?(opaque), do: match?({:ok, %{@grace_key => "2"}}, decode(opaque))
 
   @doc "Whether an `opaque` carries an issuance nonce."
   @spec nonce?(String.t() | nil) :: boolean()

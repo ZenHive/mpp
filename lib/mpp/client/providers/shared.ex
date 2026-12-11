@@ -12,15 +12,24 @@ defmodule MPP.Client.Providers.Shared do
     with :ok <- validate_kind(challenge, method, "charge"),
          :ok <- refuse_legacy(challenge),
          :ok <- Challenge.validate_fields(challenge),
-         :ok <- validate_expiration(challenge.expires),
-         {:ok, request} <- Codec.decode_base64_json(challenge.request),
-         :ok <- validate_method_details(request["methodDetails"]),
-         {:ok, charge} <- Charge.from_request(request) do
-      {:ok, charge}
+         :ok <- validate_expiration(challenge.expires) do
+      decode_charge_request(challenge)
+    end
+  end
+
+  @doc false
+  @spec decode_charge_request(Challenge.t()) :: {:ok, Charge.t()} | {:error, term()}
+  def decode_charge_request(%Challenge{request: encoded}) when is_binary(encoded) do
+    with {:ok, request} when is_map(request) <- Codec.decode_base64_json(encoded),
+         :ok <- validate_method_details(request["methodDetails"]) do
+      Charge.from_request(request)
     else
+      {:ok, _non_object} -> {:error, :invalid_request}
       {:error, _reason} = error -> error
     end
   end
+
+  def decode_charge_request(%Challenge{}), do: {:error, :invalid_request}
 
   @doc false
   @spec parse_subscription(Challenge.t(), String.t()) :: {:ok, Subscription.t()} | {:error, term()}
@@ -73,13 +82,19 @@ defmodule MPP.Client.Providers.Shared do
   defp validate_method_details(details) when is_map(details), do: :ok
   defp validate_method_details(_details), do: {:error, :invalid_method_details}
 
-  defp validate_expiration(nil), do: :ok
+  @doc false
+  @spec validate_expiration(term()) :: :ok | {:error, :invalid_expires | :payment_expired}
+  def validate_expiration(nil), do: :ok
 
-  defp validate_expiration(expires) do
-    {:ok, datetime, _offset} = DateTime.from_iso8601(expires)
+  def validate_expiration(expires) when is_binary(expires) do
+    case DateTime.from_iso8601(expires) do
+      {:ok, datetime, _offset} ->
+        if DateTime.after?(datetime, DateTime.utc_now()), do: :ok, else: {:error, :payment_expired}
 
-    if DateTime.after?(datetime, DateTime.utc_now()),
-      do: :ok,
-      else: {:error, :payment_expired}
+      {:error, _reason} ->
+        {:error, :invalid_expires}
+    end
   end
+
+  def validate_expiration(_other), do: {:error, :invalid_expires}
 end

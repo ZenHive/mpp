@@ -108,7 +108,14 @@ defmodule MPP.Client.PaymentProvider do
   """
   @callback transaction_hash(credential :: MPP.Credential.t(), config :: map()) :: String.t() | nil
 
-  @optional_callbacks supports_challenge?: 2, transaction_hash: 2
+  @doc """
+  Match an issued credential when routing `transaction_hash/2`. Providers whose
+  offer selection depends on time can recognize a completed payment after expiry.
+  Defaults to matching the credential's challenge.
+  """
+  @callback supports_credential?(credential :: MPP.Credential.t(), config :: map()) :: boolean()
+
+  @optional_callbacks supports_challenge?: 2, supports_credential?: 2, transaction_hash: 2
 
   api(:supports?, "Check if a provider module supports the given method and intent.",
     params: [

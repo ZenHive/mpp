@@ -10,6 +10,7 @@ defmodule MPP.Methods.TempoTest do
   alias MPP.Errors
   alias MPP.Intents.Charge
   alias MPP.Methods.Tempo
+  alias MPP.Methods.Tempo.CredentialGrace
   alias MPP.Methods.Tempo.FeePayerPolicy
   alias MPP.Methods.Tempo.HostedFeePayer
   alias MPP.Methods.Tempo.MachineToken
@@ -97,6 +98,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     @impl Store
+    def check_and_mark_ttl(key, value, ttl_ms) do
+      send(self(), {:claim_ttl, key, ttl_ms})
+      check_and_mark(key, value)
+    end
+
+    @impl Store
     def update(key, fun, _opts) do
       update_count = Process.get(@update_count_key, 0) + 1
       Process.put(@update_count_key, update_count)
@@ -178,6 +185,43 @@ defmodule MPP.Methods.TempoTest do
     test "raises on nil rpc_url" do
       assert_raise ArgumentError, ~r/rpc_url/, fn ->
         Tempo.validate_config!(%{"rpc_url" => nil})
+      end
+    end
+
+    test "the presentation window ends exactly at expiry plus grace" do
+      expiry = ~U[2026-01-01 00:00:00.000000Z]
+      deadline = DateTime.add(expiry, 500, :millisecond)
+      assert CredentialGrace.before_deadline?(expiry, 500, DateTime.add(deadline, -1, :microsecond))
+      refute CredentialGrace.before_deadline?(expiry, 500, deadline)
+      refute CredentialGrace.before_deadline?(expiry, 0, expiry)
+    end
+
+    test "Plug.init validates grace and marks only challenges issued with it enabled" do
+      opts = [
+        secret_key: String.duplicate("k", 32),
+        realm: @realm,
+        method: Tempo,
+        amount: "1000000",
+        currency: @token_address,
+        recipient: @recipient
+      ]
+
+      init = fn config -> MPP.Plug.init(opts ++ [method_config: Map.put(config, "rpc_url", @rpc_url)]) end
+
+      for invalid <- [-1, 300_001, 1.5, nil, "1000"] do
+        assert_raise ArgumentError, ~r/credential_grace_ms/, fn -> init.(%{"credential_grace_ms" => invalid}) end
+      end
+
+      for {config, enabled} <- [
+            {%{}, false},
+            {%{"credential_grace_ms" => 0}, false},
+            {%{"credential_grace_ms" => 300_000}, true}
+          ] do
+        route = init.(config)
+        [entry] = route.method_entries
+        challenge = MPP.Plug.generate_challenge(route, entry)
+        assert MPP.Challenge.Meta.hash_grace?(challenge.opaque) == enabled
+        assert MPP.Challenge.verify(challenge, route.secret_key) == :ok
       end
     end
 
@@ -512,6 +556,94 @@ defmodule MPP.Methods.TempoTest do
 
       payload = %{"type" => "hash", "hash" => @tx_hash}
       assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
+    end
+
+    test "a marked hash claim lasts through the maximum grace on a server with a shorter window", %{charge: charge} do
+      :ok = SponsorLifecycleStore.configure(0)
+      expires = DateTime.shift(DateTime.utc_now(), second: 30)
+
+      charge = %{
+        charge
+        | method_details:
+            Map.merge(charge.method_details, %{
+              "challenge_id" => @challenge_id,
+              "realm" => @realm,
+              "challenge_expires" => DateTime.to_iso8601(expires),
+              "challenge_hash_grace" => true,
+              "credential_grace_ms" => 5000,
+              "store" => SponsorLifecycleStore
+            })
+      }
+
+      payload = %{"type" => "hash", "hash" => @tx_hash}
+      stub_receipt(success_receipt(logs: [transfer_with_memo_log(memo: attribution_memo(@realm, @challenge_id))]))
+      before = DateTime.utc_now()
+      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert_received {:claim_ttl, "mpp:charge:" <> @tx_hash, ttl_ms}
+      assert ttl_ms >= DateTime.diff(expires, DateTime.utc_now(), :millisecond) + 330_000
+      assert ttl_ms <= DateTime.diff(expires, before, :millisecond) + 330_000
+    end
+
+    test "late hashes require a matching inclusion block strictly before expiry, down to the millisecond", %{
+      charge: charge
+    } do
+      sec = System.os_time(:second) - 5
+      expiry_ms = sec * 1000 + 500
+      expires = expiry_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+      charge = %{
+        charge
+        | method_details:
+            Map.merge(charge.method_details, %{
+              "challenge_id" => @challenge_id,
+              "realm" => @realm,
+              "challenge_expires" => expires,
+              "challenge_hash_grace" => true,
+              "credential_grace_ms" => 30_000
+            })
+      }
+
+      receipt = success_receipt(logs: [transfer_with_memo_log(memo: attribution_memo(@realm, @challenge_id))])
+      hash = receipt["blockHash"]
+      payload = %{"type" => "hash", "hash" => @tx_hash}
+
+      for timestamp <- [expiry_ms - 1, expiry_ms, expiry_ms + 1, nil] do
+        Req.Test.stub(Tempo, fn conn ->
+          {:ok, body, conn} = Plug.Conn.read_body(conn)
+          request = Jason.decode!(body)
+
+          result =
+            case request do
+              %{"method" => "eth_getTransactionReceipt", "params" => [@tx_hash]} ->
+                receipt
+
+              %{"method" => "eth_getBlockByHash", "params" => [^hash, false]} ->
+                %{
+                  "hash" => hash,
+                  "timestamp" => Onchain.Hex.encode_quantity(sec),
+                  "timestampMillis" => timestamp && Onchain.Hex.encode_quantity(timestamp)
+                }
+
+              %{"method" => "eth_getTransactionByHash", "params" => [@tx_hash]} ->
+                nil
+            end
+
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
+        end)
+
+        case timestamp do
+          nil ->
+            assert {:error, %Errors{type: type}} = TempoTestHelpers.verify_nonced(payload, charge)
+            assert type =~ "internal"
+
+          ms when ms < expiry_ms ->
+            assert {:ok, %Receipt{reference: @tx_hash}} = TempoTestHelpers.verify_nonced(payload, charge)
+
+          _late ->
+            assert {:error, %Errors{type: type}} = TempoTestHelpers.verify_nonced(payload, charge)
+            assert type =~ "payment-expired"
+        end
+      end
     end
 
     test "accepts auto-attribution memo bound to the challenge", %{charge: charge} do

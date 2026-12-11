@@ -247,7 +247,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
   end
 
   describe "dedup store" do
-    test "hash credential replay rejected with store", %{
+    test "hash credential recovers the stored receipt once", %{
       config: config,
       recipient: recipient_address,
       rpc_url: rpc_url
@@ -289,8 +289,8 @@ defmodule MPP.Methods.TempoIntegrationTest do
         |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential2))
         |> MPP.Plug.call(config_with_store)
 
-      assert conn2.status == 402
-      body = Jason.decode!(conn2.resp_body)
+      assert conn2.assigns[:mpp_receipt] == conn1.assigns[:mpp_receipt]
+      body = submit_credential!(config_with_store, challenge1, credential2.payload)
       assert body["type"] =~ "invalid-challenge"
       assert body["detail"] =~ "already used"
 
@@ -867,7 +867,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
       assert body["detail"] =~ "No matching transfer call"
     end
 
-    test "same signed transaction is rejected on second submit when store is enabled", %{
+    test "same signed transaction recovers its receipt once when the store is enabled", %{
       recipient: recipient_address,
       rpc_url: rpc_url
     } do
@@ -893,7 +893,10 @@ defmodule MPP.Methods.TempoIntegrationTest do
       assert conn.status == nil, "First transaction submission should pass through"
       assert %Receipt{} = conn.assigns[:mpp_receipt]
 
-      body = submit_credential!(config, challenge, %{"type" => "transaction", "signature" => signed_tx})
+      assert submit_credential_conn(config, challenge, credential.payload).assigns[:mpp_receipt] ==
+               conn.assigns[:mpp_receipt]
+
+      body = submit_credential!(config, challenge, credential.payload)
       assert body["type"] =~ "invalid-challenge"
       assert body["detail"] =~ "already used"
     end
@@ -970,7 +973,9 @@ defmodule MPP.Methods.TempoIntegrationTest do
         assert conn.status == nil, "Expected the bound transfer to pay by hash, got #{inspect(conn.resp_body)}"
         assert %Receipt{reference: ^tx_hash} = conn.assigns[:mpp_receipt]
 
-        body = submit_credential!(config, challenge, %{"type" => "hash", "hash" => tx_hash})
+        payload = Credential.hash_payload(tx_hash)
+        assert submit_credential_conn(config, challenge, payload).assigns[:mpp_receipt] == conn.assigns[:mpp_receipt]
+        body = submit_credential!(config, challenge, payload)
         assert body["type"] =~ "invalid-challenge"
         assert body["detail"] =~ "already used"
       end
@@ -1349,7 +1354,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
   end
 
   describe "fee-payer dedup" do
-    test "co-signed transaction rejected on second submission", %{
+    test "co-signed transaction recovers its receipt once", %{
       recipient: recipient_address,
       rpc_url: rpc_url
     } do
@@ -1396,8 +1401,10 @@ defmodule MPP.Methods.TempoIntegrationTest do
 
       assert %Receipt{} = conn.assigns[:mpp_receipt]
 
-      # Second: same client tx -> store catches duplicate
-      body = submit_credential!(config, challenge, %{"type" => "transaction", "signature" => signed_tx})
+      assert submit_credential_conn(config, challenge, credential.payload).assigns[:mpp_receipt] ==
+               conn.assigns[:mpp_receipt]
+
+      body = submit_credential!(config, challenge, credential.payload)
       assert body["type"] =~ "invalid-challenge"
       assert body["detail"] =~ "already used"
     end
@@ -1674,7 +1681,7 @@ defmodule MPP.Methods.TempoIntegrationTest do
   end
 
   describe "optimistic broadcast + dedup store" do
-    test "optimistic broadcast rejects duplicate via store", %{
+    test "optimistic broadcast recovers the original receipt once", %{
       recipient: recipient_address,
       rpc_url: rpc_url
     } do
@@ -1712,14 +1719,56 @@ defmodule MPP.Methods.TempoIntegrationTest do
 
       assert %Receipt{} = conn.assigns[:mpp_receipt]
 
-      # Second submission: store catches duplicate before broadcast
-      body = submit_credential!(config, challenge, %{"type" => "transaction", "signature" => signed_tx})
+      assert submit_credential_conn(config, challenge, credential.payload).assigns[:mpp_receipt] ==
+               conn.assigns[:mpp_receipt]
+
+      body = submit_credential!(config, challenge, credential.payload)
       assert body["type"] =~ "invalid-challenge"
       assert body["detail"] =~ "already used"
     end
   end
 
   describe "challenge expiration" do
+    @tag :late_hash_grace
+    @tag timeout: 120_000
+    test "late hash grace checks the inclusion block on Moderato", %{recipient: recipient, rpc_url: rpc_url} do
+      sender = FaucetWallet.tempo!(rpc_url)
+
+      config =
+        MPP.Plug.init(
+          secret_key: @hmac_secret,
+          realm: @realm,
+          method: Tempo,
+          amount: "1",
+          currency: @path_usd,
+          recipient: recipient,
+          expires_in: 15,
+          method_config: %{"rpc_url" => rpc_url, "chain_id" => @chain_id, "credential_grace_ms" => 60_000}
+        )
+
+      early = request_challenge!(config)
+      late = request_challenge!(config)
+      {:ok, early_expiry, _} = DateTime.from_iso8601(early.expires)
+      {:ok, late_expiry, _} = DateTime.from_iso8601(late.expires)
+
+      {:ok, signed_early} = build_bound_signed_tx(sender, recipient, 1, rpc_url, early)
+      {early_hash, early_inclusion} = broadcast_with_inclusion!(signed_early, rpc_url)
+      assert DateTime.before?(early_inclusion, early_expiry)
+
+      Process.sleep(max(0, DateTime.diff(late_expiry, DateTime.utc_now(), :millisecond) + 1_000))
+      assert DateTime.after?(DateTime.utc_now(), early_expiry)
+      accepted = submit_credential_conn(config, early, Credential.hash_payload(early_hash))
+      assert %Receipt{status: "success", reference: ^early_hash} = accepted.assigns[:mpp_receipt]
+
+      {:ok, signed_late} = build_bound_signed_tx(sender, recipient, 1, rpc_url, late, nonce: 1)
+      {late_hash, late_inclusion} = broadcast_with_inclusion!(signed_late, rpc_url)
+      assert DateTime.after?(late_inclusion, late_expiry)
+
+      body = submit_credential!(config, late, Credential.hash_payload(late_hash))
+      assert body["type"] =~ "payment-expired"
+      assert DateTime.before?(DateTime.utc_now(), DateTime.shift(late_expiry, minute: 1))
+    end
+
     test "expired challenge rejected before method verification", %{
       recipient: recipient_address,
       rpc_url: rpc_url,
@@ -2018,6 +2067,18 @@ defmodule MPP.Methods.TempoIntegrationTest do
       {:error, exception} ->
         flunk("Failed to post raw transaction: #{Exception.message(exception)}")
     end
+  end
+
+  defp broadcast_with_inclusion!(signed_tx, rpc_url) do
+    assert %{"result" => %{"status" => "0x1", "transactionHash" => hash, "blockHash" => block_hash}} =
+             post_raw_transaction_sync(signed_tx, rpc_url)
+
+    assert {:ok, %{"hash" => ^block_hash, "timestampMillis" => millis, "number" => number}} =
+             Onchain.RPC.send_rpc("eth_getBlockByHash", [block_hash, false], rpc_url: rpc_url)
+
+    included = DateTime.from_unix!(Onchain.Hex.decode_hex_number!(millis), :millisecond)
+    IO.puts("Moderato transaction #{hash} included in block #{Onchain.Hex.decode_hex_number!(number)} at #{included}")
+    {hash, included}
   end
 
   # Polls for transaction receipt until confirmed or max attempts reached.

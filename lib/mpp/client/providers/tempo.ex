@@ -37,6 +37,9 @@ defmodule MPP.Client.Providers.Tempo do
   Non-zero charges always produce a `type="transaction"` (pull) credential.
   A challenge whose `methodDetails.supportedModes` is present and does not
   list `"pull"` is declined before any RPC or signing (mpp-rs #455 / #470).
+  Offers that request split transfers are declined because this provider builds
+  a single-recipient payment. Challenge selection checks these constraints and
+  the configured chain and recipient pins before choosing an offer.
   Zero-amount charges use `type="proof"` and ignore `supportedModes`.
   The payment memo is `methodDetails.memo` when the challenge sets one (a
   `0x`-prefixed 32-byte hex value; anything else is `{:error, :invalid_memo}`),
@@ -122,6 +125,7 @@ defmodule MPP.Client.Providers.Tempo do
   @memo_bytes 32
   @bits_per_byte 8
   @signature_component_bits 256
+  @uint256_limit 2 ** 256
   @recovery_id_offset 27
   @expiring_nonce_key :binary.decode_unsigned(:binary.copy(<<0xFF>>, @memo_bytes))
   @expiring_validity_seconds 25
@@ -133,6 +137,44 @@ defmodule MPP.Client.Providers.Tempo do
   def supports?("tempo", "charge", _config), do: true
   def supports?("tempo", "subscription", _config), do: true
   def supports?(_method, _intent, _config), do: false
+
+  @doc "Checks charge terms and provider policy during offer selection, without RPC or signing."
+  @impl PaymentProvider
+  @spec supports_challenge?(Challenge.t(), map()) :: boolean()
+  def supports_challenge?(%Challenge{method: "tempo", intent: "charge"} = challenge, config) do
+    charge_supported?(challenge, config, :payment)
+  end
+
+  def supports_challenge?(%Challenge{method: "tempo", intent: "subscription"}, _config), do: true
+  def supports_challenge?(%Challenge{}, _config), do: false
+
+  @doc "Recognizes an issued credential for reconciliation, including after its challenge expired."
+  @impl PaymentProvider
+  @spec supports_credential?(Credential.t(), map()) :: boolean()
+  def supports_credential?(%Credential{challenge: %Challenge{method: "tempo", intent: "charge"} = challenge}, config) do
+    charge_supported?(challenge, config, :reconciliation)
+  end
+
+  def supports_credential?(%Credential{challenge: challenge}, config), do: supports_challenge?(challenge, config)
+
+  defp charge_supported?(%Challenge{id: id, realm: realm} = challenge, config, purpose)
+       when is_binary(id) and is_binary(realm) and is_map(config) do
+    with {:ok, charge} <- Shared.decode_charge_request(challenge),
+         {:ok, provider} <- parse_config(config),
+         {:ok, payment} <- prepare_charge(challenge, charge, provider, config) do
+      purpose == :reconciliation or payable_now?(challenge, payment, provider)
+    else
+      {:error, _reason} -> false
+    end
+  end
+
+  defp charge_supported?(_challenge, _config, _purpose), do: false
+
+  defp payable_now?(challenge, payment, provider) do
+    Shared.validate_expiration(challenge.expires) == :ok and
+      (payment.amount == 0 or payment.details["feePayer"] != true or
+         ensure_sponsorable(challenge, valid_before(challenge, provider.transaction_options[:valid_before])) == :ok)
+  end
 
   @doc "Pays a Tempo charge or authorizes a Tempo subscription challenge."
   @impl PaymentProvider
@@ -171,21 +213,47 @@ defmodule MPP.Client.Providers.Tempo do
   def pay(%Challenge{} = challenge, config) when is_map(config) do
     with {:ok, charge} <- Shared.parse_charge(challenge, "tempo"),
          {:ok, provider} <- parse_config(config),
-         {:ok, details} <- method_details(charge),
-         details = debit_charge_currency(details, config),
-         {:ok, amount} <- parse_amount(charge.amount),
-         :ok <- ensure_pull_supported(amount, details),
-         :ok <- ensure_proof_realm(challenge, amount, details, config[:request_url], provider.trusted_proof_realms),
-         :ok <- pin_recipients(charge, details, provider.expected_recipients),
-         :ok <- ensure_counted_chain(details, config),
-         {:ok, chain_id} <- resolve_chain_id(details, provider.expected_chain_id),
-         :ok <- pin_rpc_chain(chain_id, provider),
+         {:ok, payment} <- prepare_charge(challenge, charge, provider, config),
+         :ok <-
+           ensure_proof_realm(
+             challenge,
+             payment.amount,
+             payment.details,
+             config[:request_url],
+             provider.trusted_proof_realms
+           ),
+         :ok <- pin_rpc_chain(payment.chain_id, provider),
          {:ok, address} <- Signer.address_from_key(provider.private_key) do
-      create_credential(challenge, charge, details, amount, chain_id, address, provider)
+      create_credential(challenge, payment, address, provider)
     end
   end
 
   def pay(%Challenge{}, _config), do: {:error, {:invalid_config, :expected_map}}
+
+  defp prepare_charge(challenge, charge, provider, config) do
+    details = debit_charge_currency(charge.method_details || %{}, config)
+
+    with {:ok, amount} <- parse_amount(charge.amount),
+         :ok <- ensure_pull_supported(amount, details),
+         :ok <- pin_recipients(charge, details, provider.expected_recipients),
+         :ok <- ensure_single_recipient(details),
+         :ok <- ensure_counted_chain(details, config),
+         {:ok, chain_id} <- resolve_chain_id(details, provider.expected_chain_id),
+         {:ok, calls} <- prepare_calls(challenge, charge, details, amount, chain_id, provider) do
+      {:ok, %{amount: amount, charge: charge, details: details, chain_id: chain_id, calls: calls}}
+    end
+  end
+
+  defp ensure_single_recipient(%{"splits" => splits}) when not is_nil(splits), do: {:error, :unsupported_splits}
+  defp ensure_single_recipient(_details), do: :ok
+
+  defp prepare_calls(_challenge, _charge, _details, 0, _chain_id, _provider), do: {:ok, []}
+
+  defp prepare_calls(challenge, charge, details, amount, chain_id, provider) do
+    with {:ok, memo} <- payment_memo(challenge, details, provider.client_id) do
+      payment_calls(charge, details, amount, chain_id, memo, provider.machine_token_deployment)
+    end
+  end
 
   # Spending limits counted the charge currency, so the payment debits only
   # that: never MACH (mppx tempo/client/Charge.ts).
@@ -261,7 +329,7 @@ defmodule MPP.Client.Providers.Tempo do
     end
   end
 
-  defp create_credential(challenge, _charge, _details, 0, chain_id, address, provider) do
+  defp create_credential(challenge, %{amount: 0, chain_id: chain_id}, address, provider) do
     with {:ok, signature} <- proof_signature(challenge, chain_id, address, provider.private_key) do
       {:ok,
        %Credential{
@@ -272,13 +340,10 @@ defmodule MPP.Client.Providers.Tempo do
     end
   end
 
-  defp create_credential(challenge, charge, details, amount, chain_id, address, provider) do
-    with :ok <- ensure_machine_token_funded(details, amount, chain_id, address, provider),
-         {:ok, memo} <- payment_memo(challenge, details, provider.client_id),
-         {:ok, calls} <- payment_calls(charge, details, amount, chain_id, memo, provider.machine_token_deployment),
-         {:ok, signature} <- build_transaction(calls, challenge, charge, details, chain_id, provider),
-         {:ok, payload} <-
-           transaction_payload(signature, challenge, details, chain_id, address, provider.private_key) do
+  defp create_credential(challenge, %{chain_id: chain_id, details: details} = payment, address, provider) do
+    with :ok <- ensure_machine_token_funded(details, payment.amount, chain_id, address, provider),
+         {:ok, signature} <- build_transaction(payment.calls, challenge, payment.charge, details, chain_id, provider),
+         {:ok, payload} <- transaction_payload(signature, challenge, details, chain_id, address, provider.private_key) do
       {:ok,
        %Credential{
          challenge: challenge,
@@ -485,9 +550,6 @@ defmodule MPP.Client.Providers.Tempo do
 
   defp split_recipients(_details), do: []
 
-  defp method_details(%Charge{method_details: nil}), do: {:ok, %{}}
-  defp method_details(%Charge{method_details: details}) when is_map(details), do: {:ok, details}
-
   defp subscription_method_details(%Subscription{method_details: details}) when is_map(details), do: {:ok, details}
   defp subscription_method_details(%Subscription{}), do: {:error, :missing_method_details}
 
@@ -535,8 +597,8 @@ defmodule MPP.Client.Providers.Tempo do
 
   defp parse_amount(amount) do
     case MethodShared.parse_charge_amount(amount) do
-      {:ok, integer} -> {:ok, integer}
-      {:error, _reason} -> {:error, :invalid_amount}
+      {:ok, integer} when integer < @uint256_limit -> {:ok, integer}
+      _invalid -> {:error, :invalid_amount}
     end
   end
 

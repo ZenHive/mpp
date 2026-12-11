@@ -2,7 +2,10 @@ defmodule MPP.Client.Providers.TempoTest do
   use ExUnit.Case, async: true
 
   alias MPP.Challenge
+  alias MPP.Client.MultiProvider
   alias MPP.Client.Providers.Tempo
+  alias MPP.Client.Spend
+  alias MPP.Client.Transport
   alias MPP.Expires
   alias MPP.Intents.Charge
   alias MPP.Intents.Subscription
@@ -35,6 +38,66 @@ defmodule MPP.Client.Providers.TempoTest do
       assert Tempo.supports?("tempo", "subscription", %{})
       refute Tempo.supports?("stripe", "charge", %{})
       refute Tempo.supports?("tempo", "session", %{})
+    end
+  end
+
+  describe "supports_challenge?/2" do
+    test "selection skips push-only and split offers and pays the next charge" do
+      multi = MultiProvider.new([{Tempo, provider_config()}])
+      push = challenge(method_details: %{"supportedModes" => ["push"]})
+      splits = challenge(method_details: %{"splits" => [%{"recipient" => @split_recipient, "amount" => "1"}]})
+      pull = challenge(method_details: %{"supportedModes" => ["pull"]})
+
+      assert {:ok, ^pull} = Transport.select_challenge([push, splits, pull], multi)
+      assert {:ok, %{challenge: ^pull, payload: %{"type" => "transaction"}}} = MultiProvider.pay(multi, pull)
+      assert {:error, :no_supported_challenge} = Transport.select_challenge([splits, push], multi)
+      assert {:error, :unsupported_payment_method} = MultiProvider.pay(multi, splits)
+    end
+
+    test "checks charge terms without RPC and keeps zero-amount proofs eligible" do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("offer selection contacted the RPC") end)
+      cfg = allowlist_config([@recipient])
+      proof = challenge(amount: "00", method_details: %{"supportedModes" => ["push"]})
+      assert Tempo.supports_challenge?(proof, cfg)
+      assert Tempo.supports_challenge?(subscription_challenge(), wallet_provider_config())
+
+      for unsupported <- [
+            challenge(expires: Expires.seconds(-1)),
+            challenge(expires: Expires.seconds(1), method_details: %{"feePayer" => true}),
+            challenge(method_details: %{"chainId" => 1}),
+            challenge(recipient: @split_recipient),
+            challenge(method_details: %{"splits" => "malformed"}),
+            challenge(method_details: %{"memo" => "malformed"}),
+            challenge_with_amount(Integer.to_string(2 ** 256)),
+            %{challenge() | request: Base.url_encode64("[]", padding: false)},
+            %{challenge() | request: "bad-request"},
+            %{challenge() | method: "stripe"}
+          ] do
+        refute Tempo.supports_challenge?(unsupported, cfg)
+      end
+    end
+
+    test "an expired offer is skipped and its settled credential still identifies the transaction" do
+      multi = MultiProvider.new([{Tempo, provider_config()}])
+      expired = challenge(expires: Expires.seconds(-1))
+      fresh = challenge()
+      hash = "0x" <> String.duplicate("ab", 32)
+      settled = %MPP.Credential{challenge: expired, payload: %{"type" => "hash", "hash" => hash}}
+
+      assert {:ok, ^fresh} = Transport.select_challenge([expired, fresh], multi)
+      assert MultiProvider.transaction_hash(multi, settled) == hash
+    end
+
+    test "the spending gate selects the direct transfer route it will sign" do
+      cfg = Map.put(provider_config(), :expected_chain_id, 100)
+      multi = MultiProvider.new([{Tempo, cfg}])
+      offer = challenge(method_details: %{"chainId" => 100, "machineTokenEnabled" => true})
+
+      refute MultiProvider.supports_challenge?(multi, offer)
+      assert MultiProvider.supports_challenge?(Spend.selection_provider(%Spend{}, multi), offer)
+      stub_chain_id(100)
+      assert {:ok, credential} = MultiProvider.pay(multi, offer, %{spend_checked: true})
+      assert {:ok, %Transaction{calls: [_transfer]}} = Transaction.deserialize(credential.payload["signature"])
     end
   end
 
@@ -868,7 +931,7 @@ defmodule MPP.Client.Providers.TempoTest do
       assert %{"type" => "transaction"} = credential.payload
     end
 
-    test "pays when the primary and every split recipient are allowlisted" do
+    test "declines split payments even when every recipient is allowlisted" do
       challenge =
         challenge(
           method_details: %{
@@ -877,10 +940,7 @@ defmodule MPP.Client.Providers.TempoTest do
           }
         )
 
-      assert {:ok, credential} =
-               Tempo.pay(challenge, allowlist_config([@recipient, @split_recipient]))
-
-      assert %{"type" => "transaction"} = credential.payload
+      assert {:error, :unsupported_splits} = Tempo.pay(challenge, allowlist_config([@recipient, @split_recipient]))
     end
 
     test "rejects malformed expected_recipients at config parse" do

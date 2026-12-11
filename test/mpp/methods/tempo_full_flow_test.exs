@@ -25,6 +25,18 @@ defmodule MPP.Methods.TempoFullFlowTest do
   alias MPP.Test.TempoMemoryStore
   alias Onchain.Tempo.Transaction.Builder, as: TempoTxBuilder
 
+  defmodule FixedTTLStore do
+    @moduledoc false
+    defdelegate get(key), to: TempoMemoryStore
+    defdelegate put(key, value), to: TempoMemoryStore
+    defdelegate check_and_mark(key, value), to: TempoMemoryStore
+
+    def put(key, value, opts) do
+      send(self(), {:write_with_ttl, key, opts})
+      put(key, value)
+    end
+  end
+
   # --- Constants ---
 
   @rpc_url "https://rpc.moderato.tempo.xyz"
@@ -243,7 +255,7 @@ defmodule MPP.Methods.TempoFullFlowTest do
   # ============================================================================
 
   describe "transaction dedup through Plug flow" do
-    test "first submission succeeds, second rejected as already used" do
+    test "the identical transaction returns its original receipt once" do
       start_supervised!(TempoMemoryStore)
 
       config = init_tempo_config(method_config: %{"store" => TempoMemoryStore})
@@ -261,7 +273,9 @@ defmodule MPP.Methods.TempoFullFlowTest do
 
       assert conn.assigns[:mpp_receipt].status == "success"
 
-      # Second: same challenge and tx, rejected as already used
+      recovered = submit_challenge_expect_success!(config, challenge, payload)
+      assert recovered.assigns.mpp_receipt == conn.assigns.mpp_receipt
+
       body = submit_challenge!(config, challenge, payload)
 
       assert body["type"] =~ "invalid-challenge"
@@ -326,7 +340,7 @@ defmodule MPP.Methods.TempoFullFlowTest do
   # ============================================================================
 
   describe "fee-payer dedup" do
-    test "co-signed transaction rejected on second submission" do
+    test "a co-signed transaction recovers one receipt" do
       start_supervised!(TempoMemoryStore)
 
       fee_payer_mc = Keyword.fetch!(fee_payer_config(), :method_config)
@@ -360,7 +374,9 @@ defmodule MPP.Methods.TempoFullFlowTest do
 
       assert conn.assigns[:mpp_receipt].status == "success"
 
-      # Second: same client tx -> store catches duplicate
+      recovered = submit_challenge_expect_success!(config, challenge, payload)
+      assert recovered.assigns.mpp_receipt == conn.assigns.mpp_receipt
+
       body = submit_challenge!(config, challenge, payload)
 
       assert body["type"] =~ "invalid-challenge"
@@ -368,9 +384,159 @@ defmodule MPP.Methods.TempoFullFlowTest do
     end
   end
 
-  # ============================================================================
-  # Private helpers
-  # ============================================================================
+  describe "recovering a lost Tempo charge response" do
+    setup do
+      start_supervised!(TempoMemoryStore)
+      :ok
+    end
+
+    test "binds the original credential, URL, method and available resource on GET" do
+      config = recovery_config(resource_check: fn conn -> conn.assigns[:availability] || :ok end)
+      {challenge, credential} = hash_payment(config)
+
+      request = fn method, path, credential, availability ->
+        method
+        |> Plug.Test.conn(path)
+        |> Plug.Conn.assign(:availability, availability)
+        |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+        |> PaymentPlug.call(config)
+      end
+
+      url = "/data?item=1"
+      receipt = request.(:get, url, credential, :ok).assigns.mpp_receipt
+      other_source = %{credential | source: "did:pkh:eip155:42431:" <> @recipient}
+      extra_payload = put_in(credential.payload["extra"], "other")
+      wrong_id = %{credential | challenge: %{challenge | id: "wrong"}}
+
+      for {method, path, other} <- [
+            {:get, "/data?item=2", credential},
+            {:head, url, credential},
+            {:get, url, other_source},
+            {:get, url, extra_payload},
+            {:get, url, wrong_id}
+          ] do
+        assert request.(method, path, other, :ok).status == 402
+      end
+
+      assert request.(:get, url, credential, :gone).status == 410
+      assert request.(:get, url, credential, :ok).assigns.mpp_receipt == receipt
+      assert request.(:get, url, credential, :ok).status == 402
+    end
+
+    test "only one concurrent HEAD retry receives the original receipt" do
+      config = recovery_config()
+      {_challenge, credential} = hash_payment(config)
+
+      retry = fn ->
+        :head
+        |> Plug.Test.conn("/api/data")
+        |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+        |> PaymentPlug.call(config)
+      end
+
+      receipt = retry.().assigns.mpp_receipt
+      results = 1..12 |> Task.async_stream(fn _ -> retry.() end) |> Enum.map(fn {:ok, conn} -> conn end)
+      assert [winner] = Enum.reject(results, & &1.halted)
+      assert winner.assigns.mpp_receipt == receipt
+
+      for rejected <- Enum.filter(results, & &1.halted) do
+        assert rejected.status == 402
+        assert rejected.resp_body == ""
+      end
+    end
+
+    test "a POST bound to a body digest recovers only when the body matches" do
+      body = "item=1"
+      config = recovery_config(digest: MPP.BodyDigest.compute(body))
+      {_challenge, credential} = hash_payment(config)
+
+      submit = fn bytes ->
+        :post
+        |> Plug.Test.conn("/api/data", bytes)
+        |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+        |> PaymentPlug.call(config)
+      end
+
+      receipt = submit.(body).assigns.mpp_receipt
+      assert submit.("item=2").status == 402
+      assert submit.(body).assigns.mpp_receipt == receipt
+      assert submit.(body).status == 402
+    end
+
+    for method <- [:post, :put] do
+      test "a #{method |> to_string() |> String.upcase()} without a bound digest cannot recover a charge" do
+        config = recovery_config()
+        {_challenge, credential} = hash_payment(config)
+
+        retry = fn method ->
+          method
+          |> Plug.Test.conn("/api/data")
+          |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+          |> PaymentPlug.call(config)
+        end
+
+        assert %Receipt{} = retry.(unquote(method)).assigns.mpp_receipt
+        assert retry.(unquote(method)).status == 402
+        assert retry.(:get).status == 402
+      end
+    end
+
+    test "two distinct settled credentials share the challenge's one recovery on a fixed-TTL store" do
+      config = init_tempo_config(method_config: %{"store" => FixedTTLStore})
+      {challenge, first} = hash_payment(config)
+      other_hash = "0x" <> String.duplicate("cd", 32)
+      second = put_in(first.payload["hash"], other_hash)
+
+      assert submit_challenge_conn(config, challenge, first.payload).assigns.mpp_receipt.reference == @tx_hash
+      log = Map.put(transfer_with_memo_log(memo: bound_memo(challenge)), "transactionHash", other_hash)
+      stub_receipt(Map.put(success_receipt(logs: [log]), "transactionHash", other_hash))
+      paid = submit_challenge_conn(config, challenge, second.payload).assigns.mpp_receipt
+      assert paid.reference == other_hash
+      assert submit_challenge_conn(config, challenge, second.payload).assigns.mpp_receipt == paid
+      assert submit_challenge!(config, challenge, first.payload)["detail"] =~ "already used"
+      assert submit_challenge!(config, challenge, second.payload)["detail"] =~ "already used"
+      refute_received {:write_with_ttl, _key, _opts}
+    end
+
+    test "a backend retaining a settled record past expiry plus five minutes cannot recover it" do
+      config = recovery_config()
+      {challenge, credential} = hash_payment(%{config | expires_in: -301})
+      conn = Plug.Test.conn(:get, "/api/data")
+      [entry] = config.method_entries
+      replay = Tempo.PaymentReplay.prepare(entry, credential, conn)
+      {:ok, expiry, _offset} = DateTime.from_iso8601(challenge.expires)
+      assert DateTime.diff(replay.expires, expiry, :millisecond) == 300_000
+
+      receipt = Receipt.new(method: "tempo", reference: @tx_hash)
+      :ok = TempoMemoryStore.put(replay.receipt_key, {replay.request, receipt})
+      assert submit_challenge!(config, challenge, credential.payload)["type"] =~ "payment-expired"
+    end
+
+    test "after expiry a failed resource check leaves the one recovery available" do
+      config = recovery_config(expires_in: 1)
+      {_challenge, credential} = hash_payment(config)
+      submit = fn config -> submit_challenge_conn(config, credential.challenge, credential.payload) end
+      receipt = submit.(config).assigns.mpp_receipt
+      {:ok, at, _offset} = DateTime.from_iso8601(credential.challenge.expires)
+      Process.sleep(max(0, DateTime.diff(at, DateTime.utc_now(), :millisecond) + 1))
+
+      assert submit.(%{config | resource_check: fn _ -> :not_found end}).status == 404
+      assert submit.(config).assigns.mpp_receipt == receipt
+      last = submit.(config)
+      assert last.status == 402
+      assert Jason.decode!(last.resp_body)["type"] =~ "payment-expired"
+    end
+  end
+
+  defp recovery_config(opts \\ []) do
+    init_tempo_config(Keyword.put(opts, :method_config, %{"store" => TempoMemoryStore}))
+  end
+
+  defp hash_payment(config) do
+    challenge = request_challenge!(config)
+    stub_receipt(success_receipt(logs: [transfer_with_memo_log(memo: bound_memo(challenge))]))
+    {challenge, %Credential{challenge: challenge, payload: %{"type" => "hash", "hash" => @tx_hash}}}
+  end
 
   # --- Config builders ---
 
@@ -406,6 +572,8 @@ defmodule MPP.Methods.TempoFullFlowTest do
       method: Tempo,
       amount: Keyword.get(overrides, :amount, @amount),
       digest: Keyword.get(overrides, :digest),
+      expires_in: Keyword.get(overrides, :expires_in, 300),
+      resource_check: Keyword.get(overrides, :resource_check),
       currency: Keyword.get(overrides, :currency, @token_address),
       recipient: Keyword.get(overrides, :recipient, @recipient),
       method_config: method_config

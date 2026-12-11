@@ -4,7 +4,7 @@ defmodule MPP.Client.MultiProvider do
 
   `MultiProvider` holds a list of `{module, config}` tuples, each implementing
   `MPP.Client.PaymentProvider`. When `pay/2` is called, it iterates through
-  providers and delegates to the first whose `supports?/3` returns `true`.
+  providers and delegates to the first that supports the offered challenge.
 
   ## Usage
 
@@ -18,9 +18,8 @@ defmodule MPP.Client.MultiProvider do
 
   ## Design
 
-  Providers are tried in order — the first that supports the challenge's
-  method+intent wins. This means provider ordering matters when multiple
-  providers support the same method+intent (first wins).
+  Providers are tried in order. A provider can match the complete challenge
+  using `supports_challenge?/2` or match the method and intent using `supports?/3`.
   """
 
   use Descripex, namespace: "/client"
@@ -101,9 +100,8 @@ defmodule MPP.Client.MultiProvider do
   Check whether any provider can pay `challenge`.
 
   Providers that implement `c:MPP.Client.PaymentProvider.supports_challenge?/2`
-  are asked at the challenge level so x402 synthetic EVM offers are not treated
-  as native Payment-auth. Other providers keep method+intent matching and never
-  match synthetic x402 challenges.
+  can inspect the offered terms and their configured payment capabilities.
+  Other providers match native challenges by method and intent.
   """
   @spec supports_challenge?(t(), MPP.Challenge.t()) :: boolean()
   def supports_challenge?(%__MODULE__{providers: providers}, challenge) do
@@ -148,9 +146,10 @@ defmodule MPP.Client.MultiProvider do
 
   def pay(%__MODULE__{providers: providers}, challenge, context) when is_map(context) do
     providers
+    |> Stream.map(fn {mod, cfg} -> {mod, Map.merge(cfg, context)} end)
     |> Enum.find(fn {mod, cfg} -> provider_supports_challenge?(mod, cfg, challenge) end)
     |> case do
-      {mod, cfg} -> mod.pay(challenge, Map.merge(cfg, context))
+      {mod, cfg} -> mod.pay(challenge, cfg)
       nil -> {:error, :unsupported_payment_method}
     end
   end
@@ -170,8 +169,8 @@ defmodule MPP.Client.MultiProvider do
   has no such callback, cannot derive the hash, or fails doing so.
   """
   @spec transaction_hash(t(), MPP.Credential.t()) :: String.t() | nil
-  def transaction_hash(%__MODULE__{providers: providers}, %MPP.Credential{challenge: challenge} = credential) do
-    with {mod, cfg} <- Enum.find(providers, fn {mod, cfg} -> provider_supports_challenge?(mod, cfg, challenge) end),
+  def transaction_hash(%__MODULE__{providers: providers}, %MPP.Credential{} = credential) do
+    with {mod, cfg} <- Enum.find(providers, fn {mod, cfg} -> provider_supports_credential?(mod, cfg, credential) end),
          true <- function_exported?(mod, :transaction_hash, 2),
          hash when is_binary(hash) <- mod.transaction_hash(credential, cfg) do
       hash
@@ -184,6 +183,16 @@ defmodule MPP.Client.MultiProvider do
     _error -> nil
   catch
     _kind, _value -> nil
+  end
+
+  defp provider_supports_credential?(mod, cfg, credential) do
+    Code.ensure_loaded(mod)
+
+    if function_exported?(mod, :supports_credential?, 2) do
+      mod.supports_credential?(credential, cfg)
+    else
+      provider_supports_challenge?(mod, cfg, credential.challenge)
+    end
   end
 
   defp provider_supports_challenge?(mod, cfg, challenge) do

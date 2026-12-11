@@ -12,9 +12,11 @@ defmodule MPP.Tempo.Store do
   endpoint's `expires_in`: `MPP.Tempo.ConCacheStore` extends such a mark beyond
   its TTL when needed, and a custom store does the same by exporting the
   optional `c:check_and_mark_ttl/3`. A custom store without it keeps every mark
-  for its own TTL, which must then be ≥ your challenge `expires_in` so a mark
-  cannot be evicted while the challenge is still valid. A good default is 2×
-  the challenge expiry.
+  for its own TTL, which must cover the challenge lifetime. For Tempo charges
+  issued with credential grace, hash claims must last until five minutes after
+  expiry across all servers sharing the store, even with a shorter configured
+  grace. Recoverable Tempo receipts and their consumption marks use the same
+  five-minute retention window.
 
   ## Built-in Store
 
@@ -332,7 +334,7 @@ defmodule MPP.Tempo.Store do
   the time until the challenge expires plus a margin.
 
   Optional. A store without it gets `c:check_and_mark/2`, and its TTL must
-  then cover the challenge `expires_in`.
+  then cover the full retention window described above.
   """
   @callback check_and_mark_ttl(key :: String.t(), value :: term(), ttl_ms :: pos_integer()) ::
               :ok | {:error, :already_exists} | {:error, term()}

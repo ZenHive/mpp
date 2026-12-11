@@ -51,6 +51,20 @@ defmodule MPP.Challenge.MetaTest do
     end
   end
 
+  test "hash grace preserves route and nonce and requires the current string marker" do
+    opaque = Meta.with_nonce(b64(~S({"route":"charge"})))
+    marked = Meta.with_hash_grace(opaque)
+    assert decode!(marked) == Map.put(decode!(opaque), "_mppx_expiry_grace", "2")
+    assert Meta.hash_grace?(marked)
+    assert Meta.same_route?(opaque, marked)
+
+    for old <- [nil, opaque, b64(~S({"_mppx_expiry_grace":"1"})), b64(~S({"_mppx_expiry_grace":2}))] do
+      refute Meta.hash_grace?(old)
+    end
+
+    assert Meta.with_hash_grace(b64("[]")) == b64("[]")
+  end
+
   describe "nonce?/1" do
     test "is true for _mpp_nonce and for the earlier _mppx_nonce" do
       assert Meta.nonce?(Meta.with_nonce(nil))

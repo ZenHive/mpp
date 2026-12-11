@@ -29,6 +29,9 @@ defmodule MPP.Methods.Tempo do
 
     * `"rpc_url"` — (required) Tempo RPC endpoint URL
     * `"chain_id"` — (optional) network chain ID, defaults to `42431` (Moderato testnet)
+    * `"credential_grace_ms"` — milliseconds to accept a late hash credential when
+      its transaction was mined strictly before the challenge expired. Defaults to
+      zero. The maximum is 300,000 milliseconds.
     * `"fee_payer"` — (optional) enable server-side fee sponsorship, defaults to `false`.
       When `true`, the server co-signs client transactions with domain `0x78` to pay
       transaction fees. Requires `"fee_payer_private_key"` and `"fee_token"`, unless
@@ -239,6 +242,7 @@ defmodule MPP.Methods.Tempo do
   alias MPP.Methods.Shared
   alias MPP.Methods.Tempo.AccessKey
   alias MPP.Methods.Tempo.Broadcast
+  alias MPP.Methods.Tempo.CredentialGrace
   alias MPP.Methods.Tempo.FeePayerPolicy
   alias MPP.Methods.Tempo.HostedFeePayer
   alias MPP.Methods.Tempo.MachineToken
@@ -309,6 +313,7 @@ defmodule MPP.Methods.Tempo do
             "MPP.Methods.Tempo requires these keys in method_config: #{Enum.join(missing, ", ")}"
     end
 
+    CredentialGrace.validate!(config)
     reject_static_memo!(config)
     validate_store!(config["store"])
     validate_fee_payer!(config)
@@ -418,7 +423,8 @@ defmodule MPP.Methods.Tempo do
     store = Store.for_method(config["store"], "tempo")
     expected_chain_id = config["chain_id"] || @moderato_chain_id
 
-    with {:ok, source} <- parse_hash_credential_source(config["credential_source"], expected_chain_id),
+    with {:ok, expiry} <- CredentialGrace.presentation_expiry(config),
+         {:ok, source} <- parse_hash_credential_source(config["credential_source"], expected_chain_id),
          {:ok, hash} <- Shared.extract_hash(payload),
          :ok <- check_hash_unused(store, hash, config),
          :ok <- verify_hash_presenter_binding(payload, source, expected_chain_id, config),
@@ -427,6 +433,7 @@ defmodule MPP.Methods.Tempo do
          :ok <- Shared.check_receipt_status(receipt),
          {:ok, sender_policy} <- hash_sender_policy(hash, rpc_url, config),
          {:ok, transfer} <- find_matching_transfer(receipt, charge, source, sender_policy, :hash),
+         :ok <- CredentialGrace.check_settlement(config, receipt, expiry),
          :ok <- commit_hash_used(store, hash, config) do
       {:ok,
        Receipt.new(
@@ -2103,7 +2110,7 @@ defmodule MPP.Methods.Tempo do
     key = store_key(hash)
     holder = config["challenge_id"] || System.system_time(:millisecond)
 
-    case Store.check_and_mark(store, key, holder, challenge_expires: config["challenge_expires"]) do
+    case Store.check_and_mark(store, key, holder, challenge_expires: CredentialGrace.replay_expires(config)) do
       :ok -> :ok
       {:error, :already_exists} -> {:error, hash_used_error(winning_holder(store, key), config)}
       {:error, _reason} -> {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
@@ -2160,7 +2167,7 @@ defmodule MPP.Methods.Tempo do
   # (hash path) — both treat :already_exists as a replay rejection. The mark
   # outlives the challenge however long the endpoint's `expires_in` is.
   defp claim_atomic(store, key, value, config) do
-    case Store.check_and_mark(store, key, value, challenge_expires: config["challenge_expires"]) do
+    case Store.check_and_mark(store, key, value, challenge_expires: CredentialGrace.replay_expires(config)) do
       :ok -> :ok
       {:error, :already_exists} -> {:error, Errors.new(:invalid_challenge, "Transaction hash already used")}
       {:error, _reason} -> {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
@@ -2188,7 +2195,7 @@ defmodule MPP.Methods.Tempo do
   defp settled_hash_claim(store, tx_hash, config) do
     store
     |> Store.check_and_mark(store_key(tx_hash), System.system_time(:millisecond),
-      challenge_expires: config["challenge_expires"]
+      challenge_expires: CredentialGrace.replay_expires(config)
     )
     |> case do
       :ok -> :ok
@@ -2371,9 +2378,9 @@ defmodule MPP.Methods.Tempo do
   defp hosted_req_options(config), do: [req_options: config["fee_payer_req_options"] || []]
 
   defp rpc_fetch_receipt(hash, rpc_url, opts) do
-    case RPC.fetch_receipt(hash, rpc_url, opts) do
-      {:ok, _receipt} = ok -> ok
-      {:error, _msg} -> {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
+    case rpc_json_request("eth_getTransactionReceipt", [hash], rpc_url, opts) do
+      {:ok, %{} = raw} -> {:ok, Map.put(RPC.parse_receipt(raw), :block_hash, raw["blockHash"])}
+      _unavailable -> {:error, Shared.internal_payment_error()}
     end
   end
 

@@ -202,10 +202,12 @@ defmodule MPP.Client.MCP do
   defp payable?(response, _payments_made), do: MCPTransport.rechallenge?(response)
 
   defp pay_and_continue(client, request, response, send_fun, hook, payments_made) do
+    provider = Spend.selection_provider(client.spend, client.provider)
+
     with :ok <- check_https(client),
          :ok <- check_broadcast_credential(request, response),
          {:ok, challenges} <- MCPTransport.get_challenges(response),
-         {:ok, challenge} <- Transport.select_challenge(challenges, client.provider, selection: client.selection),
+         {:ok, challenge} <- Transport.select_challenge(challenges, provider, selection: client.selection),
          {:ok, _requirement} <- Spend.check(client.spend, challenge),
          :ok <- Transport.approve(challenge, hook),
          {:ok, credential} <- Spend.pay(client.spend, client.provider, challenge, %{request_url: nil}) do
@@ -213,7 +215,7 @@ defmodule MPP.Client.MCP do
 
       case sent(paid, send_fun) do
         {:ok, next} -> handle_response(client, paid, next, send_fun, hook, payments_made + 1)
-        {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(client.provider, credential, cause: cause)}
+        {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(provider, credential, cause: cause)}
       end
     end
   end

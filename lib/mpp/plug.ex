@@ -38,6 +38,13 @@ defmodule MPP.Plug do
   4. Valid payment for an available resource → request passes through with receipt in assigns; successful responses get `Payment-Receipt`
   5. Invalid credential → 402 with fresh challenge(s) + RFC 9457 error body
 
+  A settled Tempo hash or transaction credential can recover its receipt once
+  per challenge on the same HTTP method and URL. Recovery requires an issuance
+  nonce and a GET, HEAD or digest-bound request. The recovery window ends five
+  minutes after the challenge expires. A custom Tempo store without atomic
+  `update/3` uses its ordinary TTL for both the receipt and its consumption
+  mark. Set that TTL to at least the challenge lifetime plus five minutes.
+
   For JSON-RPC over HTTP (root-level `_meta`, not `Authorization` headers),
   mount `MPP.Transports.JsonRpc.Plug` instead.
 
@@ -162,6 +169,7 @@ defmodule MPP.Plug do
   alias MPP.Intents.Subscription
   alias MPP.JCS
   alias MPP.Methods.Tempo
+  alias MPP.Methods.Tempo.PaymentReplay
   alias MPP.Replay
   alias MPP.Session.Store, as: SessionStore
   alias MPP.Telemetry
@@ -805,7 +813,8 @@ defmodule MPP.Plug do
       charge: charge,
       method_config: entry.method_config,
       digest: config.digest,
-      opaque: config.opaque
+      opaque: config.opaque,
+      payment_replay: PaymentReplay.prepare(entry, credential, conn)
     ]
 
     case Replay.check_unused(store, credential) do
@@ -981,11 +990,19 @@ defmodule MPP.Plug do
       ]
       |> maybe_add(:expires, compute_expires(config.expires_in))
       |> maybe_add(:digest, if(is_binary(config.digest), do: config.digest))
-      |> maybe_add(:opaque, config.opaque)
+      |> maybe_add(:opaque, issued_opaque(config, entry))
       |> maybe_add(:header, advertised_header(config))
 
     Challenge.create(params, config.secret_key)
   end
+
+  defp issued_opaque(%Config{intent: "charge", opaque: opaque}, %MethodEntry{
+         method: Tempo,
+         method_config: %{"credential_grace_ms" => ms}
+       })
+       when ms > 0, do: ChallengeMeta.with_hash_grace(opaque)
+
+  defp issued_opaque(config, _entry), do: config.opaque
 
   # Computes an RFC 3339 expiration timestamp from a TTL in seconds.
   defp compute_expires(seconds) when is_integer(seconds) do

@@ -70,6 +70,9 @@ defmodule MPP.Verifier do
   alias MPP.Intents.Shared, as: Intent
   alias MPP.Intents.Subscription
   alias MPP.JCS
+  alias MPP.Methods.Tempo
+  alias MPP.Methods.Tempo.CredentialGrace
+  alias MPP.Methods.Tempo.PaymentReplay
   alias MPP.Receipt
   alias MPP.Telemetry
 
@@ -121,20 +124,31 @@ defmodule MPP.Verifier do
       |> Map.put("challenge_id", credential.challenge.id)
       |> Map.put("challenge_expires", credential.challenge.expires)
       |> Map.put("challenge_digest", credential.challenge.digest)
+      |> Map.put("challenge_hash_grace", method == Tempo and ChallengeMeta.hash_grace?(credential.challenge.opaque))
       |> Map.put("challenge_nonce", ChallengeMeta.nonce?(credential.challenge.opaque))
       |> Map.put("realm", realm)
       |> Map.put("credential_source", credential.source)
 
+    grace_ms =
+      if method == Tempo and match?(%Charge{}, charge) and match?(%{"type" => "hash"}, credential.payload) do
+        CredentialGrace.window(runtime_config)
+      else
+        0
+      end
+
     charge_for_verify = merge_method_config(charge, runtime_config)
     start_time = Telemetry.verify_start(credential, charge, %{realm: realm})
 
+    replay = Keyword.get(opts, :payment_replay)
+    tier1 = verify_tier1(credential.challenge, secret_key, realm, grace_ms)
+
     result =
-      with :ok <- verify_tier1(credential.challenge, secret_key, realm),
+      with {:ok, expiry} <- PaymentReplay.check_expiry(replay, tier1),
            :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque),
            :ok <- verify_digest(credential.challenge, digest, Keyword.get(opts, :request_body)),
            :ok <- check_credential_type(credential, method, charge) do
         with :ok <- before_payment.() do
-          verify_payment(method, credential.payload, charge_for_verify)
+          PaymentReplay.settle(replay, expiry, fn -> verify_payment(method, credential.payload, charge_for_verify) end)
         end
       else
         {:error, :invalid_challenge} ->
@@ -168,6 +182,10 @@ defmodule MPP.Verifier do
       end
 
     case result do
+      {:recovered, receipt} ->
+        Telemetry.verify_ok(credential, charge, start_time, %{realm: realm, recovered: true})
+        {:ok, receipt}
+
       {:ok, receipt} ->
         Telemetry.verify_ok(credential, charge, start_time, %{realm: realm})
         Telemetry.receipt(credential, receipt, charge, %{realm: realm})
@@ -223,9 +241,9 @@ defmodule MPP.Verifier do
   end
 
   # Tier 1: HMAC provenance (server realm) + expiry.
-  defp verify_tier1(challenge, secret_key, server_realm) do
+  defp verify_tier1(challenge, secret_key, server_realm, grace_ms) do
     with :ok <- Challenge.verify_server_binding(challenge, secret_key, server_realm) do
-      check_expiration(challenge)
+      check_expiration(challenge, grace_ms)
     end
   end
 
@@ -323,12 +341,12 @@ defmodule MPP.Verifier do
   defp check_realm_match(%Challenge{realm: realm}, realm), do: :ok
   defp check_realm_match(_challenge, _realm), do: {:error, :realm_mismatch}
 
-  defp check_expiration(%Challenge{expires: nil}), do: {:error, :missing_expires}
+  defp check_expiration(%Challenge{expires: nil}, _grace_ms), do: {:error, :missing_expires}
 
-  defp check_expiration(%Challenge{expires: expires}) do
+  defp check_expiration(%Challenge{expires: expires}, grace_ms) do
     case DateTime.from_iso8601(expires) do
       {:ok, expires_dt, _offset} ->
-        if DateTime.before?(DateTime.utc_now(), expires_dt) do
+        if CredentialGrace.before_deadline?(expires_dt, grace_ms, DateTime.utc_now()) do
           :ok
         else
           {:error, :payment_expired}

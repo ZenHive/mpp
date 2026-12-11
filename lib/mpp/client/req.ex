@@ -577,13 +577,15 @@ defmodule MPP.Client.Req do
   end
 
   defp pay_and_retry(request, response, config, retries, problem) do
+    provider = Spend.selection_provider(config.spend, config.provider)
+
     with :ok <- ensure_resendable_body(request, config, response),
          :ok <- ensure_https(request),
          :ok <- ensure_same_origin(request),
          :ok <- ensure_not_redirected(request),
          {:ok, selection} <- selection_for(request, config),
          {:ok, challenges} <- fetch_challenges(request, response, retries),
-         {:ok, challenge} <- select_or_passthrough(challenges, config.provider, selection, retries, response),
+         {:ok, challenge} <- select_or_passthrough(challenges, provider, selection, retries, response),
          {:ok, credential} <- retry_credential(request, response, config, challenge, problem) do
       paid =
         request
@@ -592,7 +594,7 @@ defmodule MPP.Client.Req do
         # A resend could be answered with a fresh challenge and be paid again.
         |> Req.Request.put_option(:retry, false)
         |> Req.Request.put_private(:mpp_payment_retries, retries + 1)
-        |> Req.Request.put_private(:mpp_paid_send, {config.provider, credential})
+        |> Req.Request.put_private(:mpp_paid_send, {provider, credential})
         |> observe_paid_send_last()
 
       {paid, result} = Req.Request.run_request(%{paid | halted: false})
