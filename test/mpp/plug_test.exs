@@ -1629,6 +1629,106 @@ defmodule MPP.PlugTest do
     end
   end
 
+  describe "secret key rotation" do
+    @previous_key "previous-secret-key-for-plug-xxxx"
+    @unlisted_key "unlisted-secret-key-for-plug-xxxx"
+
+    defp paid(header, config) do
+      :get
+      |> Plug.Test.conn("/premium")
+      |> Plug.Conn.put_req_header("authorization", header)
+      |> call_plug(config)
+    end
+
+    test "init/1 keeps the key list and validates every entry" do
+      assert init_config(secret_key: [@secret_key, @previous_key]).secret_key == [@secret_key, @previous_key]
+
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> init_config(secret_key: []) end
+
+      for bad <- ["", String.duplicate("k", 31), nil, :atom] do
+        assert_raise ArgumentError, ~r/every MPP secret key in a list must be a binary of at least 32 bytes/, fn ->
+          init_config(secret_key: [@secret_key, bad])
+        end
+      end
+    end
+
+    test "challenges are issued with the first key" do
+      rotated = init_config(secret_key: [@secret_key, @previous_key])
+      conn = :get |> Plug.Test.conn("/premium") |> call_plug(rotated)
+
+      assert conn.status == 402
+      assert {:ok, [challenge]} = Headers.parse_challenges(get_resp_header(conn, "www-authenticate"))
+      assert :ok = Challenge.verify(challenge, @secret_key)
+      assert {:error, :invalid_challenge} = Challenge.verify(challenge, @previous_key)
+    end
+
+    test "a challenge issued before the rotation still pays after it" do
+      before_rotation = init_config(secret_key: @previous_key)
+      after_rotation = init_config(secret_key: [@secret_key, @previous_key])
+      header = build_authorization_header(before_rotation)
+
+      conn = paid(header, after_rotation)
+      refute conn.halted
+      assert %Receipt{status: "success"} = conn.assigns.mpp_receipt
+
+      # The current key keeps working alongside it.
+      current = paid(build_authorization_header(after_rotation), after_rotation)
+      assert %Receipt{status: "success"} = current.assigns.mpp_receipt
+    end
+
+    test "a challenge under an unlisted key is rejected" do
+      after_rotation = init_config(secret_key: [@secret_key, @previous_key])
+      header = build_authorization_header(init_config(secret_key: @unlisted_key))
+
+      conn = paid(header, after_rotation)
+      assert conn.status == 402
+      assert decode_json_body(conn)["type"] =~ "invalid-challenge"
+      refute Map.has_key?(conn.assigns, :mpp_receipt)
+    end
+
+    test "the pre-body binding check accepts a previous key on a digest: true route" do
+      before_rotation = init_config(secret_key: @previous_key, digest: true)
+      after_rotation = init_config(secret_key: [@secret_key, @previous_key], digest: true)
+      body = ~s({"amount":"1000"})
+
+      request = fn ->
+        :post
+        |> Plug.Test.conn("/premium", body)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Parsers.call(body_reader_parsers())
+      end
+
+      unpaid = call_plug(request.(), before_rotation)
+      assert [%Challenge{digest: digest} = challenge] = digest_offers(unpaid)
+      assert digest == MPP.BodyDigest.compute(body)
+      header = Headers.format_credential(%Credential{challenge: challenge, payload: %{"proof" => "valid"}})
+
+      paid = request.() |> Plug.Conn.put_req_header("authorization", header) |> call_plug(after_rotation)
+      assert %Receipt{status: "success"} = paid.assigns.mpp_receipt
+      assert paid.private.raw_body == body
+    end
+
+    test "the pre-body binding check rejects an unlisted key on a digest: true route" do
+      unlisted = init_config(secret_key: @unlisted_key, digest: true)
+      after_rotation = init_config(secret_key: [@secret_key, @previous_key], digest: true)
+      body = ~s({"amount":"1000"})
+
+      request = fn ->
+        :post
+        |> Plug.Test.conn("/premium", body)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Parsers.call(body_reader_parsers())
+      end
+
+      assert [challenge] = digest_offers(call_plug(request.(), unlisted))
+      header = Headers.format_credential(%Credential{challenge: challenge, payload: %{"proof" => "valid"}})
+
+      rejected = request.() |> Plug.Conn.put_req_header("authorization", header) |> call_plug(after_rotation)
+      assert rejected.status == 402
+      refute Map.has_key?(rejected.assigns, :mpp_receipt)
+    end
+  end
+
   describe "issuance nonce" do
     defp issued_challenge(config) do
       conn = :get |> Plug.Test.conn("/premium") |> call_plug(config)

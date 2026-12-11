@@ -372,6 +372,102 @@ defmodule MPP.ChallengeTest do
     end
   end
 
+  describe "key rotation (several secret keys)" do
+    @previous_key "previous-secret-key-for-hmac-xxxx"
+    @unlisted_key "unlisted-secret-key-for-hmac-xxxx"
+
+    test "create/2 signs with the first key of a list" do
+      challenge = Challenge.create(@base_params, [@secret_key, @previous_key])
+
+      assert challenge.id == Challenge.create(@base_params, @secret_key).id
+      refute challenge.id == Challenge.create(@base_params, @previous_key).id
+    end
+
+    test "verify/2 accepts a challenge issued under any listed key, in any position" do
+      current = Challenge.create(@base_params, @secret_key)
+      previous = Challenge.create(@base_params, @previous_key)
+
+      for keys <- [
+            [@secret_key, @previous_key],
+            [@previous_key, @secret_key],
+            [@unlisted_key, @previous_key, @secret_key]
+          ] do
+        assert :ok = Challenge.verify(current, keys)
+        assert :ok = Challenge.verify(previous, keys)
+      end
+    end
+
+    test "verify/2 rejects a challenge issued under an unlisted key" do
+      challenge = Challenge.create(@base_params, @unlisted_key)
+
+      assert {:error, :invalid_challenge} = Challenge.verify(challenge, [@secret_key, @previous_key])
+      assert {:error, :invalid_challenge} = Challenge.verify(challenge, [@secret_key])
+    end
+
+    test "verify/2 rejects a tampered challenge under every listed key" do
+      challenge = Challenge.create(@base_params, @previous_key)
+      tampered = %{challenge | request: "eyJhbW91bnQiOiIxIn0"}
+
+      assert {:error, :invalid_challenge} = Challenge.verify(tampered, [@secret_key, @previous_key])
+    end
+
+    test "verify/2 with an empty key list matches nothing" do
+      challenge = Challenge.create(@base_params, @secret_key)
+
+      assert {:error, :invalid_challenge} = Challenge.verify(challenge, [])
+      assert {:error, :invalid_challenge} = Challenge.verify_server_binding(challenge, [], "api.example.com")
+    end
+
+    # A key after the matching one is still fed to the HMAC: verification does
+    # not stop at the first match, so an unusable later entry surfaces.
+    test "verification evaluates every key and does not stop at the first match" do
+      challenge = Challenge.create(@base_params, @secret_key)
+
+      assert :ok = Challenge.verify(challenge, [@secret_key, @previous_key])
+      assert_raise FunctionClauseError, fn -> Challenge.verify(challenge, [@secret_key, :not_a_key]) end
+
+      assert_raise FunctionClauseError, fn ->
+        Challenge.verify_server_binding(challenge, [@secret_key, :not_a_key], "api.example.com")
+      end
+    end
+
+    test "verify_server_binding/3 accepts a previous key and rejects an unlisted one" do
+      previous = Challenge.create(@base_params, @previous_key)
+      unlisted = Challenge.create(@base_params, @unlisted_key)
+      keys = [@secret_key, @previous_key]
+
+      assert :ok = Challenge.verify_server_binding(previous, keys, "api.example.com")
+      assert :ok = Challenge.verify_server_binding(%{previous | realm: "evil.example.com"}, keys, "api.example.com")
+      assert {:error, :invalid_challenge} = Challenge.verify_server_binding(previous, keys, "other.example.com")
+      assert {:error, :invalid_challenge} = Challenge.verify_server_binding(unlisted, keys, "api.example.com")
+    end
+
+    test "validate_secret_key!/1 returns a valid list unchanged" do
+      keys = [@secret_key, @previous_key]
+      assert Challenge.validate_secret_key!(keys) == keys
+      assert Challenge.validate_secret_key!([@secret_key]) == [@secret_key]
+    end
+
+    test "validate_secret_key!/1 refuses an empty list" do
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> Challenge.validate_secret_key!([]) end
+
+      # Built at runtime: a literal [] is refused by the compiler's type check.
+      no_keys = Enum.reject([@secret_key], &is_binary/1)
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> Challenge.create(@base_params, no_keys) end
+    end
+
+    test "validate_secret_key!/1 validates every entry, not only the first" do
+      for bad <- ["", String.duplicate("k", 31), nil, :atom, 42, [@previous_key]],
+          keys <- [[bad, @secret_key], [@secret_key, bad], [@secret_key, @previous_key, bad]] do
+        assert_raise ArgumentError, ~r/every MPP secret key in a list must be a binary of at least 32 bytes/, fn ->
+          Challenge.validate_secret_key!(keys)
+        end
+
+        assert_raise ArgumentError, ~r/every MPP secret key in a list/, fn -> Challenge.create(@base_params, keys) end
+      end
+    end
+  end
+
   describe "verify_server_binding/3 nil id" do
     test "rejects a challenge with a nil id" do
       challenge = %{Challenge.create(@base_params, @secret_key) | id: nil}

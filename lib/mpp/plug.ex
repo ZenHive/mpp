@@ -42,7 +42,12 @@ defmodule MPP.Plug do
 
   ## Shared Options
 
-    * `:secret_key` — (required) HMAC-SHA256 key for challenge binding
+    * `:secret_key` — (required) HMAC-SHA256 key for challenge binding, at least
+      32 bytes. To rotate it, pass a list `[current | previous]`: challenges are
+      issued with the first key and accepted under any listed key, so a
+      challenge issued (and possibly already paid) before the rotation still
+      verifies. Every listed key must meet the length requirement. Remove a
+      previous key once its challenges have expired (`:expires_in`)
     * `:realm` — (required) server protection space
     * `:expires_in` — (optional) challenge TTL in seconds (integer, defaults to 300)
     * `:digest` — set to `true` to bind each challenge to the raw request body
@@ -174,7 +179,7 @@ defmodule MPP.Plug do
     """
 
     @type t :: %__MODULE__{
-            secret_key: String.t(),
+            secret_key: Challenge.secret_keys(),
             realm: String.t(),
             method_entries: [MethodEntry.t()],
             expires_in: pos_integer(),

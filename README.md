@@ -401,6 +401,21 @@ and preserves an existing Bearer credential in `Authorization`.
 
 Each route can have its own pricing — just mount `MPP.Plug` with different `amount`/`currency` per pipeline or scope.
 
+### Rotating the secret key
+
+`:secret_key` also takes a list. Challenges are issued with the first key and accepted under any key in the list, so a challenge issued before the rotation (and possibly already paid) still verifies:
+
+```elixir
+plug MPP.Plug,
+  secret_key: [new_secret, old_secret],
+  realm: "api.example.com",
+  method: MPP.Methods.Stripe,
+  amount: "1000",
+  currency: "usd"
+```
+
+Every key must be at least 32 bytes. Remove the old key once the challenges issued under it have expired (`:expires_in`, 300 seconds by default). The same option works for `MPP.Mcp`, `MPP.Transports.JsonRpc`, `MPP.Transports.WebSocket` and `MPP.Verifier`.
+
 ### Recurring subscriptions
 
 Set `intent: "subscription"` with `period_unit` and `period_count` to use the

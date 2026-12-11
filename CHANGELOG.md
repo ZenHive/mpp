@@ -8,6 +8,10 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 
 ## [Unreleased]
 
+### Added
+
+- **`:secret_key` accepts a list of keys for rotation** (mppx #1411, mpp-rs #783). Pass `[current | previous]` to `MPP.Plug`, `MPP.Mcp`, `MPP.Transports.JsonRpc`, `MPP.Transports.WebSocket` or `MPP.Verifier`: challenges are issued with the first key and accepted under any listed key, so a challenge issued before a rotation, including one already paid for, still verifies. Every listed key must be a binary of at least 32 bytes and the list must not be empty, or init raises `ArgumentError`. `MPP.Challenge.create/2`, `verify/2`, `verify_server_binding/3` and `validate_secret_key!/1` take the same shape; verification runs a constant-time comparison for every key and does not stop at the first match. A single binary key behaves as before.
+
 ## [0.27.0] — 2026-12-09
 
 ### Changed

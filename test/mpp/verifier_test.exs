@@ -249,6 +249,47 @@ defmodule MPP.VerifierTest do
     end
   end
 
+  describe "verify/2 key rotation" do
+    @previous_key "previous-secret-key-xxxxxxxxxxxxx"
+    @unlisted_key "unlisted-secret-key-xxxxxxxxxxxxx"
+
+    test "a challenge issued under the current or a previous key verifies" do
+      opts = verify_opts(secret_key: [@secret_key, @previous_key])
+
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(), opts)
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(secret_key: @previous_key), opts)
+    end
+
+    test "a challenge issued under an unlisted key is rejected" do
+      credential = build_credential(secret_key: @unlisted_key)
+      opts = verify_opts(secret_key: [@secret_key, @previous_key])
+
+      assert {:error, %Errors{status: 402} = error} = Verifier.verify(credential, opts)
+      assert String.contains?(error.type, "invalid-challenge")
+    end
+
+    test "a previous key is no longer accepted once it is dropped from the list" do
+      credential = build_credential(secret_key: @previous_key)
+
+      assert {:error, %Errors{} = error} = Verifier.verify(credential, verify_opts(secret_key: [@secret_key]))
+      assert String.contains?(error.type, "invalid-challenge")
+    end
+
+    test "every listed key is validated before verification" do
+      credential = build_credential()
+
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn ->
+        Verifier.verify(credential, verify_opts(secret_key: []))
+      end
+
+      for bad <- ["", String.duplicate("k", 31), :not_a_binary] do
+        assert_raise ArgumentError, ~r/every MPP secret key in a list must be a binary of at least 32 bytes/, fn ->
+          Verifier.verify(credential, verify_opts(secret_key: [@secret_key, bad]))
+        end
+      end
+    end
+  end
+
   describe "verify/2 method mismatch" do
     test "credential for different method returns invalid_challenge" do
       # Credential was created for "mock" method, but we verify with MockMethodUnexpected ("mockunexpected")

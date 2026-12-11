@@ -65,6 +65,61 @@ defmodule MPP.Transports.JsonRpcTest do
     end
   end
 
+  describe "call/3 secret key rotation" do
+    @previous_key "previous-secret-key-for-jsonrpc-x"
+    @unlisted_key "unlisted-secret-key-for-jsonrpc-x"
+
+    defp issue_under(config) do
+      unpaid = JsonRpc.call(rpc_request(), config, fn _ -> flunk("unpaid") end)
+      assert {:ok, [challenge]} = JsonRpc.extract_challenges(unpaid)
+      challenge
+    end
+
+    test "init/1 validates every listed key" do
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> server_config(secret_key: []) end
+
+      assert_raise ArgumentError, ~r/every MPP secret key in a list/, fn ->
+        server_config(secret_key: [@secret_key, :not_a_binary])
+      end
+    end
+
+    test "a challenge issued under a previous key verifies after rotation" do
+      challenge = issue_under(server_config(secret_key: @previous_key))
+      rotated = server_config(secret_key: [@secret_key, @previous_key])
+
+      response =
+        JsonRpc.call(JsonRpc.attach_credential(rpc_request(), credential_for(challenge)), rotated, paid_handler())
+
+      assert_received {:handled, 1, ["latest", false]}
+      assert response["_meta"][JsonRpc.receipt_meta_key()]["challengeId"] == challenge.id
+
+      # New challenges come from the first key.
+      assert :ok = MPP.Challenge.verify(issue_under(rotated), @secret_key)
+    end
+
+    test "a previous-key challenge passes with digest: true" do
+      challenge = issue_under(server_config(secret_key: @previous_key, digest: true))
+      rotated = server_config(secret_key: [@secret_key, @previous_key], digest: true)
+
+      response =
+        JsonRpc.call(JsonRpc.attach_credential(rpc_request(), credential_for(challenge)), rotated, paid_handler())
+
+      assert response["_meta"][JsonRpc.receipt_meta_key()]["challengeId"] == challenge.id
+    end
+
+    test "a challenge under an unlisted key is rejected" do
+      challenge = issue_under(server_config(secret_key: @unlisted_key))
+      rotated = server_config(secret_key: [@secret_key, @previous_key])
+      request = JsonRpc.attach_credential(rpc_request(), credential_for(challenge))
+
+      response = JsonRpc.call(request, rotated, fn _ -> flunk("handler must not run") end)
+
+      assert response["error"]["code"] == JsonRpc.verification_failed_code()
+      assert response["error"]["data"]["problem"]["type"] =~ "invalid-challenge"
+      refute response["_meta"]
+    end
+  end
+
   describe "call/3" do
     test "returns -32042 with error.data.challenges when no credential is present" do
       response = JsonRpc.call(rpc_request(), server_config(), fn _ -> flunk("handler must not run") end)

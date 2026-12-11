@@ -190,6 +190,61 @@ defmodule MPP.Transports.WebSocketTest do
     end
   end
 
+  describe "secret key rotation" do
+    @previous_key "previous-secret-key-for-websocket"
+    @unlisted_key "unlisted-secret-key-for-websocket"
+
+    defp handshake_challenge(sess) do
+      {_sess, [challenge_text]} = WebSocket.open(sess)
+      {:ok, challenge_frame} = WebSocket.decode_frame(challenge_text)
+      assert {:ok, [challenge]} = ClientTransport.get_challenges(challenge_frame)
+      challenge
+    end
+
+    defp pay(challenge, sess) do
+      {sess, _handshake} = WebSocket.open(sess)
+      {sess, [text]} = WebSocket.handle_text(credential_text(challenge, %{"token" => "demo-token"}), sess)
+      {:ok, frame} = WebSocket.decode_frame(text)
+      {sess, frame}
+    end
+
+    test "init/1 validates every listed key" do
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> session(secret_key: []) end
+
+      assert_raise ArgumentError, ~r/every MPP secret key in a list/, fn ->
+        session(secret_key: [@secret_key, "short"])
+      end
+    end
+
+    test "the handshake challenge is issued with the first key" do
+      challenge = handshake_challenge(session(secret_key: [@secret_key, @previous_key]))
+
+      assert :ok = MPP.Challenge.verify(challenge, @secret_key)
+      assert {:error, :invalid_challenge} = MPP.Challenge.verify(challenge, @previous_key)
+    end
+
+    test "a challenge issued under a previous key verifies after rotation" do
+      challenge = handshake_challenge(session(secret_key: @previous_key))
+
+      {sess, frame} = pay(challenge, session(secret_key: [@secret_key, @previous_key]))
+
+      assert frame["type"] == "receipt"
+      assert frame["receipt"]["status"] == "success"
+      assert frame["receipt"]["challengeId"] == challenge.id
+      assert sess.status == :authorized
+    end
+
+    test "a challenge under an unlisted key is rejected" do
+      challenge = handshake_challenge(session(secret_key: @unlisted_key))
+
+      {sess, frame} = pay(challenge, session(secret_key: [@secret_key, @previous_key]))
+
+      assert frame["type"] == "error"
+      assert is_binary(frame["error"]) and frame["error"] != ""
+      assert sess.status == :open
+    end
+  end
+
   describe "handle_text/2" do
     test "pay-and-retry: credential then JSON-RPC message" do
       {sess, [challenge_text]} = WebSocket.open(session())

@@ -1015,6 +1015,56 @@ defmodule MPP.McpTest do
     end
   end
 
+  describe "server-side MCP transport adapter: secret key rotation" do
+    @previous_key "previous-secret-key-for-mcp-xxxxx"
+    @unlisted_key "unlisted-secret-key-for-mcp-xxxxx"
+
+    defp rotation_paid_request(issuing_config) do
+      request = sample_json_rpc_request()
+      unpaid = Mcp.call(request, issuing_config, fn _ -> flunk("handler ran without payment") end)
+      assert {:ok, [challenge]} = Mcp.extract_challenges(unpaid)
+      credential = %Credential{challenge: challenge, payload: %{"proof" => "valid"}}
+      {challenge, Map.update!(request, "params", &Mcp.attach_credential(&1, credential))}
+    end
+
+    test "init/1 validates every listed key" do
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> server_config(secret_key: []) end
+
+      assert_raise ArgumentError, ~r/every MPP secret key in a list/, fn ->
+        server_config(secret_key: [@secret_key, "short"])
+      end
+    end
+
+    test "a challenge issued under a previous key verifies after rotation" do
+      {challenge, paid_request} = rotation_paid_request(server_config(secret_key: @previous_key))
+      rotated = server_config(secret_key: [@secret_key, @previous_key])
+
+      paid = Mcp.call(paid_request, rotated, fn _ -> %{"content" => []} end)
+      assert get_in(paid, ["result", "_meta", Mcp.receipt_meta_key(), "challengeId"]) == challenge.id
+
+      # New challenges come from the first key.
+      {fresh, _} = rotation_paid_request(rotated)
+      assert :ok = Challenge.verify(fresh, @secret_key)
+    end
+
+    test "a previous-key challenge passes the pre-body binding path with digest: true" do
+      {challenge, paid_request} = rotation_paid_request(server_config(secret_key: @previous_key, digest: true))
+      rotated = server_config(secret_key: [@secret_key, @previous_key], digest: true)
+
+      paid = Mcp.call(paid_request, rotated, fn _ -> %{"content" => []} end)
+      assert get_in(paid, ["result", "_meta", Mcp.receipt_meta_key(), "challengeId"]) == challenge.id
+    end
+
+    test "a challenge under an unlisted key is rejected" do
+      {_challenge, paid_request} = rotation_paid_request(server_config(secret_key: @unlisted_key))
+      rotated = server_config(secret_key: [@secret_key, @previous_key])
+
+      response = Mcp.call(paid_request, rotated, fn _ -> flunk("handler must not run") end)
+      assert response["error"]["code"] == Mcp.verification_failed_code()
+      assert response["error"]["data"]["problem"]["type"] =~ "invalid-challenge"
+    end
+  end
+
   describe "server-side MCP transport adapter" do
     test "digest: true issues a challenge without a body digest and accepts it on retry" do
       config = server_config(digest: true)

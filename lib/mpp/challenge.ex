@@ -22,6 +22,15 @@ defmodule MPP.Challenge do
   mppx / mpp-rs layout). Header-less challenges keep the seven-slot input
   byte-for-byte. See `compute_id/2`.
 
+  ## Key Rotation
+
+  Wherever a secret key is accepted, a non-empty list of keys is accepted too:
+  `[current | previous]`. `create/2` signs with the first key; `verify/2` and
+  `verify_server_binding/3` accept an id that matches under any listed key, so
+  challenges issued before a rotation stay valid until they expire (mppx
+  `secretKey: [current, ...previous]`; mpp-rs `with_previous_secret_keys`).
+  Drop a previous key from the list once its challenges have expired.
+
   ## Fields
 
     * `id` — HMAC-SHA256 challenge ID (computed by `create/2`)
@@ -74,6 +83,12 @@ defmodule MPP.Challenge do
     legacy_unicode_escape: false
   ]
 
+  @typedoc """
+  One HMAC secret key, or `[current | previous]` during a key rotation.
+  Challenges are issued with the first key and verified against all of them.
+  """
+  @type secret_keys :: String.t() | [String.t(), ...]
+
   @hmac_separator "|"
   @authorization_header "Authorization"
   @payment_authorization_header "Payment-Authorization"
@@ -85,15 +100,18 @@ defmodule MPP.Challenge do
         description:
           "Keyword list with `:realm`, `:method`, `:intent`, `:request` (required) and `:description`, `:digest`, `:expires`, `:header`, `:opaque` (optional). `nonce: true` adds a fresh `_mpp_nonce` (16 random bytes, base64url) to an `:opaque` JSON object, so no two issued challenges share an id"
       ],
-      secret_key: [kind: :value, description: "HMAC-SHA256 secret key for challenge binding"]
+      secret_key: [
+        kind: :value,
+        description: "HMAC-SHA256 secret key for challenge binding, or a non-empty list of keys whose first entry signs"
+      ]
     ],
     returns: %{type: :struct, description: "Challenge struct with computed `id`"},
     composes_with: [:verify]
   )
 
-  @spec create(keyword(), String.t()) :: t()
-  def create(params, secret_key) when is_list(params) and is_binary(secret_key) do
-    validate_secret_key!(secret_key)
+  @spec create(keyword(), secret_keys()) :: t()
+  def create(params, secret_key) when is_list(params) and (is_binary(secret_key) or is_list(secret_key)) do
+    [signing_key | _previous] = secret_key |> validate_secret_key!() |> List.wrap()
     {nonce?, params} = Keyword.pop(params, :nonce, false)
 
     challenge =
@@ -103,34 +121,34 @@ defmodule MPP.Challenge do
       |> put_nonce(nonce?)
       |> then(&struct!(__MODULE__, &1))
 
-    %{challenge | id: compute_id(challenge, secret_key)}
+    %{challenge | id: compute_id(challenge, signing_key)}
   end
 
   defp put_nonce(params, true), do: Keyword.put(params, :opaque, Meta.with_nonce(params[:opaque]))
   defp put_nonce(params, _nonce?), do: params
 
-  api(:verify, "Verify a challenge's HMAC-bound ID against a secret key using constant-time comparison.",
+  api(
+    :verify,
+    "Verify a challenge's HMAC-bound ID against a secret key, or against every key of a list, using constant-time comparison.",
     params: [
       challenge: [kind: :value, description: "Challenge struct to verify"],
-      secret_key: [kind: :value, description: "HMAC-SHA256 secret key used when challenge was created"]
+      secret_key: [
+        kind: :value,
+        description:
+          "HMAC-SHA256 secret key used when challenge was created, or a list of keys (current plus previous) of which any may match"
+      ]
     ],
     returns: %{type: :tagged, description: "`:ok` if valid, `{:error, :invalid_challenge}` if tampered"},
     errors: [:invalid_challenge],
     composes_with: [:create]
   )
 
-  @spec verify(t(), String.t()) :: :ok | {:error, :invalid_challenge}
-  def verify(%__MODULE__{id: id} = challenge, secret_key) when is_binary(id) and is_binary(secret_key) do
-    expected = compute_id(challenge, secret_key)
-
-    if Plug.Crypto.secure_compare(id, expected) do
-      :ok
-    else
-      {:error, :invalid_challenge}
-    end
+  @spec verify(t(), secret_keys()) :: :ok | {:error, :invalid_challenge}
+  def verify(%__MODULE__{id: id} = challenge, secret_key)
+      when is_binary(id) and (is_binary(secret_key) or is_list(secret_key)) do
+    match_any_key(id, challenge, secret_key)
   end
 
-  @spec verify(t(), String.t()) :: {:error, :invalid_challenge}
   def verify(%__MODULE__{id: nil}, _secret_key), do: {:error, :invalid_challenge}
 
   api(
@@ -138,7 +156,10 @@ defmodule MPP.Challenge do
     "Verify challenge HMAC using the server's configured realm (Tier-1 server binding). Recomputes the ID with `server_realm` instead of the echoed realm, matching mpp-rs `verify_hmac_and_expiry`.",
     params: [
       challenge: [kind: :value, description: "Challenge struct with echoed fields"],
-      secret_key: [kind: :value, description: "HMAC-SHA256 secret key"],
+      secret_key: [
+        kind: :value,
+        description: "HMAC-SHA256 secret key, or a list of keys (current plus previous) of which any may match"
+      ],
       server_realm: [kind: :value, description: "Server's configured protection space realm"]
     ],
     returns: %{type: :tagged, description: "`:ok` if valid, `{:error, :invalid_challenge}` if tampered"},
@@ -146,20 +167,30 @@ defmodule MPP.Challenge do
     composes_with: [:create, :verify]
   )
 
-  @spec verify_server_binding(t(), String.t(), String.t()) :: :ok | {:error, :invalid_challenge}
+  @spec verify_server_binding(t(), secret_keys(), String.t()) :: :ok | {:error, :invalid_challenge}
   def verify_server_binding(%__MODULE__{id: id} = challenge, secret_key, server_realm)
-      when is_binary(id) and is_binary(secret_key) and is_binary(server_realm) do
-    expected = compute_id(%{challenge | realm: server_realm}, secret_key)
-
-    if Plug.Crypto.secure_compare(id, expected) do
-      :ok
-    else
-      {:error, :invalid_challenge}
-    end
+      when is_binary(id) and (is_binary(secret_key) or is_list(secret_key)) and is_binary(server_realm) do
+    match_any_key(id, %{challenge | realm: server_realm}, secret_key)
   end
 
-  @spec verify_server_binding(t(), String.t(), String.t()) :: {:error, :invalid_challenge}
   def verify_server_binding(%__MODULE__{id: nil}, _secret_key, _server_realm), do: {:error, :invalid_challenge}
+
+  # The binding input is built once; only the HMAC is recomputed per key (mppx
+  # `verify`, refs/mppx/src/Challenge.ts). Every key is evaluated, with a
+  # constant-time comparison each, and the reduction never stops at a match,
+  # so the work done does not depend on which key (if any) signed the id.
+  defp match_any_key(id, challenge, secret_key) do
+    input = binding_input(challenge)
+
+    matched? =
+      secret_key
+      |> List.wrap()
+      |> Enum.reduce(false, fn key, matched? ->
+        Plug.Crypto.secure_compare(id, hmac_id(input, key)) or matched?
+      end)
+
+    if matched?, do: :ok, else: {:error, :invalid_challenge}
+  end
 
   api(
     :validate_fields,
@@ -497,9 +528,11 @@ defmodule MPP.Challenge do
 
   api(
     :validate_secret_key!,
-    "Return the secret key unchanged, or raise when it is not a binary of at least 32 bytes. Called before a challenge is created or a credential verified.",
-    params: [secret_key: [kind: :value, description: "Server secret key for HMAC-SHA256"]],
-    returns: %{type: :string, description: "The same secret key"},
+    "Return the secret key (or non-empty list of secret keys) unchanged, or raise when any key is not a binary of at least 32 bytes. Called before a challenge is created or a credential verified.",
+    params: [
+      secret_key: [kind: :value, description: "Server secret key for HMAC-SHA256, or a non-empty list of keys"]
+    ],
+    returns: %{type: :string, description: "The same secret key or list of keys"},
     errors: [:argument_error]
   )
 
@@ -507,17 +540,36 @@ defmodule MPP.Challenge do
   Return the secret key unchanged, or raise `ArgumentError` when it is not a
   binary of at least 32 bytes.
 
+  A list is accepted for key rotation (`[current | previous]`). It must be
+  non-empty and every entry must pass the same check: a weak previous key
+  verifies challenges just as the current one does (mpp-rs `check_secret_key`,
+  refs/mpp-rs/src/server/mpp.rs).
+
   Whoever can guess the key can mint challenges for any amount (mppx
   `SecretKey.assert`; mpp-rs `validate_secret_key`,
   refs/mpp-rs/src/protocol/core/binding.rs).
   """
-  @spec validate_secret_key!(term()) :: String.t()
+  @spec validate_secret_key!(term()) :: secret_keys()
   def validate_secret_key!(key) when is_binary(key) and byte_size(key) >= @min_secret_key_bytes, do: key
+
+  def validate_secret_key!([_ | _] = keys) do
+    if Enum.all?(keys, &(is_binary(&1) and byte_size(&1) >= @min_secret_key_bytes)) do
+      keys
+    else
+      raise ArgumentError,
+            "every MPP secret key in a list must be a binary of at least #{@min_secret_key_bytes} bytes " <>
+              "(generate one with `openssl rand -base64 32`)"
+    end
+  end
+
+  def validate_secret_key!([]) do
+    raise ArgumentError, "MPP secret key list must not be empty; pass the current key first, then previous keys"
+  end
 
   def validate_secret_key!(_key) do
     raise ArgumentError,
           "MPP secret key must be a binary of at least #{@min_secret_key_bytes} bytes " <>
-            "(generate one with `openssl rand -base64 32`)"
+            "(generate one with `openssl rand -base64 32`), or a non-empty list of such keys"
   end
 
   api(
@@ -551,6 +603,10 @@ defmodule MPP.Challenge do
   # with three test vectors pinned in test/mpp/challenge_conformance_test.exs.
   @spec compute_id(t(), String.t()) :: String.t()
   def compute_id(%__MODULE__{} = challenge, secret_key) when is_binary(secret_key) do
+    challenge |> binding_input() |> hmac_id(secret_key)
+  end
+
+  defp binding_input(%__MODULE__{} = challenge) do
     slots = [
       challenge.realm,
       challenge.method,
@@ -566,8 +622,10 @@ defmodule MPP.Challenge do
         header -> [header]
       end
 
-    input = Enum.join(slots ++ header_slot ++ [challenge.opaque || ""], @hmac_separator)
+    Enum.join(slots ++ header_slot ++ [challenge.opaque || ""], @hmac_separator)
+  end
 
+  defp hmac_id(input, secret_key) when is_binary(secret_key) do
     :hmac
     |> :crypto.mac(:sha256, secret_key, input)
     |> Base.url_encode64(padding: false)

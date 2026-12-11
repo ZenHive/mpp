@@ -28,7 +28,9 @@ defmodule MPP.Verifier do
   ## Options
 
     * `:secret_key` — (required) HMAC-SHA256 key for challenge verification, at
-      least 32 bytes; a shorter key raises `ArgumentError`
+      least 32 bytes; a shorter key raises `ArgumentError`. A non-empty list
+      `[current | previous]` accepts a challenge issued under any listed key
+      (key rotation); every entry is validated the same way
     * `:realm` — (required) expected server protection space
     * `:method` — (required) module implementing `MPP.Method`
     * `:charge` — (required) `MPP.Intents.Charge.t()` or `MPP.Intents.Session.t()`
@@ -81,7 +83,7 @@ defmodule MPP.Verifier do
       opts: [
         kind: :value,
         description:
-          "Keyword list: :secret_key (HMAC key, at least 32 bytes), :realm, :method (module), :charge (Charge.t()), :method_config (optional map), :digest (static digest or true for per-request binding), :request_body (`{:ok, raw_body}`, `:unavailable` or `:none`)"
+          "Keyword list: :secret_key (HMAC key, at least 32 bytes, or a non-empty list of such keys for rotation), :realm, :method (module), :charge (Charge.t()), :method_config (optional map), :digest (static digest or true for per-request binding), :request_body (`{:ok, raw_body}`, `:unavailable` or `:none`)"
       ]
     ],
     returns: %{type: :tagged_tuple, description: "`{:ok, receipt}` on success, `{:error, %Errors{}}` on failure"},
