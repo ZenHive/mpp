@@ -62,6 +62,20 @@ defmodule MPP.Client.ReqTest do
     def run(_request), do: exit(:noproc)
   end
 
+  defmodule ProbedProvider do
+    @moduledoc false
+    use PaymentProvider
+
+    @impl PaymentProvider
+    def supports?(method, _intent, config) do
+      send(config.test_pid, {:supports?, method})
+      true
+    end
+
+    @impl PaymentProvider
+    def pay(challenge, config), do: MPP.Client.ReqTest.TempoProvider.pay(challenge, config)
+  end
+
   defmodule StripeProvider do
     @moduledoc false
     use PaymentProvider
@@ -233,6 +247,191 @@ defmodule MPP.Client.ReqTest do
                Req.get(req, url: "http://example.com/ok")
 
       refute_received {:paid, _}
+    end
+  end
+
+  describe "request body that the paid retry sends again" do
+    # Answers the unpaid request with a 402 and the paid one with its body.
+    defp echo_paid_body_plug do
+      header = challenge_header("tempo")
+
+      fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        case Plug.Conn.get_req_header(conn, "authorization") do
+          [] ->
+            conn
+            |> Plug.Conn.put_resp_header("www-authenticate", header)
+            |> Plug.Conn.send_resp(402, "pay")
+
+          ["Payment " <> _blob] ->
+            Plug.Conn.send_resp(conn, 200, body)
+        end
+      end
+    end
+
+    # Yields "order" on its first enumeration and nothing afterwards, and
+    # reports every enumeration.
+    defp single_use_stream do
+      test_pid = self()
+      {:ok, left} = Agent.start_link(fn -> ["order"] end)
+
+      Stream.resource(
+        fn -> send(test_pid, :body_enumerated) end,
+        fn acc ->
+          case Agent.get_and_update(left, &{&1, []}) do
+            [] -> {:halt, acc}
+            chunks -> {chunks, acc}
+          end
+        end,
+        fn _acc -> :ok end
+      )
+    end
+
+    defp post_body(attach_opts, request_opts) do
+      [provider: {TempoProvider, %{test_pid: self()}}]
+      |> Keyword.merge(attach_opts)
+      |> then(&client(echo_paid_body_plug(), &1))
+      |> Req.post([url: "http://example.com/resource"] ++ request_opts)
+    end
+
+    test "returns the 402 of a single-use stream body without consulting a provider" do
+      opts = [provider: {ProbedProvider, %{test_pid: self()}}]
+
+      assert {:ok, %Req.Response{status: 402, body: "pay"}} = post_body(opts, body: single_use_stream())
+
+      refute_received {:supports?, _}
+      refute_received {:paid, _}
+      assert_received :body_enumerated
+      refute_received :body_enumerated
+    end
+
+    test "returns the 402 of a body function without asking a provider" do
+      body = fn request -> {:done, request} end
+
+      # Req's plug adapter cannot send a body function, so the adapter is a stub.
+      adapter = fn request ->
+        headers = %{"www-authenticate" => [challenge_header("tempo")]}
+        {request, Req.Response.new(status: 402, headers: headers, body: "pay")}
+      end
+
+      req = ClientReq.attach(Req.new(adapter: adapter), provider: {TempoProvider, %{test_pid: self()}})
+
+      assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+               Req.post(req, url: "http://example.com/resource", body: body)
+
+      refute_received {:paid, _}
+    end
+
+    test "returns the 402 of a stream body also when no provider supports the challenge" do
+      assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+               post_body([provider: {StripeProvider, %{test_pid: self()}}], body: single_use_stream())
+
+      refute_received {:paid, _}
+    end
+
+    test "returns the 402 unpaid when the adapter consumed a stream body and cleared it" do
+      adapter = fn request ->
+        assert Enum.join(request.body) == "order"
+        headers = %{"www-authenticate" => [challenge_header("tempo")]}
+        {%{request | body: nil}, Req.Response.new(status: 402, headers: headers, body: "pay")}
+      end
+
+      req = ClientReq.attach(Req.new(adapter: adapter), provider: {ProbedProvider, %{test_pid: self()}})
+
+      assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+               Req.post(req, url: "http://example.com/resource", body: single_use_stream())
+
+      refute_received {:supports?, _}
+      refute_received {:paid, _}
+      assert_received :body_enumerated
+      refute_received :body_enumerated
+    end
+
+    test "pays improper iodata and sends it again" do
+      assert {:ok, %Req.Response{status: 200, body: "ok"}} = post_body([], body: [?o | "k"])
+      assert_received {:paid, "tempo"}
+    end
+
+    for {name, body} <- [
+          {"a list of atoms", [:order]},
+          {"a list with a non-binary tail", [?o | :bad]},
+          {"a list with an integer over 255", ["o", 256]},
+          {"a nested non-iodata list", ["o", [[:bad]]]}
+        ] do
+      test "returns the 402 of #{name} without consulting a provider" do
+        # Req's own request steps raise on such a list, so the request has
+        # only this plugin's steps and a stub adapter.
+        adapter = fn request ->
+          headers = %{"www-authenticate" => [challenge_header("tempo")]}
+          {request, Req.Response.new(status: 402, headers: headers, body: "pay")}
+        end
+
+        request =
+          [method: :post, url: "http://example.com/resource", body: unquote(Macro.escape(body)), adapter: adapter]
+          |> Req.Request.new()
+          |> ClientReq.attach(provider: {ProbedProvider, %{test_pid: self()}})
+
+        assert {_request, %Req.Response{status: 402, body: "pay"}} = Req.Request.run_request(request)
+
+        refute_received {:supports?, _}
+        refute_received {:paid, _}
+      end
+    end
+
+    test "resendable_body?/1 accepts nil, binaries and iodata only" do
+      resendable? = &ClientReq.RecordSend.resendable_body?/1
+
+      for body <- [nil, "", "order", [], [?o | "k"], ["or", [?d, "er" | "!"]], [[], [[]]]] do
+        assert resendable?.(body), inspect(body)
+      end
+
+      for body <- [[:order], [?o | :bad], [256], [-1], [1.0], ["o", [[:bad]]], [?o | ?k], %{}, :order, 1] do
+        refute resendable?.(body), inspect(body)
+      end
+
+      refute resendable?.(Stream.map(["order"], & &1))
+      refute resendable?.(fn request -> {:done, request} end)
+    end
+
+    test "pays a stream body the caller declared replayable and sends it again" do
+      test_pid = self()
+
+      body =
+        Stream.map(["or", "der"], fn chunk ->
+          send(test_pid, {:chunk, chunk})
+          chunk
+        end)
+
+      assert {:ok, %Req.Response{status: 200, body: "order"}} = post_body([replayable_body: true], body: body)
+
+      assert_received {:paid, "tempo"}
+      for _send <- 1..2, chunk <- ["or", "der"], do: assert_received({:chunk, ^chunk})
+    end
+
+    for {name, request_opts, sent} <- [
+          {"a binary", [body: "order"], "order"},
+          {"iodata", [body: ["or", [?d, "er"]]], "order"},
+          {"a form", [form: [item: "order"]], "item=order"},
+          {"json", [json: %{item: "order"}], ~s({"item":"order"})},
+          {"a multipart form of binaries", [form_multipart: [item: "order"]], nil}
+        ] do
+      test "pays #{name} body and sends it again" do
+        assert {:ok, %Req.Response{status: 200, body: body}} = post_body([], unquote(Macro.escape(request_opts)))
+
+        case unquote(sent) do
+          nil -> assert body =~ ~s(name="item") and body =~ "order"
+          sent -> assert body == sent
+        end
+
+        assert_received {:paid, "tempo"}
+      end
+    end
+
+    test "rejects a :replayable_body that is not a boolean" do
+      assert_raise ArgumentError, ~r/:replayable_body/, fn ->
+        ClientReq.attach(Req.new(), provider: TempoProvider, replayable_body: :yes)
+      end
     end
   end
 

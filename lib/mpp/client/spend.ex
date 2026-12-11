@@ -26,6 +26,14 @@ defmodule MPP.Client.Spend do
   network of an x402 offer, and the method name otherwise (`"stripe"`,
   `"solana"`).
 
+  Network fees are not counted, also when they are paid in the charged asset.
+  An unsponsored Tempo charge pays its gas in the fee token, which
+  `MPP.Client.Providers.Tempo` defaults to the charge currency (`:fee_token`):
+  the payer's balance of that asset then falls by the amount plus the fee,
+  while `:max_payment` and `:budget` compare and reserve the amount only
+  (mpp-rs `client/spend.rs`, which bounds such costs with the provider's own
+  options).
+
   A money limit converts with the decimals from `:tokens` only. The challenge
   is server data: a server that names another currency or sends other decimals
   cannot change what a limit counts. A payment in an asset `:tokens` does not

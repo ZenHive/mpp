@@ -66,15 +66,48 @@ defmodule MPP.Client.Req.RecordSend do
   @spec run(Req.Request.t()) :: {Req.Request.t(), Req.Response.t() | Exception.t()}
   def run(%Req.Request{} = request) do
     adapter = Req.Request.get_private(request, :mpp_send_adapter)
+    # Read before the adapter runs: it may consume the body and hand back a
+    # request without one.
+    single_use_body = not resendable_body?(request.body)
     {returned, result} = send_with(adapter, request)
 
     attached =
       if match?(%Req.Response{status: 402}, result) and is_nil(Req.Request.get_private(request, :mpp_paid_send)) do
-        HTTP.attached_payment(request, result)
+        # A body that is not bytes holds no credential that can be read: a
+        # stream is not enumerated here, and a list that is not iodata is not JSON.
+        HTTP.attached_payment(if(single_use_body, do: %{request | body: nil}, else: request), result)
       end
 
-    {Req.Request.put_private(returned, :mpp_sent_payment, {header(request), attached}), result}
+    returned =
+      returned
+      |> Req.Request.put_private(:mpp_sent_payment, {header(request), attached})
+      |> Req.Request.put_private(:mpp_single_use_body, single_use_body)
+
+    {returned, result}
   end
+
+  # Req sends `nil`, a binary or iodata as bytes it can send again
+  # (`Req.Finch`, `Req.Steps.compress_body/1`); anything else is enumerated or
+  # called, and one send may use it up. A list that is not iodata is such an
+  # enumerable.
+  @doc false
+  @spec resendable_body?(term()) :: boolean()
+  def resendable_body?(nil), do: true
+  def resendable_body?(body) when is_binary(body), do: true
+  def resendable_body?(body) when is_list(body), do: iolist?(body)
+  def resendable_body?(_body), do: false
+
+  defp iolist?([]), do: true
+  defp iolist?([head | tail]), do: iolist_element?(head) and iolist_tail?(tail)
+
+  defp iolist_element?(byte) when is_integer(byte), do: byte in 0..255
+  defp iolist_element?(binary) when is_binary(binary), do: true
+  defp iolist_element?(list) when is_list(list), do: iolist?(list)
+  defp iolist_element?(_other), do: false
+
+  defp iolist_tail?(binary) when is_binary(binary), do: true
+  defp iolist_tail?(list) when is_list(list), do: iolist?(list)
+  defp iolist_tail?(_other), do: false
 
   # Repeated field lines combine into one list (RFC 9110 §5.3).
   @doc false
@@ -148,6 +181,17 @@ defmodule MPP.Client.Req do
   a `:selection` function. With no header sent, selection uses the attach/2
   config.
 
+  The paid retry sends the request body again. A body that is not `nil`, a
+  binary, or iodata (an `Enumerable` such as a `Stream`, a list that is not
+  iodata, or a body function) may have been consumed by the first send, so its
+  402 is returned unpaid and no provider is consulted, whatever the challenges
+  offer (mppx `Fetch.ts` `isSingleUseBody`). The body that counts is the one
+  handed to the adapter, after every request step ran. Pass
+  `replayable_body: true` to `attach/2` when the body yields the same bytes each
+  time it is enumerated, as a `File.Stream` does. `:json` and `:form` bodies are
+  encoded to iodata and are paid; a `:form_multipart` body is a stream as soon
+  as one of its parts is.
+
   The request URL is passed to the provider as `:request_url` (see
   `MPP.Client.MultiProvider.pay/3`), so a zero-amount Tempo proof is signed
   only for a realm the requested server owns
@@ -217,6 +261,9 @@ defmodule MPP.Client.Req do
       A 402 of problem type `invalid-challenge` that answers a request carrying
       a credential, one this plugin sent or one the caller attached, is returned
       as final: the payment behind the credential may already be settled
+    * `:replayable_body` — `true` when a request body that is not `nil`, a
+      binary, or iodata can be enumerated again for the paid retry (default
+      `false`: the 402 of such a request is returned unpaid)
     * `:on_payment_required` — `(MPP.Challenge.t() -> boolean())` invoked after
       a challenge is selected and before `pay/2`. The hook fires on every
       payment. `nil` (default) skips approval.
@@ -256,6 +303,7 @@ defmodule MPP.Client.Req do
       accept_payment: accept_payment,
       accept_policy: Keyword.get(opts, :accept_policy, AcceptPolicy.default()),
       max_retries: max_retries,
+      replayable_body: replayable_body_from_opts(opts),
       on_payment_required: approval_from_opts(opts),
       spend: Spend.new(opts)
     }
@@ -402,7 +450,9 @@ defmodule MPP.Client.Req do
   # Request steps rerun on redirect hops and on the paid retry; the adapter is
   # wrapped once, and `PaidSend` wraps this wrapper.
   defp record_send(%Req.Request{adapter: adapter} = request) when adapter in [RecordSend, PaidSend] do
-    Req.Request.put_private(request, :mpp_sent_payment, nil)
+    request
+    |> Req.Request.put_private(:mpp_sent_payment, nil)
+    |> Req.Request.put_private(:mpp_single_use_body, nil)
   end
 
   defp record_send(%Req.Request{adapter: adapter} = request) do
@@ -410,6 +460,7 @@ defmodule MPP.Client.Req do
       request
       |> Req.Request.put_private(:mpp_send_adapter, adapter)
       |> Req.Request.put_private(:mpp_sent_payment, nil)
+      |> Req.Request.put_private(:mpp_single_use_body, nil)
 
     %{recording | adapter: RecordSend}
   end
@@ -473,7 +524,8 @@ defmodule MPP.Client.Req do
   end
 
   defp pay_and_retry(request, response, config, retries, problem) do
-    with :ok <- ensure_same_origin(request),
+    with :ok <- ensure_resendable_body(request, config, response),
+         :ok <- ensure_same_origin(request),
          :ok <- ensure_not_redirected(request),
          {:ok, selection} <- selection_for(request, config),
          {:ok, challenges} <- fetch_challenges(request, response, retries),
@@ -582,6 +634,17 @@ defmodule MPP.Client.Req do
     end
   end
 
+  # The paid retry sends the request body again. A body `RecordSend` saw as
+  # single-use when it went to the adapter may be used up, and a payment would
+  # then reach no request, so the 402 is final and no provider is consulted
+  # (refs/mppx/src/client/internal/Fetch.ts:556-558, `isSingleUseBody`). With
+  # no record the send is unknown and `selection_for/2` refuses the payment.
+  defp ensure_resendable_body(request, config, response) do
+    if Req.Request.get_private(request, :mpp_single_use_body) == true and not config.replayable_body,
+      do: {:passthrough, response},
+      else: :ok
+  end
+
   defp redirect_count(request), do: Req.Request.get_private(request, :req_redirect_count, 0)
 
   # Req keeps `method:` as given, so `"POST"` and `:POST` reach here too.
@@ -609,6 +672,16 @@ defmodule MPP.Client.Req do
       {:ok, challenges} -> {:ok, challenges}
       {:error, _reason} when retries > 0 -> {:passthrough, response}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp replayable_body_from_opts(opts) do
+    case Keyword.get(opts, :replayable_body, false) do
+      flag when is_boolean(flag) ->
+        flag
+
+      other ->
+        raise ArgumentError, "MPP.Client.Req.attach/2 :replayable_body must be a boolean, got: #{inspect(other)}"
     end
   end
 
