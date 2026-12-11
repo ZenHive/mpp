@@ -207,30 +207,33 @@ defmodule MPP.Methods.StripeTest do
       assert error.detail =~ "canceled"
     end
 
-    test "returns error when Stripe replays an idempotent credential", %{charge: charge} do
-      Req.Test.stub(Stripe, fn conn ->
-        conn
-        |> Plug.Conn.put_resp_header("idempotent-replayed", "true")
-        |> Req.Test.json(%{"id" => @pi_id, "status" => "succeeded"})
-      end)
+    # refs/mpp-rs/src/protocol/methods/stripe/method.rs and
+    # refs/mppx/src/stripe/server/Charge.ts: a replayed response is a credential
+    # already used, whatever the PaymentIntent status, and is checked before it.
+    for status <- ["succeeded", "processing", "requires_action"] do
+      test "reports a replayed #{status} PaymentIntent as a replayed credential", %{charge: charge} do
+        Req.Test.stub(Stripe, fn conn ->
+          conn
+          |> Plug.Conn.put_resp_header("idempotent-replayed", "true")
+          |> Req.Test.json(%{"id" => @pi_id, "status" => unquote(status)})
+        end)
 
-      assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
-      assert error.status == 402
-      assert error.detail == "Payment has already been processed."
-      assert error.type == "https://paymentauth.org/problems/invalid-challenge"
+        assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+        assert error.status == 402
+        assert error.detail == "Payment has already been processed."
+        assert error.type == "https://paymentauth.org/problems/invalid-challenge"
+      end
     end
 
-    # refs/mpp-rs/src/protocol/methods/stripe/method.rs: only a replayed response for
-    # a succeeded PaymentIntent is a payment already taken.
-    test "reads a replayed response for a PaymentIntent that needs action by its status", %{charge: charge} do
+    test "reads the PaymentIntent status when Idempotent-Replayed is not true", %{charge: charge} do
       Req.Test.stub(Stripe, fn conn ->
         conn
-        |> Plug.Conn.put_resp_header("idempotent-replayed", "true")
+        |> Plug.Conn.put_resp_header("idempotent-replayed", "false")
         |> Req.Test.json(%{"id" => @pi_id, "status" => "requires_action"})
       end)
 
       assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
-      assert error.type =~ "payment-action-required"
+      assert error.type == "https://paymentauth.org/problems/payment-action-required"
     end
 
     test "returns error on Stripe API error response", %{charge: charge} do

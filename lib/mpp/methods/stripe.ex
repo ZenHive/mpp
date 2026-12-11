@@ -428,10 +428,12 @@ defmodule MPP.Methods.Stripe do
 
   # Stripe marks replayed idempotency keys with Idempotent-Replayed: true.
   # https://docs.stripe.com/error-low-level#idempotency
-  # A replayed response for a PaymentIntent that succeeded is a payment already
-  # taken (mpp-rs stripe/method.rs). Any other replayed status is read as usual.
+  # A replayed response is the PaymentIntent an earlier request with this
+  # idempotency key created, whatever its status, so this credential was already
+  # used (mpp-rs stripe/method.rs, mppx stripe/server/Charge.ts). The check runs
+  # before the PaymentIntent status is read.
   defp payment_intent_or_replay(%Req.Response{body: body} = response) do
-    if idempotent_replayed?(response) and match?(%{"status" => "succeeded"}, body) do
+    if idempotent_replayed?(response) do
       {:error, Errors.new(:invalid_challenge, "Payment has already been processed.")}
     else
       {:ok, body}

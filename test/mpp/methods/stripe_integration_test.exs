@@ -262,6 +262,50 @@ defmodule MPP.Methods.StripeIntegrationTest do
     end
   end
 
+  describe "replayed PaymentIntent create" do
+    # Calls verify/2 directly: through MPP.Plug the credential store rejects the
+    # second presentation before Stripe is asked again.
+    test "Stripe marks the second create Idempotent-Replayed and verify reports a replayed credential", %{
+      stripe_secret_key: stripe_secret_key
+    } do
+      test_pid = self()
+      spt = create_test_spt!(stripe_secret_key, @amount, @currency)
+
+      {:ok, charge} = MPP.Intents.Charge.new(amount: @amount, currency: @currency)
+
+      charge = %{
+        charge
+        | method_details: %{
+            "stripe_secret_key" => stripe_secret_key,
+            "network_id" => "internal",
+            "challenge_id" => "replay-#{System.unique_integer([:positive])}-#{System.system_time(:millisecond)}",
+            "realm" => @realm,
+            "req_options" => [
+              adapter: fn request ->
+                {request, response} = Req.Finch.run(request)
+                send(test_pid, {:stripe_response, response})
+                {request, response}
+              end
+            ]
+          }
+      }
+
+      assert {:ok, %Receipt{reference: "pi_" <> _rest = payment_intent_id}} = Stripe.verify(%{"spt" => spt}, charge)
+      assert_received {:stripe_response, %Req.Response{status: 200} = first}
+      assert Req.Response.get_header(first, "idempotent-replayed") == []
+
+      assert {:error, %MPP.Errors{} = error} = Stripe.verify(%{"spt" => spt}, charge)
+      assert_received {:stripe_response, %Req.Response{status: 200} = replayed}
+      assert Req.Response.get_header(replayed, "idempotent-replayed") == ["true"]
+      # The adapter sees the body before Req decodes it.
+      assert %{"id" => ^payment_intent_id, "status" => "succeeded"} = Jason.decode!(replayed.body)
+
+      assert error.status == 402
+      assert error.type == "https://paymentauth.org/problems/invalid-challenge"
+      assert error.detail == "Payment has already been processed."
+    end
+  end
+
   describe "subscription activation" do
     test "creates one fixed-price subscription and validates its paid first invoice", %{
       stripe_secret_key: stripe_secret_key
