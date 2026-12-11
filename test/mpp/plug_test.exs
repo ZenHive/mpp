@@ -1297,6 +1297,37 @@ defmodule MPP.PlugTest do
       assert {:ok, %Receipt{status: "success"}} = Headers.parse_receipt(receipt)
     end
 
+    # A challenge in flight keeps the digest form it was issued with; the HMAC
+    # covers that exact string (refs/mppx/src/Challenge.ts `idBindingInput`).
+    test "accepts a challenge digest in one form on a route digest in the other" do
+      body = ~s({"amount":"1000"})
+      byte_sequence = MPP.BodyDigest.compute(body)
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, byte_sequence)
+      bare = "sha-256=" <> hash
+
+      for {issued, route} <- [{bare, byte_sequence}, {byte_sequence, bare}] do
+        auth_header = build_authorization_header(init_config(digest: issued))
+        config = init_config(digest: route)
+
+        request = fn sent ->
+          :post
+          |> Plug.Test.conn("/premium", sent)
+          |> Plug.Conn.put_req_header("content-type", "application/json")
+          |> Plug.Conn.put_req_header("authorization", auth_header)
+          |> call_plug(config)
+        end
+
+        conn = request.(body)
+        refute conn.halted
+        assert conn.private.raw_body == body
+
+        tampered = request.(~s({"amount":"9999"}))
+        assert tampered.halted
+        assert tampered.status == 402
+        assert Jason.decode!(tampered.resp_body)["detail"] == "Request body does not match the challenge digest"
+      end
+    end
+
     test "accepts a bodyless request after a parser that read nothing" do
       config = init_config(digest: MPP.BodyDigest.compute(""))
 

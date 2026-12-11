@@ -635,14 +635,46 @@ defmodule MPP.VerifierTest do
     end
 
     test "the reference SDKs' digest encodings match", %{body: body} do
-      "sha-256=" <> hash = MPP.BodyDigest.compute(body)
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, MPP.BodyDigest.compute(body))
 
-      for digest <- ["sha-256=:#{hash}:", "sha-256=" <> String.trim_trailing(hash, "=")] do
+      for digest <- ["sha-256=:#{hash}:", "sha-256=#{hash}", "sha-256=" <> String.trim_trailing(hash, "=")] do
         credential = build_credential(digest: digest)
         opts = verify_opts(digest: digest)
 
         assert {:ok, %Receipt{}} = Verifier.verify(credential, opts ++ [request_body: {:ok, body}])
         assert {:error, %Errors{}} = Verifier.verify(credential, opts ++ [request_body: {:ok, body <> " "}])
+      end
+    end
+
+    # mppx compares the submitted digest normalized (refs/mppx/src/server/Mppx.ts,
+    # `BodyDigest_internal.normalize`): a challenge in flight keeps the form it
+    # was issued with, whatever form the route computes now.
+    test "a challenge digest in one form matches a route digest in the other", %{body: body} do
+      byte_sequence = MPP.BodyDigest.compute(body)
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, byte_sequence)
+      bare = "sha-256=" <> hash
+      unpadded = "sha-256=:" <> String.trim_trailing(hash, "=") <> ":"
+
+      for {issued, route} <- [{bare, byte_sequence}, {byte_sequence, bare}, {unpadded, byte_sequence}, {bare, unpadded}] do
+        credential = build_credential(digest: issued)
+        opts = verify_opts(digest: route)
+
+        assert {:ok, %Receipt{}} = Verifier.verify(credential, opts ++ [request_body: {:ok, body}])
+
+        assert {:error, %Errors{detail: "Request body does not match the challenge digest"}} =
+                 Verifier.verify(credential, opts ++ [request_body: {:ok, body <> " "}])
+      end
+    end
+
+    test "digests of different bodies do not match in any form", %{body: body} do
+      [_digest, other] = Regex.run(~r/\Asha-256=:(.+):\z/, MPP.BodyDigest.compute(body <> " "))
+
+      for issued <- ["sha-256=" <> other, "sha-256=:#{other}:"] do
+        credential = build_credential(digest: issued)
+        opts = verify_opts(digest: MPP.BodyDigest.compute(body), request_body: {:ok, body})
+
+        assert {:error, %Errors{detail: "Credential digest does not match this endpoint"}} =
+                 Verifier.verify(credential, opts)
       end
     end
 

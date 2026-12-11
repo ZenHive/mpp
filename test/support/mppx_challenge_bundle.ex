@@ -35,7 +35,9 @@ defmodule MPP.Test.MppxChallengeBundle do
   Loads the mppx Challenge bundle into a QuickBEAM runtime.
 
   After this call, `mppxSerialize(challenge)`, `mppxDeserialize(header)` and the
-  non-throwing `mppxRead(header)` / `mppxWrite(challenge)`
+  non-throwing `mppxRead(header)` / `mppxWrite(challenge)`, plus the body
+  digest functions `mppxBodyDigestCompute(bytes)`, `mppxBodyDigestVerify(digest, bytes)`
+  (body as a list of byte values) and `mppxBodyDigestNormalize(digest)`,
   are available as flat globals in the runtime (`QuickBEAM.call/3` resolves a
   bare global name only, not a dotted `MppxChallenge.serialize` path).
 
@@ -62,7 +64,10 @@ defmodule MPP.Test.MppxChallengeBundle do
           "catch (e) { return { ok: false, error: String(e.message) } } }; " <>
           "globalThis.mppxReadList = (h) => MppxChallenge.deserializeList(h).map((c) => c.id); " <>
           "globalThis.mppxReceiptRead = (r) => { try { MppxChallenge.receiptDeserialize(r); return { ok: true } } " <>
-          "catch (e) { return { ok: false } } }; 1"
+          "catch (e) { return { ok: false } } }; " <>
+          "globalThis.mppxBodyDigestCompute = (b) => MppxChallenge.bodyDigestCompute(new Uint8Array(b)); " <>
+          "globalThis.mppxBodyDigestVerify = (d, b) => MppxChallenge.bodyDigestVerify(d, new Uint8Array(b)); " <>
+          "globalThis.mppxBodyDigestNormalize = (d) => MppxChallenge.bodyDigestNormalize(d); 1"
       )
 
     :ok
@@ -73,6 +78,8 @@ defmodule MPP.Test.MppxChallengeBundle do
       mtime(@entry_point) > mtime(@cache_path) or
       mtime(@mppx_source) > mtime(@cache_path) or
       mtime("refs/mppx/src/Receipt.ts") > mtime(@cache_path) or
+      mtime("refs/mppx/src/BodyDigest.ts") > mtime(@cache_path) or
+      mtime("refs/mppx/src/internal/bodyDigest.ts") > mtime(@cache_path) or
       mtime("node_modules/zod/package.json") > mtime(@cache_path)
   end
 

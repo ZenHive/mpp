@@ -367,7 +367,15 @@ defmodule MPP.Verifier do
   defp chain_id_string(value) when is_binary(value), do: value
   defp chain_id_string(_), do: nil
 
+  # Compared normalized, as mppx does (`BodyDigest_internal.normalize`,
+  # refs/mppx/src/server/Mppx.ts): a challenge in flight carrying the bare
+  # `sha-256=<base64>` form matches a route digest in the RFC 9530 form.
   defp check_digest_match(%Challenge{digest: digest}, digest), do: :ok
+
+  defp check_digest_match(%Challenge{digest: digest}, expected) when is_binary(digest) and is_binary(expected) do
+    if BodyDigest.normalize(digest) == BodyDigest.normalize(expected), do: :ok, else: {:error, :digest_mismatch}
+  end
+
   defp check_digest_match(_challenge, _expected), do: {:error, :digest_mismatch}
 
   # The issuance nonce differs per challenge, so the route is matched on the rest of

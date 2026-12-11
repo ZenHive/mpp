@@ -477,7 +477,7 @@ The server can offer multiple payment methods in a single 402 response. The agen
 | `MPP.Errors` | RFC 9457 Problem Detail error types (incl. session error types) |
 | `MPP.Verifier` | Transport-neutral verification pipeline (HMAC, realm, expiry, request match, method.verify) |
 | `MPP.JCS` | RFC 8785 JSON Canonicalization (MPP subset) for cross-SDK HMAC interop |
-| `MPP.BodyDigest` | SHA-256 body digest compute/verify for request body binding |
+| `MPP.BodyDigest` | SHA-256 body digest for request body binding: `compute/1` issues the RFC 9530 form `sha-256=:<base64>:`, `verify/2` and `normalize/1` also accept the bare `sha-256=<base64>` |
 | `MPP.BodyReader` | Body reader that keeps the raw request body for a route `:digest` (`Plug.Parsers` `:body_reader`) |
 | `MPP.Amount` | Amount/decimals helpers: `parse_units`, `with_base_units`, `parse_dollar_amount` |
 | `MPP.Expires` | Expiration helpers: `seconds`, `minutes`, `hours`, `days`, `weeks`, `months`, `years`, `assert!` |

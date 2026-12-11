@@ -522,6 +522,41 @@ defmodule MPP.X402.PlugTest do
       refute_received {:verify, _, _}
     end
 
+    test "a payload bound to the digest in one form matches a route issuing the other" do
+      byte_sequence = MPP.BodyDigest.compute("expected")
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, byte_sequence)
+      bare = "sha-256=" <> hash
+
+      for {signed, route} <- [{bare, byte_sequence}, {byte_sequence, bare}] do
+        payload = signed_payload(plug_opts(self(), digest: signed))
+        assert get_in(payload, ["extensions", "mppx", "info", "digest"]) == signed
+        {:ok, header} = Headers.encode_payment_signature(payload)
+        opts = plug_opts(self(), digest: route)
+
+        conn = digest_conn(header, :get, [{"content-length", "8"}], "expected")
+        assert {:ok, _} = X402.Plug.maybe_settle(conn, opts.x402, nil)
+
+        conn = digest_conn(header, :get, [{"content-length", "5"}], "wrong")
+        assert {:error, error} = X402.Plug.maybe_settle(conn, opts.x402, nil)
+        assert error.detail =~ "body_digest_mismatch"
+      end
+    end
+
+    test "a digest member of another extension compares exactly" do
+      byte_sequence = MPP.BodyDigest.compute("expected")
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, byte_sequence)
+      bare = "sha-256=" <> hash
+      other = fn digest -> Map.put(@extensions, "acme", %{"info" => %{"digest" => digest}, "schema" => %{}}) end
+
+      payload = signed_payload(plug_opts(self(), extensions: other.(bare)))
+      assert get_in(payload, ["extensions", "acme", "info", "digest"]) == bare
+
+      assert settle(plug_opts(self(), extensions: other.(bare)), payload).status == 200
+      conn = settle(plug_opts(self(), extensions: other.(byte_sequence)), payload)
+      assert conn.status == 402
+      assert problem_detail(conn) =~ "extension_mismatch"
+    end
+
     test "binds the route resource alongside the digest", %{opts: opts} do
       moved = put_in(signed_payload(opts), ["resource", "url"], @url <> "/other")
       assert problem_detail(settle(opts, moved)) =~ "resource_mismatch"

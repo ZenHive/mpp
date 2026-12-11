@@ -2,10 +2,11 @@ defmodule MPP.BodyDigest do
   @moduledoc """
   SHA-256 body digest computation and verification.
 
-  Produces digest strings in the format `"sha-256=<base64>"` (padded Base64, as
-  mppx and mpp-rs write it) for binding request bodies to challenges.
-  `verify/2` also accepts the RFC 9530 form `"sha-256=:<base64>:"` and either
-  form without padding. Maps are JSON-encoded before hashing. Verification uses
+  `compute/1` produces the RFC 9530 byte-sequence form `"sha-256=:<base64>:"`
+  (padded Base64, as mppx and mpp-rs write it) for binding request bodies to
+  challenges. `verify/2` and `normalize/1` also accept that form without
+  padding and the bare form `"sha-256=<base64>"` that earlier releases issued,
+  padded or not. Maps are JSON-encoded before hashing. Verification uses
   constant-time comparison to prevent timing attacks.
 
   **Note:** When passing a map, the digest is computed over `Jason.encode!/1` output.
@@ -17,16 +18,22 @@ defmodule MPP.BodyDigest do
   ## Examples
 
       iex> MPP.BodyDigest.compute(~s({"amount":"1000"}))
-      "sha-256=" <> _base64
+      "sha-256=:Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY=:"
 
       iex> digest = MPP.BodyDigest.compute(%{"amount" => "1000"})
       iex> MPP.BodyDigest.verify(digest, %{"amount" => "1000"})
       true
+
+      iex> MPP.BodyDigest.normalize("sha-256=Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY=")
+      "sha-256=:Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY=:"
   """
 
   use Descripex, namespace: "/protocol"
 
-  @digest_prefix "sha-256="
+  # The forms mppx `normalize` accepts (refs/mppx/src/internal/bodyDigest.ts):
+  # the RFC 9530 byte sequence and the bare form, each with or without padding.
+  @byte_sequence ~r/\Asha-256=:([A-Za-z0-9+\/]+)=*:\z/
+  @bare ~r/\Asha-256=([A-Za-z0-9+\/]+)=*\z/
 
   api(:compute, "Compute a SHA-256 digest of the given body.",
     params: [
@@ -37,16 +44,16 @@ defmodule MPP.BodyDigest do
     ],
     returns: %{
       type: :string,
-      description: ~s(Digest string in format "sha-256=<base64>"),
-      example: "sha-256=X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE="
+      description: ~s(Digest string in the RFC 9530 format "sha-256=:<base64>:"),
+      example: "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:"
     },
-    composes_with: [:verify]
+    composes_with: [:verify, :normalize]
   )
 
   @spec compute(String.t() | map()) :: String.t()
   def compute(body) when is_binary(body) do
     hash = :crypto.hash(:sha256, body)
-    @digest_prefix <> Base.encode64(hash)
+    "sha-256=:" <> Base.encode64(hash) <> ":"
   end
 
   @spec compute(map()) :: String.t()
@@ -58,44 +65,52 @@ defmodule MPP.BodyDigest do
 
   api(:verify, "Verify a digest matches the given body using constant-time comparison.",
     params: [
-      digest: [kind: :value, description: "Digest string to verify (e.g., \"sha-256=...\")"],
+      digest: [
+        kind: :value,
+        description: ~s(Digest string to verify: "sha-256=:<base64>:" or the bare "sha-256=<base64>", padded or not)
+      ],
       body: [
         kind: :value,
         description: "Request body as a string or map (maps are JSON-encoded before hashing)"
       ]
     ],
     returns: %{type: :boolean, description: "True if the digest matches, false otherwise"},
-    composes_with: [:compute]
+    composes_with: [:compute, :normalize]
   )
 
+  # mppx `verify` (refs/mppx/src/BodyDigest.ts): the computed digest against
+  # the normalized one.
   @spec verify(String.t(), String.t() | map()) :: boolean()
-  def verify(@digest_prefix <> encoded, body) when is_binary(body) do
-    case digest_hash(encoded) do
-      {:ok, hash} -> Plug.Crypto.secure_compare(Base.encode64(:crypto.hash(:sha256, body), padding: false), hash)
-      :error -> false
-    end
+  def verify(digest, body) when is_binary(digest) and is_binary(body) do
+    Plug.Crypto.secure_compare(compute(body), normalize(digest))
   end
 
   def verify(digest, body) when is_binary(digest) and is_map(body), do: verify(digest, Jason.encode!(body))
   def verify(digest, _body) when is_binary(digest), do: false
 
-  # The Base64 hash without padding, from `<base64>` or the RFC 9530 byte
-  # sequence `:<base64>:`, either of which may omit its padding
-  # (mpp-rs `verify`, refs/mpp-rs/src/body_digest.rs; mppx `normalize`,
-  # refs/mppx/src/BodyDigest.ts).
-  defp digest_hash(encoded) do
-    hash =
-      case encoded do
-        <<":", rest::binary>> when byte_size(rest) > 0 ->
-          if String.ends_with?(rest, ":"),
-            do: rest |> binary_part(0, byte_size(rest) - 1) |> String.trim_trailing("="),
-            else: :error
+  api(
+    :normalize,
+    "Return a digest in the RFC 9530 byte-sequence form compute/1 issues, so two digests of the same body compare equal as strings.",
+    params: [
+      digest: [
+        kind: :value,
+        description:
+          ~s(Digest string: "sha-256=:<base64>:" or the bare "sha-256=<base64>", padded or not. Other text is returned unchanged)
+      ]
+    ],
+    returns: %{
+      type: :string,
+      description: ~s(Padded "sha-256=:<base64>:", or the input when it is in neither form),
+      example: "sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:"
+    },
+    composes_with: [:compute, :verify]
+  )
 
-        # A SHA-256 hash has one padding character; the bare form is otherwise literal.
-        bare ->
-          String.replace_suffix(bare, "=", "")
-      end
-
-    if is_binary(hash) and hash != "" and not String.contains?(hash, ":"), do: {:ok, hash}, else: :error
+  @spec normalize(String.t()) :: String.t()
+  def normalize(digest) when is_binary(digest) do
+    case Regex.run(@byte_sequence, digest) || Regex.run(@bare, digest) do
+      [_digest, hash] -> "sha-256=:" <> hash <> String.duplicate("=", rem(4 - rem(byte_size(hash), 4), 4)) <> ":"
+      nil -> digest
+    end
   end
 end

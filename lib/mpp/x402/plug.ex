@@ -283,7 +283,9 @@ defmodule MPP.X402.Plug do
   end
 
   defp contains_extensions?(actual, expected) when is_map(actual) do
-    Enum.all?(expected, fn {key, expected_extension} -> same_extension?(actual[key], expected_extension) end)
+    Enum.all?(expected, fn {key, expected_extension} ->
+      same_extension?(binding_digest(key, actual[key]), binding_digest(key, expected_extension))
+    end)
   end
 
   defp contains_extensions?(_actual, _expected), do: false
@@ -297,6 +299,16 @@ defmodule MPP.X402.Plug do
 
   defp strip_client_nonce(%{"nonce" => nonce} = info) when is_binary(nonce), do: Map.delete(info, "nonce")
   defp strip_client_nonce(info), do: info
+
+  # Only `extensions.mppx.info.digest` is the bound body digest. It compares
+  # in its RFC 9530 form, so a payload echoing the bare `sha-256=<base64>`
+  # form matches a route that issues the byte sequence, and the reverse. Every
+  # other extension, and every other member, compares exactly.
+  defp binding_digest("mppx", %{"info" => %{"digest" => digest} = info} = extension) when is_binary(digest) do
+    %{extension | "info" => %{info | "digest" => BodyDigest.normalize(digest)}}
+  end
+
+  defp binding_digest(_key, extension), do: extension
 
   defp match_extension_nonce(payload, accepted, conn, x402) do
     extensions = payload["extensions"]

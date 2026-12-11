@@ -699,12 +699,17 @@ defmodule MPP.Plug do
   # for a challenge this server issued (mppx verifies the challenge before it
   # reads the body, refs/mppx/src/server/Mppx.ts); any other credential fails
   # in `MPP.Verifier` before the body is looked at.
-  defp request_body(conn, %Config{digest: digest} = config, %Challenge{digest: digest} = challenge)
-       when is_binary(digest) do
-    with :ok <- Challenge.verify_server_binding(challenge, config.secret_key, config.realm),
+  #
+  # The digests compare normalized (`MPP.BodyDigest.normalize/1`), as in
+  # `MPP.Verifier`: a challenge in flight keeps the form it was issued with.
+  defp request_body(conn, %Config{digest: route} = config, %Challenge{digest: digest} = challenge)
+       when is_binary(route) and is_binary(digest) do
+    with true <- MPP.BodyDigest.normalize(route) == MPP.BodyDigest.normalize(digest),
+         :ok <- Challenge.verify_server_binding(challenge, config.secret_key, config.realm),
          {:ok, body, conn} <- MPP.BodyReader.fetch(conn) do
       {conn, {:ok, body}}
     else
+      false -> {conn, :unavailable}
       {:error, %Plug.Conn{} = conn} -> {conn, :unavailable}
       {:error, :invalid_challenge} -> {conn, :unavailable}
     end

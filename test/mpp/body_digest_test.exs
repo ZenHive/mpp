@@ -28,9 +28,11 @@ defmodule MPP.BodyDigestTest do
     end
 
     # mppx `compute` (refs/mppx/src/BodyDigest.ts) and mpp-rs `compute`
-    # (refs/mpp-rs/src/body_digest.rs) write padded standard Base64.
-    test "uses padded standard base64" do
-      assert BodyDigest.compute("hello") == "sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+    # (refs/mpp-rs/src/body_digest.rs `test_compute`) write the RFC 9530 byte
+    # sequence over padded standard Base64.
+    test "issues the RFC 9530 byte sequence over padded standard base64" do
+      assert BodyDigest.compute("hello") == "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+      assert BodyDigest.compute("") == "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
     end
 
     # Vectors of refs/mpp-rs/src/server/mpp/tests/body_digest.rs.
@@ -46,7 +48,7 @@ defmodule MPP.BodyDigestTest do
     # Vectors from refs/mppx/src/BodyDigest.test.ts:4-14,44-75 and
     # refs/mpp-rs/src/body_digest.rs:80-125.
     test "verify/2 accepts the reference SDKs' digests" do
-      assert BodyDigest.compute(~s({"amount":"1000"})) == "sha-256=Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY="
+      assert BodyDigest.compute(~s({"amount":"1000"})) == "sha-256=:Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY=:"
       assert BodyDigest.verify("sha-256=Bxp4xJtbVfsB9npD5AEWUnIk76Cuv8Au4ECDA+F0biY=", ~s({"amount":"1000"}))
       assert BodyDigest.verify("sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:", "")
       assert BodyDigest.verify("sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:", "hello")
@@ -85,7 +87,6 @@ defmodule MPP.BodyDigestTest do
             "sha-256=:",
             "sha-256=:#{hash}",
             "sha-256=#{hash}:",
-            "sha-256=#{hash}=",
             "sha-256==",
             "sha-512=#{hash}",
             hash
@@ -97,13 +98,76 @@ defmodule MPP.BodyDigestTest do
     test "matches known SHA-256 vector" do
       # SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
       digest = BodyDigest.compute("")
-      "sha-256=" <> hash = digest
-      {:ok, raw} = Base.decode64(hash, padding: false)
+      [_digest, hash] = Regex.run(~r/\Asha-256=:(.+):\z/, digest)
+      {:ok, raw} = Base.decode64(hash)
       assert Base.encode16(raw, case: :lower) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     end
   end
 
+  describe "normalize/1" do
+    @hash "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+    @canonical "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+
+    # refs/mppx/src/internal/bodyDigest.ts; refs/mpp-rs/src/body_digest.rs `test_normalize`.
+    test "returns the padded byte sequence for every accepted form" do
+      for digest <- [
+            "sha-256=:#{@hash}=:",
+            "sha-256=:#{@hash}:",
+            "sha-256=#{@hash}=",
+            "sha-256=#{@hash}",
+            # mppx drops any run of padding (`=*`) before it pads again.
+            "sha-256=#{@hash}==",
+            "sha-256=:#{@hash}==:"
+          ] do
+        assert BodyDigest.normalize(digest) == @canonical
+      end
+    end
+
+    test "is the identity on compute/1 output" do
+      for body <- ["", "hello", <<0, 255, 254>>] do
+        digest = BodyDigest.compute(body)
+        assert BodyDigest.normalize(digest) == digest
+      end
+    end
+
+    test "pads by the length of the hash" do
+      assert BodyDigest.normalize("sha-256=abc") == "sha-256=:abc=:"
+      assert BodyDigest.normalize("sha-256=:ab:") == "sha-256=:ab==:"
+      assert BodyDigest.normalize("sha-256=abcd") == "sha-256=:abcd:"
+    end
+
+    test "leaves text in neither form unchanged" do
+      for digest <- [
+            "",
+            "sha-256=",
+            "sha-256=::",
+            "sha-256=:=:",
+            "sha-256=:#{@hash}",
+            "sha-256=#{@hash}:",
+            "sha-256=::#{@hash}::",
+            "SHA-256=:#{@hash}:",
+            "sha-512=:#{@hash}:",
+            " sha-256=:#{@hash}:",
+            "sha-256=:#{@hash}: ",
+            "sha-256=:#{@hash}:\n",
+            "sha-256=#{@hash}\n",
+            "sha-256=:#{@hash}:;param=1",
+            # base64url is not the RFC 9530 alphabet
+            "sha-256=:LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:"
+          ] do
+        assert BodyDigest.normalize(digest) == digest
+      end
+    end
+  end
+
   describe "verify/2" do
+    # mppx `verify` normalizes first, so excess padding on the right hash matches
+    # (refs/mppx/src/internal/bodyDigest.ts `=*`).
+    test "accepts excess padding on the matching hash" do
+      assert BodyDigest.verify("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ==", "hello")
+      refute BodyDigest.verify("sha-256=LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ==", "hello!")
+    end
+
     test "returns true for matching digest" do
       body = ~s({"amount":"1000"})
       digest = BodyDigest.compute(body)
