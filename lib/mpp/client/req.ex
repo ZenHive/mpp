@@ -553,14 +553,11 @@ defmodule MPP.Client.Req do
     attached = if retries == 0, do: attached_payment(request, response)
 
     cond do
-      problem == :invalid_challenge and (retries > 0 or not is_nil(attached)) ->
+      final_402?(request, config, retries, problem, attached) ->
         {request, response}
 
       match?(%PaymentOutcomeUnknownError{}, attached) ->
         Req.Request.halt(request, %{attached | response: response})
-
-      retries >= config.max_retries or (attached == :present and head?(request)) ->
-        {request, response}
 
       true ->
         pay_and_retry(request, response, config, retries, problem)
@@ -568,6 +565,14 @@ defmodule MPP.Client.Req do
   end
 
   defp handle_payment(result), do: result
+
+  defp final_402?(request, config, retries, problem, attached) do
+    invalid_challenge_final?(problem, retries, attached) or retries >= config.max_retries or
+      (attached == :present and head?(request))
+  end
+
+  defp invalid_challenge_final?(:invalid_challenge, retries, attached), do: retries > 0 or not is_nil(attached)
+  defp invalid_challenge_final?(_problem, _retries, _attached), do: false
 
   defp attached_payment(request, response) do
     case Req.Request.get_private(request, :mpp_sent_payment) do
@@ -616,22 +621,23 @@ defmodule MPP.Client.Req do
 
   defp retry_credential(request, response, config, challenge, problem) do
     case Req.Request.get_private(request, :mpp_paid_send) do
-      {_provider, previous} ->
-        cond do
-          error = PaymentOutcomeUnknownError.from_broadcast_credential(previous, response) ->
-            {:error, error}
+      {_provider, previous} -> retry_after_paid_send(previous, request, response, config, challenge, problem)
+      nil -> pay(request, config, challenge)
+    end
+  end
 
-          Map.delete(previous.challenge, :description) == Map.delete(challenge, :description) ->
-            with {:ok, _requirement} <- Spend.check(config.spend, challenge), do: {:ok, previous}
+  defp retry_after_paid_send(previous, request, response, config, challenge, problem) do
+    cond do
+      error = PaymentOutcomeUnknownError.from_broadcast_credential(previous, response) ->
+        {:error, error}
 
-          problem == :unclassified or head?(request) ->
-            {:passthrough, response}
+      Map.delete(previous.challenge, :description) == Map.delete(challenge, :description) ->
+        with {:ok, _requirement} <- Spend.check(config.spend, challenge), do: {:ok, previous}
 
-          true ->
-            pay(request, config, challenge)
-        end
+      problem == :unclassified or head?(request) ->
+        {:passthrough, response}
 
-      nil ->
+      true ->
         pay(request, config, challenge)
     end
   end

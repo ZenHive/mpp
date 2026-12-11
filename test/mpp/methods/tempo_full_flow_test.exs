@@ -526,6 +526,30 @@ defmodule MPP.Methods.TempoFullFlowTest do
       assert last.status == 402
       assert Jason.decode!(last.resp_body)["type"] =~ "payment-expired"
     end
+
+    test "expired settlement without a cached receipt fails expired and store faults never fail settlement" do
+      config = recovery_config()
+      {_challenge, credential} = hash_payment(config)
+      conn = Plug.Test.conn(:get, "/api/data")
+      [entry] = config.method_entries
+      replay = Tempo.PaymentReplay.prepare(entry, credential, conn)
+
+      assert {:error, %MPP.Errors{type: type}} =
+               Tempo.PaymentReplay.settle(replay, :expired, fn -> flunk("must not verify expired") end)
+
+      assert type =~ "payment-expired"
+
+      defmodule RaisingStore do
+        @moduledoc false
+        def get(_key), do: raise("boom")
+        def put(_key, _value), do: exit(:store_down)
+        def check_and_mark(_key, _value), do: :ok
+      end
+
+      failing = %{replay | store: RaisingStore}
+      receipt = Receipt.new(method: "tempo", reference: @tx_hash)
+      assert {:ok, ^receipt} = Tempo.PaymentReplay.settle(failing, :current, fn -> {:ok, receipt} end)
+    end
   end
 
   defp recovery_config(opts \\ []) do

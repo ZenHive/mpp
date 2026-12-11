@@ -12,7 +12,6 @@ defmodule MPP.Methods.TempoMachineTokenIntegrationTest do
 
   alias MPP.Errors
   alias MPP.Intents.Charge
-  alias MPP.Methods.Tempo
   alias MPP.Receipt
   alias MPP.Test.TempoTestHelpers
 

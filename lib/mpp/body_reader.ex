@@ -128,6 +128,13 @@ defmodule MPP.BodyReader do
     end
   end
 
+  api(
+    :fetch_digest,
+    "Fetch the request body and compute its per-request SHA-256 challenge digest, or `nil` for an empty body.",
+    params: [conn: [kind: :value, description: "Plug connection"]],
+    returns: %{type: :tagged_tuple, description: "`{:ok, digest | nil, conn}` or `{:error, conn}`"}
+  )
+
   @doc """
   Fetch the request body and compute its per-request challenge digest.
   A request with no body bytes binds no digest.

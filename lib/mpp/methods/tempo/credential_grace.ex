@@ -7,9 +7,11 @@ defmodule MPP.Methods.Tempo.CredentialGrace do
   # refs/mppx/src/tempo/internal/zone.ts, redemptionGraceMs
   @max_ms to_timeout(minute: 5)
 
+  @doc false
   @spec max_ms() :: pos_integer()
   def max_ms, do: @max_ms
 
+  @doc false
   @spec validate!(map()) :: :ok
   def validate!(config) do
     if Map.get(config, "credential_grace_ms", 0) not in 0..@max_ms do
@@ -19,14 +21,17 @@ defmodule MPP.Methods.Tempo.CredentialGrace do
     :ok
   end
 
+  @doc false
   @spec window(map()) :: non_neg_integer()
   def window(%{"challenge_hash_grace" => true, "credential_grace_ms" => ms}) when ms in 1..@max_ms, do: ms
   def window(_config), do: 0
 
+  @doc false
   @spec before_deadline?(DateTime.t(), non_neg_integer(), DateTime.t()) :: boolean()
   def before_deadline?(expires, grace_ms, now), do: DateTime.diff(now, expires, :microsecond) < grace_ms * 1000
 
   # Other servers sharing a store may grant the full window on the same signed challenge.
+  @doc false
   @spec replay_expires(map()) :: String.t() | nil
   def replay_expires(%{"challenge_hash_grace" => true, "challenge_expires" => expires}) when is_binary(expires) do
     {:ok, at, _offset} = DateTime.from_iso8601(expires)
@@ -35,6 +40,7 @@ defmodule MPP.Methods.Tempo.CredentialGrace do
 
   def replay_expires(config), do: config["challenge_expires"]
 
+  @doc false
   @spec presentation_expiry(map()) :: {:ok, DateTime.t() | nil} | {:error, Errors.t()}
   def presentation_expiry(%{"challenge_expires" => expires} = config) when is_binary(expires) do
     case DateTime.from_iso8601(expires) do
@@ -48,6 +54,7 @@ defmodule MPP.Methods.Tempo.CredentialGrace do
 
   def presentation_expiry(_config), do: {:ok, nil}
 
+  @doc false
   @spec check_settlement(map(), map(), DateTime.t() | nil) :: :ok | {:error, Errors.t()}
   def check_settlement(_config, _receipt, nil), do: :ok
 

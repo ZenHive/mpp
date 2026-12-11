@@ -145,6 +145,11 @@ defmodule MPP.Credential do
 
   def parse_hash_payload(payload) when is_map(payload), do: {:error, :not_hash_payload}
 
+  api(:from_map, "Build a credential struct from a decoded JSON map with echoed challenge validation.",
+    params: [map: [kind: :value, description: "Decoded JSON credential map"]],
+    returns: %{type: :tagged_tuple, description: "`{:ok, credential}` on success, `{:error, reason}` on failure"}
+  )
+
   @doc false
   @spec from_map(term()) :: {:ok, t()} | {:error, atom()}
   def from_map(%{"challenge" => challenge_map, "payload" => payload} = map)
@@ -158,6 +163,11 @@ defmodule MPP.Credential do
   def from_map(_), do: {:error, :missing_required_fields}
 
   # Client-side identification of a payment already sent by the caller.
+  api(:from_attached_map, "Build a credential struct from a caller-attached map, omitting nil optional fields.",
+    params: [credential: [kind: :value, description: "Decoded caller-attached credential map"]],
+    returns: %{type: :tagged_tuple, description: "`{:ok, credential}` on success, `{:error, reason}` on failure"}
+  )
+
   @doc false
   @spec from_attached_map(term()) :: {:ok, t()} | {:error, atom()}
   def from_attached_map(%{"challenge" => challenge} = credential) when is_map(challenge) do

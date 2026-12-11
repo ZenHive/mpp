@@ -254,8 +254,7 @@ defmodule MPP.Session.Actions do
       channel.chain_id != chain ->
         {:error, Errors.new(:credential_mismatch, "session chain does not match channel")}
 
-      channel.token == "XRP" and is_nil(channel.escrow) and is_nil(escrow) and is_nil(chain) and
-          opts[:method_name] == "xrpl" ->
+      xrpl_channel?(channel, escrow, chain, opts) ->
         :ok
 
       not Address.equal?(channel.escrow, escrow) or is_nil(chain) ->
@@ -265,6 +264,9 @@ defmodule MPP.Session.Actions do
         verify_source(channel.payer, opts)
     end
   end
+
+  defp xrpl_channel?(%Channel{token: "XRP", escrow: nil}, nil, nil, opts), do: opts[:method_name] == "xrpl"
+  defp xrpl_channel?(_channel, _escrow, _chain, _opts), do: false
 
   defp verify_source(payer, opts) do
     case Keyword.get(opts, :credential_source) do
@@ -432,21 +434,24 @@ defmodule MPP.Session.Actions do
     with {:ok, channel} <- fetch_live_channel_id(payload.channel_id, opts, true),
          :ok <- verify_channel_signer(channel, payload, opts),
          :ok <- verify_close_authorization(channel, payload, channel_signer(channel, opts), opts) do
-      store_update(payload, opts, fn
-        %Channel{status: :closed} ->
-          {:error, Errors.new(:channel_closed, "channel is closed")}
-
-        %Channel{} = current ->
-          if close_authorities(current) == close_authorities(channel) do
-            apply_close.(current, payload, opts)
-          else
-            {:error, Errors.new(:credential_mismatch, "channel authorities changed")}
-          end
-
-        :not_found ->
-          {:error, Errors.new(:channel_not_found, "channel not found")}
-      end)
+      store_update(payload, opts, &apply_authorized_close(&1, channel, payload, opts, apply_close))
     end
+  end
+
+  defp apply_authorized_close(%Channel{status: :closed}, _expected, _payload, _opts, _apply_close) do
+    {:error, Errors.new(:channel_closed, "channel is closed")}
+  end
+
+  defp apply_authorized_close(%Channel{} = current, expected, payload, opts, apply_close) do
+    if close_authorities(current) == close_authorities(expected) do
+      apply_close.(current, payload, opts)
+    else
+      {:error, Errors.new(:credential_mismatch, "channel authorities changed")}
+    end
+  end
+
+  defp apply_authorized_close(:not_found, _expected, _payload, _opts, _apply_close) do
+    {:error, Errors.new(:channel_not_found, "channel not found")}
   end
 
   defp close_authorities(channel),
@@ -695,20 +700,21 @@ defmodule MPP.Session.Actions do
 
   defp store_update_id(channel_id, opts, fun) do
     update = fn
-      %Channel{} = channel ->
-        if opts[:action] == :open do
-          normalize_update(fun.(channel))
-        else
-          with :ok <- verify_binding(channel, opts), do: normalize_update(fun.(channel))
-        end
-
-      :not_found ->
-        normalize_update(fun.(:not_found))
+      %Channel{} = channel -> apply_channel_update(channel, opts, fun)
+      :not_found -> normalize_update(fun.(:not_found))
     end
 
     case Store.update(store(opts), channel_id, update) do
       {:ok, channel} -> {:ok, channel}
       {:error, reason} -> {:error, reason |> store_error() |> put_funding_link(reason, channel_id, opts)}
+    end
+  end
+
+  defp apply_channel_update(channel, opts, fun) do
+    if opts[:action] == :open do
+      normalize_update(fun.(channel))
+    else
+      with :ok <- verify_binding(channel, opts), do: normalize_update(fun.(channel))
     end
   end
 

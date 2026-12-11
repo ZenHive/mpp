@@ -686,14 +686,19 @@ defmodule MPP.Plug do
 
   # An x402 payment on a route with a digest is bound to the request body too;
   # read it so `MPP.X402.Plug` finds it in `conn.private.raw_body`.
-  defp keep_x402_body(conn, %Config{x402: %X402Plug{digest: digest}}) when is_binary(digest) or digest == true do
-    case {Plug.Conn.get_req_header(conn, "payment-signature"), conn} do
-      {[], conn} -> conn
-      {_signature, conn} -> conn |> MPP.BodyReader.fetch() |> fetched_conn()
-    end
-  end
+  defp keep_x402_body(conn, %Config{x402: %X402Plug{digest: true}}), do: maybe_fetch_x402_body(conn)
+
+  defp keep_x402_body(conn, %Config{x402: %X402Plug{digest: digest}}) when is_binary(digest),
+    do: maybe_fetch_x402_body(conn)
 
   defp keep_x402_body(conn, _config), do: conn
+
+  defp maybe_fetch_x402_body(conn) do
+    case Plug.Conn.get_req_header(conn, "payment-signature") do
+      [] -> conn
+      _signature -> conn |> MPP.BodyReader.fetch() |> fetched_conn()
+    end
+  end
 
   defp fetched_conn({:ok, _body, conn}), do: conn
   defp fetched_conn({:error, conn}), do: body_unavailable(conn)
@@ -766,20 +771,30 @@ defmodule MPP.Plug do
   # Static routes can reject a different pinned digest before reading. Dynamic
   # routes need the bytes even for a credential without a digest, to establish
   # that the retry is bodiless. Authenticate the challenge before this read.
+  defp request_body(conn, %Config{digest: true} = config, %Challenge{} = challenge) do
+    fetch_authenticated_body(conn, config, challenge)
+  end
+
   defp request_body(conn, %Config{digest: route} = config, %Challenge{digest: digest} = challenge)
-       when route == true or (is_binary(route) and is_binary(digest)) do
-    with true <- route == true or MPP.BodyDigest.normalize(route) == MPP.BodyDigest.normalize(digest),
-         :ok <- Challenge.verify_server_binding(challenge, config.secret_key, config.realm),
-         {:ok, body, conn} <- MPP.BodyReader.fetch(conn) do
-      {conn, {:ok, body}}
+       when is_binary(route) and is_binary(digest) do
+    if MPP.BodyDigest.normalize(route) == MPP.BodyDigest.normalize(digest) do
+      fetch_authenticated_body(conn, config, challenge)
     else
-      false -> {conn, :unavailable}
-      {:error, %Plug.Conn{} = conn} -> {body_unavailable(conn), :unavailable}
-      {:error, :invalid_challenge} -> {conn, :unavailable}
+      {conn, :unavailable}
     end
   end
 
   defp request_body(conn, _config, _challenge), do: {conn, :unavailable}
+
+  defp fetch_authenticated_body(conn, config, challenge) do
+    with :ok <- Challenge.verify_server_binding(challenge, config.secret_key, config.realm),
+         {:ok, body, conn} <- MPP.BodyReader.fetch(conn) do
+      {conn, {:ok, body}}
+    else
+      {:error, %Plug.Conn{} = conn} -> {body_unavailable(conn), :unavailable}
+      {:error, :invalid_challenge} -> {conn, :unavailable}
+    end
+  end
 
   @doc false
   @spec find_method_entry(Config.t(), Challenge.t()) :: {:ok, MethodEntry.t()} | {:error, Errors.t()}
@@ -934,14 +949,18 @@ defmodule MPP.Plug do
   defp respond_error(conn, _config, error), do: send_error(conn, error)
 
   # Resolve the digest once for all offers advertised in this response.
-  defp challenge_config(conn, %Config{digest: native, x402: x402} = config) when native == true or x402.digest == true do
+  defp challenge_config(conn, %Config{digest: true} = config), do: resolve_challenge_digest(conn, config)
+
+  defp challenge_config(conn, %Config{x402: %X402Plug{digest: true}} = config), do: resolve_challenge_digest(conn, config)
+
+  defp challenge_config(conn, config), do: {:ok, conn, config}
+
+  defp resolve_challenge_digest(conn, %Config{digest: native, x402: x402} = config) do
     with {:ok, digest, conn} <- MPP.BodyReader.fetch_digest(conn) do
       x402 = if match?(%X402Plug{digest: true}, x402), do: %{x402 | digest: digest}, else: x402
       {:ok, conn, %{config | digest: if(native == true, do: digest, else: native), x402: x402}}
     end
   end
-
-  defp challenge_config(conn, config), do: {:ok, conn, config}
 
   defp send_error(conn, error) do
     conn =

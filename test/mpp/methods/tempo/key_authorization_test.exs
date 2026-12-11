@@ -463,6 +463,18 @@ defmodule MPP.Methods.Tempo.KeyAuthorizationTest do
         assert {:ok, _authorization} = result
       end
     end
+
+    # Proof-path bounds: non-list limits/scopes and non-address limit token
+    key_bin = decode_address(SubscriptionHelpers.access_address())
+
+    assert {:error, "invalid proof key authorization"} =
+             KeyAuthorization.from_proof([[<<1>>, <<>>, key_bin, <<>>, "bad"], <<>>])
+
+    assert {:error, "invalid proof key authorization"} =
+             KeyAuthorization.from_proof([[<<1>>, <<>>, key_bin, <<>>, <<>>, "bad"], <<>>])
+
+    assert {:error, "invalid proof key authorization"} =
+             KeyAuthorization.from_proof([[<<1>>, <<>>, key_bin, <<>>, [[<<1>>, <<1>>]]], <<>>])
   end
 
   test "rejects invalid verifier inputs and subscription mismatches" do

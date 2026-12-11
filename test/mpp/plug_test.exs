@@ -1621,8 +1621,7 @@ defmodule MPP.PlugTest do
 
       unpaid = call_plug(request.(body), config)
       assert unpaid.status == 402
-      offers = digest_offers(unpaid)
-      assert length(offers) == 2
+      assert [_, _] = offers = digest_offers(unpaid)
       assert Enum.all?(offers, &(&1.digest == MPP.BodyDigest.compute(body)))
       challenge = Enum.find(offers, &(&1.method == "mock"))
       header = Headers.format_credential(%Credential{challenge: challenge, payload: %{"proof" => "valid"}})
@@ -1634,8 +1633,7 @@ defmodule MPP.PlugTest do
       rejected = retry.(changed)
       assert rejected.status == 402
       assert decode_json_body(rejected)["type"] =~ "invalid-challenge"
-      refreshed = digest_offers(rejected)
-      assert length(refreshed) == 2
+      assert [_, _] = refreshed = digest_offers(rejected)
       assert Enum.all?(refreshed, &(&1.digest == MPP.BodyDigest.compute(changed)))
 
       paid = retry.(body)

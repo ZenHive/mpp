@@ -211,7 +211,14 @@ defmodule MPP.Session.ActionsPropertyTest do
   end
 
   defp escrow(deposit, settled) do
-    {:ok, %{deposit: deposit, settled: settled, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
+    {:ok,
+     %{
+       deposit: deposit,
+       settled: settled,
+       close_requested: false,
+       finalized: false,
+       opening_commitment: <<0::256>>
+     }}
   end
 
   defp base_opts(store, request) do

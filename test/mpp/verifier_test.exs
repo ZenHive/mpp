@@ -220,7 +220,14 @@ defmodule MPP.VerifierTest do
           {Tempo, marked, %{"type" => "proof"}, 30_000},
           {MockHashMethod, marked, hash, 30_000}
         ] do
-      credential = build_credential(method_name: method.method_name(), opaque: opaque, expires: expires, payload: payload)
+      credential =
+        build_credential(
+          method_name: method.method_name(),
+          opaque: opaque,
+          expires: expires,
+          payload: payload
+        )
+
       opts = verify_opts(method: method, method_config: %{"credential_grace_ms" => ms})
       assert {:error, %Errors{type: type}} = Verifier.verify(credential, opts)
       assert type =~ "payment-expired"
@@ -753,7 +760,14 @@ defmodule MPP.VerifierTest do
       bare = "sha-256=" <> hash
       unpadded = "sha-256=:" <> String.trim_trailing(hash, "=") <> ":"
 
-      for {issued, route} <- [{bare, byte_sequence}, {byte_sequence, bare}, {unpadded, byte_sequence}, {bare, unpadded}] do
+      pairs = [
+        {bare, byte_sequence},
+        {byte_sequence, bare},
+        {unpadded, byte_sequence},
+        {bare, unpadded}
+      ]
+
+      for {issued, route} <- pairs do
         credential = build_credential(digest: issued)
         opts = verify_opts(digest: route)
 

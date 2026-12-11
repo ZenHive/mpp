@@ -39,6 +39,7 @@ defmodule MPP.Methods.Tempo.Broadcast do
   @max_json_depth 16
   @max_json_strings 256
   @eip7966_timeout 4
+  @json_rpc_internal_error -32_603
   @validity_grace_ms 2_000
 
   @type option ::
@@ -257,7 +258,7 @@ defmodule MPP.Methods.Tempo.Broadcast do
 
   defp duplicate_rpc_message(_other), do: nil
 
-  defp rpc_failure(%{"code" => -32_603}, _status), do: :ambiguous
+  defp rpc_failure(%{"code" => @json_rpc_internal_error}, _status), do: :ambiguous
   defp rpc_failure(_error, status) when status >= 500, do: :ambiguous
   defp rpc_failure(_error, _status), do: :rejected
 

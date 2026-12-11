@@ -57,6 +57,7 @@ defmodule MPP.HTTPS do
 
   @reason "Payment requires HTTPS"
 
+  @typedoc "Refusal reason returned by `check_url/2` when HTTPS is required."
   @type refusal :: {:https_required, String.t()}
 
   api(:loopback_host?, "Return true for `localhost`, an address in `127.0.0.0/8`, or the IPv6 loopback address.",

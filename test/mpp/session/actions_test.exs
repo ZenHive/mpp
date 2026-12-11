@@ -1565,6 +1565,33 @@ defmodule MPP.Session.ActionsTest do
       assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
       assert {:ok, _} = Actions.dispatch(close_payload(80), opts)
     end
+
+    test "close rejects a channel closed or missing concurrently before the store update", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      {:ok, active} = Store.get(store, @channel_id)
+
+      for {raced_state, expected_type} <- [
+            {%{active | status: :closed}, "channel-finalized"},
+            {:not_found, "channel-not-found"}
+          ] do
+        race_store = Module.concat(__MODULE__, :"RaceStore#{System.unique_integer([:positive])}")
+
+        Module.create(
+          race_store,
+          quote do
+            @behaviour MPP.Session.Store
+            def get(id), do: Store.get(unquote(store), id)
+            def put(_id, _ch), do: :ok
+            def delete(_id), do: :ok
+            def update(_id, fun), do: fun.(unquote(Macro.escape(raced_state)))
+          end,
+          Macro.Env.location(__ENV__)
+        )
+
+        assert {:error, %Errors{type: type}} = Actions.dispatch(close_payload(50), Keyword.put(opts, :store, race_store))
+        assert type =~ expected_type
+      end
+    end
   end
 
   describe "escrow channel state" do

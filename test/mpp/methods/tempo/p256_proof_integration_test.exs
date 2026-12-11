@@ -2,7 +2,6 @@ defmodule MPP.Methods.Tempo.P256ProofIntegrationTest do
   use ExUnit.Case, async: false
 
   alias MPP.Intents.Charge
-  alias MPP.Methods.Tempo
   alias MPP.Methods.Tempo.Proof
   alias MPP.Receipt
   alias MPP.Test.TempoTestHelpers

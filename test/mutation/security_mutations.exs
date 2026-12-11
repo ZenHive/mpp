@@ -63,8 +63,8 @@ defmodule MPP.Test.SecurityMutations do
         "verifier-expiry-bypassed",
         "expiry",
         "lib/mpp/verifier.ex",
-        "        if DateTime.before?(DateTime.utc_now(), expires_dt) do\n",
-        "        if is_struct(expires_dt, DateTime) do\n",
+        "        if CredentialGrace.before_deadline?(expires_dt, grace_ms, DateTime.utc_now()) do\n",
+        "        if is_struct(expires_dt, DateTime) and is_integer(grace_ms) do\n",
         ["test/mpp/verifier_test.exs"],
         false
       ),

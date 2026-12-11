@@ -234,7 +234,10 @@ defmodule MPP.Client.MCP do
               "MPP.Client.MCP.new/1 :require_https needs :url, the endpoint send_fun sends to " <>
                 "(or :local for a stdio or in-process transport)"
 
-      url when is_nil(url) or url == :local or is_binary(url) or is_struct(url, URI) ->
+      :local ->
+        :local
+
+      url when is_nil(url) or is_binary(url) or is_struct(url, URI) ->
         url
 
       other ->

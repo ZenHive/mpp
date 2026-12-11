@@ -25,6 +25,7 @@ defmodule MPP.Methods.Tempo.AccountConfig do
           approvals: [binary()]
         }
 
+  @doc false
   @spec get_config_commitment(binary(), keyword()) :: {:ok, <<_::256>>} | {:error, term()}
   def get_config_commitment(address, opts) do
     with url when is_binary(url) and url != "" <- opts[:rpc_url],
@@ -49,9 +50,11 @@ defmodule MPP.Methods.Tempo.AccountConfig do
 
   defp decode_commitment(_result), do: {:error, :invalid_config_commitment}
 
+  @doc false
   @spec decode(binary()) :: {:ok, t()} | {:error, String.t()}
   def decode(rlp) do
-    with [<<account::binary-size(20)>>, [<<salt::binary-size(32)>>, version, <<threshold>>, entries], approvals] = fields
+    with [<<account::binary-size(20)>>, [<<salt::binary-size(32)>>, version, <<threshold>>, entries], approvals] =
+           fields
          when account != <<0::160>> and threshold > 0 and length(entries) in 1..@max_owners and
                 length(approvals) in 1..@max_approvals <- ExRLP.decode(rlp),
          true <- ExRLP.encode(fields) == rlp,
@@ -97,6 +100,7 @@ defmodule MPP.Methods.Tempo.AccountConfig do
        else: @invalid
   end
 
+  @doc false
   @spec verify_approvals(t(), <<_::256>>, binary()) :: boolean()
   def verify_approvals(config, digest, expected_account) do
     signed =
@@ -105,9 +109,9 @@ defmodule MPP.Methods.Tempo.AccountConfig do
     owners = Map.new(config.owners)
 
     with true <- Address.equal?(config.account, expected_account),
-         {:ok, weights} <- approval_weights(config.approvals, owners, signed, nil, []) do
-      total = Enum.sum(weights)
-      total >= config.threshold and total - Enum.min(weights) < config.threshold
+         {:ok, [first | rest]} <- approval_weights(config.approvals, owners, signed, nil, []) do
+      {total, min_weight} = Enum.reduce(rest, {first, first}, fn w, {sum, lo} -> {sum + w, min(lo, w)} end)
+      total >= config.threshold and total - min_weight < config.threshold
     else
       _ -> false
     end
@@ -124,6 +128,7 @@ defmodule MPP.Methods.Tempo.AccountConfig do
     end
   end
 
+  @doc false
   @spec matches_commitment?(t(), <<_::256>>) :: boolean()
   def matches_commitment?(config, stored) do
     set =

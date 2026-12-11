@@ -343,7 +343,8 @@ defmodule MPP.Client.Providers.Tempo do
   defp create_credential(challenge, %{chain_id: chain_id, details: details} = payment, address, provider) do
     with :ok <- ensure_machine_token_funded(details, payment.amount, chain_id, address, provider),
          {:ok, signature} <- build_transaction(payment.calls, challenge, payment.charge, details, chain_id, provider),
-         {:ok, payload} <- transaction_payload(signature, challenge, details, chain_id, address, provider.private_key) do
+         {:ok, payload} <-
+           transaction_payload(signature, challenge, details, chain_id, address, provider.private_key) do
       {:ok,
        %Credential{
          challenge: challenge,

@@ -299,6 +299,11 @@ defmodule MPP.Mcp do
   @spec extract_credential(map()) :: {:error, :no_credential}
   def extract_credential(%{}), do: {:error, :no_credential}
 
+  api(:decode_attached_credential, "Decode a caller-attached MCP credential map into a credential struct.",
+    params: [credential: [kind: :value, description: "Caller-attached credential map from MCP params._meta"]],
+    returns: %{type: :tagged_tuple, description: "`{:ok, credential}` on success, `{:error, reason}` on failure"}
+  )
+
   @doc false
   @spec decode_attached_credential(term()) :: {:ok, Credential.t()} | {:error, atom()}
   def decode_attached_credential(%{"challenge" => %{"request" => request} = challenge} = credential) do

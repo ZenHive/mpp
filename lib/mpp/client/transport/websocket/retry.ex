@@ -176,18 +176,19 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
     where = "MPP.Client.Transport.WebSocket.Retry.new/1"
 
     if MPP.HTTPS.validate_option!(Keyword.get(opts, :require_https, false), where) do
-      case Keyword.fetch(opts, :url) do
-        {:ok, url} when is_binary(url) or is_struct(url, URI) ->
-          case MPP.HTTPS.check_url(url) do
-            :ok -> state
-            {:error, {:https_required, _origin}} -> %{state | fatal?: true, fatal_reason: :https_required}
-          end
-
-        _missing ->
-          raise ArgumentError, "#{where} :require_https needs :url, the socket URL (string or URI)"
-      end
+      check_https_url(state, opts, where)
     else
       state
+    end
+  end
+
+  defp check_https_url(state, opts, where) do
+    case Keyword.fetch(opts, :url) do
+      {:ok, url} when is_binary(url) or is_struct(url, URI) ->
+        if MPP.HTTPS.check_url(url) == :ok, do: state, else: %{state | fatal?: true, fatal_reason: :https_required}
+
+      _missing ->
+        raise ArgumentError, "#{where} :require_https needs :url, the socket URL (string or URI)"
     end
   end
 

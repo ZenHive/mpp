@@ -160,13 +160,17 @@ defmodule MPP.Methods.Tempo.Proof do
       if Address.equal?(signer, account) do
         verify_root(envelope, account, rpc_opts)
       else
-        key_type = ProofSignature.key_type(envelope)
-
-        case AccessKey.fetch_active(account, signer, rpc_opts) do
-          {:ok, ^key_type} -> :ok
-          _ -> {:error, "Proof signature does not match source"}
-        end
+        verify_access_key(envelope, account, signer, rpc_opts)
       end
+    end
+  end
+
+  defp verify_access_key(envelope, account, signer, rpc_opts) do
+    key_type = ProofSignature.key_type(envelope)
+
+    case AccessKey.fetch_active(account, signer, rpc_opts) do
+      {:ok, ^key_type} -> :ok
+      _ -> {:error, "Proof signature does not match source"}
     end
   end
 

@@ -119,6 +119,14 @@ defmodule MPP.Client.Spend do
     end
   end
 
+  api(:selection_provider, "Adapt a multi-provider for challenge selection when spending limits are active.",
+    params: [
+      spend: [kind: :value, description: "MPP.Client.Spend struct or nil"],
+      multi: [kind: :value, description: "MPP.Client.MultiProvider struct"]
+    ],
+    returns: %{type: :struct, description: "MultiProvider configured for spend-checked selection"}
+  )
+
   @doc false
   @spec selection_provider(t() | nil, MultiProvider.t()) :: MultiProvider.t()
   def selection_provider(nil, multi), do: multi

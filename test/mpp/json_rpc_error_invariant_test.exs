@@ -13,6 +13,12 @@ defmodule MPP.JsonRpcErrorInvariantTest do
           # Do not descend into the permitted constant declaration.
           {:constant, [], [Macro.to_string(node)]}
 
+        # Inbound Ethereum/Tempo node JSON-RPC 2.0 Internal Error classification,
+        # not an MPP payment error emitted by this server.
+        {:@, _, [{:json_rpc_internal_error, _, [{:-, _, [32_603]}]}]} = node ->
+          assert path == "lib/mpp/methods/tempo/broadcast.ex"
+          {:constant, [], [Macro.to_string(node)]}
+
         {:-, _, [value]} = node when value in [32_042, 32_043, 32_602, 32_603] ->
           flunk("JSON-RPC payment code outside Mcp constants in #{path}: #{Macro.to_string(node)}")
 

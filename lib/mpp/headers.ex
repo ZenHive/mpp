@@ -324,12 +324,22 @@ defmodule MPP.Headers do
   # `Payment` followed by `=` is an auth-param of the scheme before it. Other
   # elements are skipped to their comma; an unterminated quoted parameter
   # value ends the scan of the value.
+  api(:payment_credentials, "Extract all `Payment <token>` credentials from a single HTTP header value.",
+    params: [value: [kind: :value, description: "Raw Authorization or Payment-Authorization header value"]],
+    returns: %{type: :list, description: "List of extracted Payment credential strings"}
+  )
+
   @doc false
   @spec payment_credentials(String.t()) :: [String.t()]
   def payment_credentials(value) when byte_size(value) <= @max_credential_value_len,
     do: payment_credentials(value, true, [])
 
   def payment_credentials(_value), do: []
+
+  api(:without_payment_credentials, "Strip `Payment` credentials from a header value, returning nil when none remain.",
+    params: [value: [kind: :value, description: "Raw Authorization or Payment-Authorization header value"]],
+    returns: %{type: :string, description: "Header value without Payment credentials, or nil if empty"}
+  )
 
   @doc false
   @spec without_payment_credentials(String.t()) :: String.t() | nil
@@ -452,6 +462,11 @@ defmodule MPP.Headers do
   def parse_credential(header) when is_binary(header) do
     parse_credential_with(header, &Credential.from_map/1)
   end
+
+  api(:parse_attached_credential, "Parse a caller-attached `Authorization: Payment` header value into a credential.",
+    params: [header: [kind: :value, description: "Raw Authorization header value string"]],
+    returns: %{type: :tagged_tuple, description: "`{:ok, credential}` on success, `{:error, reason}` on failure"}
+  )
 
   @doc false
   @spec parse_attached_credential(String.t()) :: {:ok, Credential.t()} | {:error, atom()}

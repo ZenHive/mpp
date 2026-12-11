@@ -129,13 +129,7 @@ defmodule MPP.Verifier do
       |> Map.put("realm", realm)
       |> Map.put("credential_source", credential.source)
 
-    grace_ms =
-      if method == Tempo and match?(%Charge{}, charge) and match?(%{"type" => "hash"}, credential.payload) do
-        CredentialGrace.window(runtime_config)
-      else
-        0
-      end
-
+    grace_ms = tempo_grace_ms(method, charge, credential.payload, runtime_config)
     charge_for_verify = merge_method_config(charge, runtime_config)
     start_time = Telemetry.verify_start(credential, charge, %{realm: realm})
 
@@ -146,11 +140,13 @@ defmodule MPP.Verifier do
       with {:ok, expiry} <- PaymentReplay.check_expiry(replay, tier1),
            :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque),
            :ok <- verify_digest(credential.challenge, digest, Keyword.get(opts, :request_body)),
-           :ok <- check_credential_type(credential, method, charge) do
-        with :ok <- before_payment.() do
-          PaymentReplay.settle(replay, expiry, fn -> verify_payment(method, credential.payload, charge_for_verify) end)
-        end
+           :ok <- check_credential_type(credential, method, charge),
+           :ok <- before_payment.() do
+        PaymentReplay.settle(replay, expiry, fn -> verify_payment(method, credential.payload, charge_for_verify) end)
       else
+        {:resource_unavailable, _reason} = unavailable ->
+          unavailable
+
         {:error, :invalid_challenge} ->
           {:error, Errors.new(:invalid_challenge, "Challenge verification failed")}
 
@@ -200,6 +196,10 @@ defmodule MPP.Verifier do
         {:resource_unavailable, reason}
     end
   end
+
+  defp tempo_grace_ms(Tempo, %Charge{}, %{"type" => "hash"}, runtime_config), do: CredentialGrace.window(runtime_config)
+
+  defp tempo_grace_ms(_method, _charge, _payload, _runtime_config), do: 0
 
   # A bodiless HTTP request can answer a digest-free challenge or one that
   # explicitly binds the empty bytes (mpp-rs `verified_body`).

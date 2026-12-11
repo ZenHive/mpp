@@ -1,7 +1,6 @@
 defmodule MPP.Methods.Tempo.AccessKeyTypeTest do
   use ExUnit.Case, async: true
 
-  alias MPP.Methods.Tempo
   alias MPP.Methods.Tempo.AccessKey
   alias MPP.Methods.Tempo.KeyAuthorization
   alias MPP.Methods.Tempo.Proof

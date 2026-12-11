@@ -15,6 +15,7 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
 
   # Only an HTTP payment handler supplies the method and full URL. The verifier
   # authenticates the challenge and body before a receipt is taken.
+  @doc false
   @spec prepare(map(), Credential.t(), Plug.Conn.t()) :: t() | nil
   def prepare(%{method: Tempo, charge: %Charge{}, method_config: config}, %Credential{} = credential, conn) do
     %{challenge: challenge, payload: payload} = credential
@@ -46,6 +47,7 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
 
   def prepare(_entry, _credential, _conn), do: nil
 
+  @doc false
   @spec check_expiry(t() | nil, :ok | {:error, atom()}) :: {:ok, :current | :expired} | {:error, atom()}
   def check_expiry(_replay, :ok), do: {:ok, :current}
 
@@ -56,18 +58,19 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
   def check_expiry(_replay, error), do: error
 
   @typep payment_result :: {:ok, Receipt.t()} | {:error, Errors.t()}
+  @doc false
   @spec settle(t() | nil, :current | :expired, (-> payment_result())) :: payment_result() | {:recovered, Receipt.t()}
   def settle(nil, :current, verify), do: verify.()
 
   def settle(replay, expiry, verify) do
-    case take(replay) do
-      {:ok, receipt} ->
+    case {take(replay), expiry} do
+      {{:ok, receipt}, _expiry} ->
         {:recovered, receipt}
 
-      :none when expiry == :expired ->
+      {:none, :expired} ->
         {:error, Errors.new(:payment_expired, "Challenge has expired")}
 
-      :none ->
+      {:none, :current} ->
         with {:ok, %Receipt{} = receipt} <- verify.() do
           save(replay, receipt)
           {:ok, receipt}
@@ -79,16 +82,15 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
   # on each read, including when the backend uses its own retention period.
   defp save(replay, receipt) do
     ttl_ms = DateTime.diff(replay.expires, DateTime.utc_now(), :millisecond)
+    if ttl_ms > 0, do: best_effort(fn -> put_receipt(replay, receipt, ttl_ms) end)
+  end
 
-    if ttl_ms > 0 do
-      best_effort(fn ->
-        store = store(replay)
-        # Backends with only check_and_mark/2 cannot extend their consumption
-        # marker. Keep both entries on that backend's ordinary TTL.
-        opts = if Store.update_capable?(store), do: [ttl_ms: ttl_ms], else: []
-        Store.put(store, replay.receipt_key, {replay.request, receipt}, opts)
-      end)
-    end
+  defp put_receipt(replay, receipt, ttl_ms) do
+    store = store(replay)
+    # Backends with only check_and_mark/2 cannot extend their consumption
+    # marker. Keep both entries on that backend's ordinary TTL.
+    opts = if Store.update_capable?(store), do: [ttl_ms: ttl_ms], else: []
+    Store.put(store, replay.receipt_key, {replay.request, receipt}, opts)
   end
 
   defp available?(replay) do
@@ -157,6 +159,7 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
   defp best_effort(fun) do
     fun.()
   rescue
+    # reach:disable-next-line bare_rescue
     _store_error -> :none
   catch
     :exit, _reason -> :none

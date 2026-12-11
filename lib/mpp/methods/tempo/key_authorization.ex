@@ -80,12 +80,12 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
   @doc "Decode a signed TIP-1165 authorization tuple and recover its root signer."
   @spec from_proof(term()) :: {:ok, t()} | {:error, String.t()}
   def from_proof([[chain, type, <<_::160>> = key | optional] = fields, signature] = tuple)
-      when is_list(optional) and length(optional) <= 6 and key != <<0::160>> do
+      when is_list(optional) and key != <<0::160>> do
     # ox/tempo KeyAuthorization.toTuple omits trailing absent fields and emits
     # an empty string for an absent slot followed by a present one.
-    [expiry, limits, scopes, witness, admin, account] = Enum.take(optional ++ List.duplicate(<<>>, 6), 6)
-
-    with true <- List.last(optional) != <<>> and admin == <<>>,
+    with true <- at_most?(optional, 6),
+         [expiry, limits, scopes, witness, admin, account] = Enum.take(optional ++ List.duplicate(<<>>, 6), 6),
+         true <- List.last(optional) != <<>> and admin == <<>>,
          true <- canonical_uint?(chain, @uint64_max) and canonical_uint?(expiry, @max_safe_integer),
          true <- type != <<0>>,
          {:ok, key_type} <- parse_key_type(type),
@@ -127,12 +127,14 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
   # up to 256 unique token limits and 128-bit amounts. Lifetime limits omit period.
   defp proof_limits(<<>>), do: {:ok, nil}
 
-  defp proof_limits(limits) when is_list(limits) and length(limits) <= 256 do
-    parsed = Enum.map(limits, &proof_limit/1)
-
-    if Enum.all?(parsed, &is_map/1) and Enum.uniq_by(parsed, & &1.token) == parsed,
-      do: {:ok, parsed},
-      else: @invalid_proof
+  defp proof_limits(limits) when is_list(limits) do
+    with true <- at_most?(limits, 256),
+         parsed = Enum.map(limits, &proof_limit/1),
+         true <- Enum.all?(parsed, &is_map/1) and Enum.uniq_by(parsed, & &1.token) == parsed do
+      {:ok, parsed}
+    else
+      _ -> @invalid_proof
+    end
   end
 
   defp proof_limits(_limits), do: @invalid_proof
@@ -155,8 +157,9 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
 
   defp proof_scopes(<<>>), do: {:ok, nil}
 
-  defp proof_scopes(scopes) when is_list(scopes) and length(scopes) <= 64 do
-    with {:ok, scopes} <- parse_scopes(scopes),
+  defp proof_scopes(scopes) when is_list(scopes) do
+    with true <- at_most?(scopes, 64),
+         {:ok, scopes} <- parse_scopes(scopes),
          true <- Enum.uniq_by(scopes, & &1.target) == scopes and Enum.all?(scopes, &registrable_scope?/1) do
       # TIP-1165 counts base gas, a new key slot, and the call-scope surcharge.
       rules = Enum.flat_map(scopes, & &1.rules)
@@ -171,7 +174,7 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
   defp proof_scopes(_scopes), do: @invalid_proof
 
   defp registrable_scope?(%{target: target, rules: rules}) do
-    target != @zero_address and length(rules) <= 64 and Enum.uniq_by(rules, & &1.selector) == rules and
+    target != @zero_address and at_most?(rules, 64) and Enum.uniq_by(rules, & &1.selector) == rules and
       Enum.all?(rules, &registrable_rule?(target, &1))
   end
 
@@ -179,10 +182,12 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
 
   defp registrable_rule?("0x20c000000000000000000000" <> _, %{selector: selector, recipients: recipients}) do
     selector in [@transfer_selector, <<0x09, 0x5E, 0xA7, 0xB3>>, @transfer_with_memo_selector] and
-      length(recipients) <= 64 and @zero_address not in recipients and Enum.uniq(recipients) == recipients
+      at_most?(recipients, 64) and @zero_address not in recipients and Enum.uniq(recipients) == recipients
   end
 
   defp registrable_rule?(_target, _rule), do: false
+
+  defp at_most?(list, max), do: Enum.count_until(list, max + 1) <= max
 
   @doc "Verify that a signed authorization is exactly scoped to a subscription request."
   @spec verify(t(), Subscription.t(), keyword()) :: :ok | {:error, String.t()}

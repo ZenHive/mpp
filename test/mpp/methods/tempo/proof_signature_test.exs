@@ -56,6 +56,47 @@ defmodule MPP.Methods.Tempo.ProofSignatureTest do
     end
 
     assert {:error, _} = ProofSignature.deserialize("0xzz")
+    assert {:error, _} = ProofSignature.deserialize("0x" <> String.duplicate("aa", 16_385))
+
+    # 65-byte secp256k1 with parity 0/1 and wallet magic suffix
+    private = :binary.copy(<<1>>, 32)
+    {:ok, secp_addr} = Secp256k1.get_address(private)
+    "0x" <> raw_hex = TempoAccessKey.sign_proof!(digest, private, secp_addr)
+    <<rs::binary-size(64), v>> = raw_sig = Base.decode16!(raw_hex, case: :mixed)
+    parity_sig = <<rs::binary, v - 27>>
+    assert {:ok, {:secp256k1, _}} = ProofSignature.deserialize(hex(parity_sig <> :binary.copy(<<0x77>>, 32)))
+
+    # >= 0xC0 prefix > 65 bytes without pre-authorized magic, and malformed RLP with magic
+    assert {:error, _} = ProofSignature.deserialize(hex(<<0xC5, 0::520>>))
+    pre_auth_magic = :binary.copy(<<0x11, 0x65>>, 16)
+
+    assert {:error, "invalid proof signature"} =
+             ProofSignature.deserialize(hex(<<0xF8, 0xFF, 0::512>> <> pre_auth_magic))
+
+    refute ProofSignature.owner_approval?(<<9, 0::64>>)
+    assert {:error, "invalid owner approval"} = ProofSignature.recover_owner_approval(<<9, 0::64>>, digest)
+
+    # AccountConfig malformed RLP, non-canonical version, and RPC commitment decoding
+    assert {:error, "invalid configurable account signature"} = AccountConfig.decode(<<0xF8, 0xFF>>)
+    {:ok, account_bin} = Onchain.Address.validate(@account)
+    bad_ver = ExRLP.encode([account_bin, [<<0::256>>, <<0, 1>>, <<1>>, [[account_bin, <<1>>]]], [raw_sig]])
+    assert {:error, "invalid configurable account signature"} = AccountConfig.decode(bad_ver)
+
+    for {rpc_result, expected} <- [
+          {"0x", {:ok, <<0::256>>}},
+          {"0x" <> String.duplicate("z", 64), {:error, :invalid_config_commitment}}
+        ] do
+      Req.Test.stub(__MODULE__, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        %{"id" => id} = Jason.decode!(body)
+        Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => id, "result" => rpc_result})
+      end)
+
+      assert AccountConfig.get_config_commitment(@account,
+               rpc_url: "https://tempo.test",
+               req_options: [plug: {Req.Test, __MODULE__}]
+             ) == expected
+    end
 
     for signature <- [
           <<1, 0::256, s::256, key::binary, flag>>,

@@ -194,6 +194,13 @@ defmodule MPP.Methods.TempoTest do
       assert CredentialGrace.before_deadline?(expiry, 500, DateTime.add(deadline, -1, :microsecond))
       refute CredentialGrace.before_deadline?(expiry, 500, deadline)
       refute CredentialGrace.before_deadline?(expiry, 0, expiry)
+      assert {:error, %Errors{type: type}} = CredentialGrace.presentation_expiry(%{"challenge_expires" => "not-a-date"})
+      assert type =~ "invalid-challenge"
+
+      assert {:error, %Errors{type: internal}} =
+               CredentialGrace.check_settlement(%{}, %{block_hash: nil}, DateTime.shift(DateTime.utc_now(), second: -5))
+
+      assert internal =~ "internal-payment-error"
     end
 
     test "Plug.init validates grace and marks only challenges issued with it enabled" do

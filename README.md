@@ -426,7 +426,11 @@ plug MPP.Plug,
   realm: "api.example.com",
   method: MPP.Methods.Stripe,
   amount: "1000",
-  currency: "usd"
+  currency: "usd",
+  method_config: %{
+    "stripe_secret_key" => "sk_test_...",
+    "network_id" => "profile_1Mqx..."
+  }
 ```
 
 Every key must be at least 32 bytes. Remove the old key once the challenges issued under it have expired (`:expires_in`, 300 seconds by default). The same option works for `MPP.Mcp`, `MPP.Transports.JsonRpc`, `MPP.Transports.WebSocket` and `MPP.Verifier`.
@@ -442,7 +446,11 @@ plug MPP.Plug,
   realm: "api.example.com",
   method: MPP.Methods.Stripe,
   amount: "1000",
-  currency: "usd"
+  currency: "usd",
+  method_config: %{
+    "stripe_secret_key" => "sk_test_...",
+    "network_id" => "profile_1Mqx..."
+  }
 ```
 
 `MPP.Plug` then answers a request that did not arrive over HTTPS with `400` and no challenge. The first `X-Forwarded-Proto` value decides when the header is present, so a TLS-terminating proxy must set it; without the header the request passes with an `https` scheme or a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
