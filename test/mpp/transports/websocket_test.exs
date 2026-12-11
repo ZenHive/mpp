@@ -452,7 +452,7 @@ defmodule MPP.Transports.WebSocketTest do
         session_store: store,
         method_config: %{
           "verify_open" => fn _payload, _opts ->
-            {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false}}
+            {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
           end,
           "verify_channel_state" => &SessionChainState.mirror/2,
           "payer" => @payer,
@@ -474,6 +474,9 @@ defmodule MPP.Transports.WebSocketTest do
           payer: @payer,
           recipient: @recipient,
           token: @token,
+          chain_id: 42_431,
+          escrow: @escrow,
+          opening_commitment: <<0::256>>,
           deposit: Keyword.get(opts, :deposit, 1_000),
           cumulative_amount: Keyword.get(opts, :cumulative, 100),
           spent: Keyword.get(opts, :spent, 0)
@@ -938,7 +941,8 @@ defmodule MPP.Transports.WebSocketTest do
           session_store: store,
           method_config: %{
             "verify_open" => fn _payload, _opts ->
-              {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false}}
+              {:ok,
+               %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
             end,
             "verify_channel_state" => &SessionChainState.mirror/2,
             "payer" => @payer,
@@ -971,7 +975,8 @@ defmodule MPP.Transports.WebSocketTest do
           session_store: store,
           method_config: %{
             "verify_open" => fn _payload, _opts ->
-              {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false}}
+              {:ok,
+               %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
             end,
             "verify_channel_state" => &SessionChainState.mirror/2,
             "payer" => @payer,

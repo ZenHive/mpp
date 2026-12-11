@@ -5151,6 +5151,13 @@ defmodule MPP.Methods.TempoTest do
     @proof_signature "0x53f5d64d9f995e841b4212639b2e17e508e96752e10316df3814a16443dcbdb626c082190a4c3ecc3148101eb443d15bd83b579380b1be735a9c99f0df36c9fe1b"
     @proof_challenge_id "kM9xPqWvT2nJrHsY4aDfEb"
 
+    # Wallet-bound proof vectors from viem 2.58.10 and ox 0.14.67, with two equally weighted owners.
+    @configured_account "0x80b1b32b846c9b26f477e20d9602eed850ba93ca"
+    @initial_proof "0x05f8f19480b1b32b846c9b26f477e20d9602eed850ba93caf852a000000000000000000000000000000000000000000000000000000000000000008002eed6942b5ad5c4795c026514f8317c7a215e218dccd6cf01d6947e5f4552091a69125d5dfcb7b8c2659029395bdf01f886b841d1fcb032fdeaec32d90777673c4f58b4ec5cad4c70ab50754478e702464848fe32443f232afe1e9889dce9e3a555279933a16cb322b2f84d86b7b70245207cf81bb8417c6cda7d8cad8bb119d3a5811eaf75c4ad384b06cf023921d92c4258d1b37f832c13eedc498cfc73e6017b83c62da4bb9525d1c2fe86d603a10ea14461bfb4ee1b"
+    @current_proof "0x05f8f19480b1b32b846c9b26f477e20d9602eed850ba93caf852a000000000000000000000000000000000000000000000000000000000000000000102eed6942b5ad5c4795c026514f8317c7a215e218dccd6cf01d6947e5f4552091a69125d5dfcb7b8c2659029395bdf01f886b841c3ed65fb25f8bfce22de4b0126a86867fd6ddcb5187c2af19a8d232924f9eae37fe91ded5cfd05fdbc90ae5af4c71ca1e41212a8c17949285485af8bf1485a9a1bb84118d0c0ec733706a6a33aaedaeaa82fb880cde0dc752ba94b515981c849e1add17b32b0d835dc0b7df0304b67efa5d395ef44c08a501b98ba468b262c248088521c"
+    @current_commitment "0x52e3e5e6ff5e6ff43082c2af58c2ea959e54f14f940d6e9f051ab69204ae763e"
+    @zero_commitment "0x" <> String.duplicate("00", 32)
+
     setup %{charge: charge} do
       zero_charge = %{
         charge
@@ -5163,6 +5170,7 @@ defmodule MPP.Methods.TempoTest do
             })
       }
 
+      stub_account_commitment!(@proof_account, %{"result" => @zero_commitment})
       {:ok, charge: zero_charge}
     end
 
@@ -5186,6 +5194,128 @@ defmodule MPP.Methods.TempoTest do
       payload = %{"type" => "proof", "signature" => @proof_signature}
 
       assert {:ok, %Receipt{reference: @proof_challenge_id}} = TempoTestHelpers.verify_nonced(payload, charge)
+    end
+
+    test "a primitive root proof requires a successful zero commitment read", %{charge: charge} do
+      for response <- [
+            %{"result" => @current_commitment},
+            %{"result" => "0x01"},
+            %{"error" => %{"code" => -32_000, "message" => "unavailable"}}
+          ] do
+        stub_account_commitment!(@proof_account, response)
+
+        assert {:error, %Errors{type: type}} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => @proof_signature}, charge)
+
+        assert type =~ "verification-failed"
+      end
+    end
+
+    test "a keychain proof requires a signer distinct from the source", %{charge: charge} do
+      signature = "0x03" <> strip_0x(@proof_account) <> strip_0x(@proof_signature)
+      Req.Test.stub(Tempo, fn _conn -> flunk("the source is ineligible as its own access key") end)
+
+      assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+               TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => signature}, charge)
+    end
+
+    test "configurable proofs bind the configuration version to the on-chain commitment", %{charge: charge} do
+      charge = put_in(charge.method_details["credential_source"], "did:pkh:eip155:42431:#{@configured_account}")
+
+      for {commitment, accepted, rejected} <- [
+            {@zero_commitment, @initial_proof, @current_proof},
+            {@current_commitment, @current_proof, @initial_proof}
+          ] do
+        stub_account_commitment!(@configured_account, %{"result" => commitment})
+
+        assert {:ok, %Receipt{reference: @proof_challenge_id}} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => accepted}, charge)
+
+        assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => rejected}, charge)
+      end
+    end
+
+    test "configurable proofs accept a quorum of P-256 and WebAuthn owners", %{charge: charge} do
+      account = "0x82802f7dbb44266f97606b342e0eccf374cac7ec"
+
+      # Both approvals were produced and independently verified with ox 0.14.67.
+      signature =
+        "0x05f9021d9482802f7dbb44266f97606b342e0eccf374cac7ecf852a0000000000000000000000000000000000000000000000000" <>
+          "00000000000000008002eed69407e1ed8ea0e9601e5546b0a03aed683df360140701d6948ab1fd42b3ee16f870ebef9686a0c5e8e8" <>
+          "04bf9f01f901b1b882010946f953e928356240a53346de0b2d88803f8cfe5f54ed851052a24037e8726135834ffba3ae7f53e788dc" <>
+          "766ad83f1ac58845f0f1305b2b6b27d203f486325c5ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c" <>
+          "8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d503201b9012a02a379a6f6eeafb9a55e378c118034e275" <>
+          "1e682fab9f2d30ab13d2125586ce194705000000007b2274797065223a22776562617574686e2e676574222c226368616c6c656e67" <>
+          "65223a227445317a67332d6876695666706a5451784a4a526668545769374b53726249345471505861777748325645222c226f7269" <>
+          "67696e223a2268747470733a2f2f6578616d706c652e636f6d222c2263726f73734f726967696e223a66616c73657d2857c98274e9" <>
+          "0ee823e7ce56b8d39f212ce7e06ce8d58231e35571e92fe9ba3a43895185cfb14f0cf2577f0949bbd4dceb4bb11fffe1633cfbfc90" <>
+          "4592ef6924e2534a3532d08fbba02dde659ee62bd0031fe2db785596ef509302446b030852e0f1575a4c633cc719dfee5fda862d76" <>
+          "4efc96c3f30ee0055c42c23f184ed8c6"
+
+      charge = put_in(charge.method_details["credential_source"], "did:pkh:eip155:42431:#{account}")
+      stub_account_commitment!(account, %{"result" => @zero_commitment})
+
+      assert {:ok, %Receipt{reference: @proof_challenge_id}} =
+               TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => signature}, charge)
+    end
+
+    test "a zero commitment requires the initial configuration to derive the source account", %{charge: charge} do
+      charge = put_in(charge.method_details["credential_source"], "did:pkh:eip155:42431:#{@configured_account}")
+      stub_account_commitment!(@configured_account, %{"result" => @zero_commitment})
+
+      <<5, body::binary>> = Base.decode16!(strip_0x(@initial_proof), case: :mixed)
+      [account, [_salt, version, threshold, owners], approvals] = ExRLP.decode(body)
+      config = [<<1::256>>, version, threshold, owners]
+      signature = "0x05" <> Base.encode16(ExRLP.encode([account, config, approvals]), case: :lower)
+
+      assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+               TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => signature}, charge)
+    end
+
+    test "configurable proofs bind the signer account and approvals to the challenge", %{charge: charge} do
+      payload = %{"type" => "proof", "signature" => @current_proof}
+      stub_account_commitment!(@proof_account, %{"result" => @current_commitment})
+
+      assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
+
+      charge = put_in(charge.method_details["credential_source"], "did:pkh:eip155:42431:#{@configured_account}")
+      charge = put_in(charge.method_details["challenge_id"], "another-challenge")
+      stub_account_commitment!(@configured_account, %{"result" => @current_commitment})
+
+      assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
+    end
+
+    test "keychain delegates use primitive approvals", %{charge: charge} do
+      for version <- ["03", "04"] do
+        signature = "0x" <> version <> strip_0x(@proof_account) <> strip_0x(@current_proof)
+
+        assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => signature}, charge)
+      end
+    end
+
+    test "configurable proofs require a canonical envelope and an ordered quorum", %{charge: charge} do
+      charge = put_in(charge.method_details["credential_source"], "did:pkh:eip155:42431:#{@configured_account}")
+      stub_account_commitment!(@configured_account, %{"result" => @current_commitment})
+
+      <<5, body::binary>> = Base.decode16!(strip_0x(@current_proof), case: :mixed)
+      [account, config, [first, second]] = ExRLP.decode(body)
+
+      for invalid <- [
+            body <> <<0>>,
+            body <> :binary.copy(<<0x77>>, 32),
+            ExRLP.encode([account, config, [first]]),
+            ExRLP.encode([account, config, [first, first]]),
+            ExRLP.encode([account, config, [second, first]])
+          ] do
+        signature = "0x05" <> Base.encode16(invalid, case: :lower)
+
+        assert {:error, %Errors{detail: "Proof signature does not match source"}} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => signature}, charge)
+      end
     end
 
     test "rejects a reused proof credential", %{charge: charge} do
@@ -5579,6 +5709,19 @@ defmodule MPP.Methods.TempoTest do
     r = sig.r |> Onchain.Hex.encode_bytes(32) |> Base.encode16(case: :lower)
     s = sig.s |> Onchain.Hex.encode_bytes(32) |> Base.encode16(case: :lower)
     "0x" <> r <> s <> Base.encode16(<<27 + recid>>, case: :lower)
+  end
+
+  defp stub_account_commitment!(account, response) do
+    calldata = "0x5bd93359" <> String.duplicate("00", 12) <> String.downcase(strip_0x(account))
+
+    Req.Test.stub(Tempo, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      assert %{"method" => "eth_call", "id" => id, "params" => [call, "pending"]} = Jason.decode!(body)
+      assert String.downcase(call["to"]) == "0xaacc000000000000000000000000000000000000"
+      assert String.downcase(call["data"] || call["input"]) == calldata
+
+      Req.Test.json(conn, Map.merge(%{"jsonrpc" => "2.0", "id" => id}, response))
+    end)
   end
 
   defp stub_active_access_key_metadata!(opts \\ []) do

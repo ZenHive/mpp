@@ -2362,7 +2362,8 @@ defmodule MPP.PlugTest do
           session_store: {ETSStore, [name: store_name]},
           method_config: %{
             "verify_open" => fn _payload, _opts ->
-              {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false}}
+              {:ok,
+               %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
             end,
             "verify_channel_state" => &MPP.Test.SessionChainState.mirror/2,
             "payer" => @session_payer,

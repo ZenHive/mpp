@@ -25,8 +25,14 @@ defmodule MPP.Session.Actions do
         finalized: boolean(),            # the channel is closed on-chain
         payer: String.t(),               # open only, optional
         authorized_signer: String.t(),   # open only, optional
+        opening_commitment: <<_::256>>,  # EVM open only, from the confirmed receipt
         tx_hash: String.t()              # optional; this action's receipt txHash
       }}
+
+  For an EVM open the verifier returns the opening commitment recorded for
+  the channel signer, or an explicit zero bytes32 when the confirmed receipt
+  records none. A distinct payer authorizing a cooperative close requires a
+  current commitment read through the configured `rpc_url`.
 
   A reported `tx_hash` is copied onto that action's receipt only. It is not
   stored on the channel, so a later voucher does not inherit it. `verify_top_up`
@@ -108,9 +114,8 @@ defmodule MPP.Session.Actions do
   A `close` must also carry `closeSignature`, an EIP-712
   `CloseAuthorization(bytes32 channelId,uint96 cumulativeAmount)` signature
   under the voucher domain, recovering to the channel payer or its stored
-  signer (see `MPP.Session.Voucher`). It is checked with the default signature
-  verification; a custom `:verify_signature` callback receives the close
-  payload and must check `close_signature` itself.
+  signer (see `MPP.Session.Voucher`). EVM close authorization is verified
+  independently of a custom voucher signature verifier.
   Before the callback runs, the channel is reserved as closing: it accepts no
   vouchers, spends, top-ups or competing closes. `{:error, %MPP.Errors{}}`
   must mean the close definitively did not settle; it releases the reservation
@@ -121,9 +126,11 @@ defmodule MPP.Session.Actions do
   `settle_close: :caller`.
   """
 
+  alias MPP.DID
   alias MPP.Errors
   alias MPP.Intents.Session
   alias MPP.Methods.Shared
+  alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.MachineToken
   alias MPP.Receipt
   alias MPP.Session.Channel
@@ -167,6 +174,7 @@ defmodule MPP.Session.Actions do
   defp handle_open(payload, opts) do
     with :ok <- ensure_channel_absent(payload, opts),
          :ok <- ensure_voucher_covers_request(payload, opts),
+         :ok <- verify_source(Keyword.get(opts, :payer) || (payload.descriptor && payload.descriptor.payer), opts),
          :ok <- precheck_local_open(payload, opts),
          {:ok, verified} <- verify_open(payload, opts),
          :ok <- ensure_open_within_escrow(payload, verified),
@@ -178,6 +186,7 @@ defmodule MPP.Session.Actions do
            ),
          {:ok, identity_opts} <- apply_verified_identity(opts, verified),
          {:ok, identity} <- require_open_identity(payload, identity_opts),
+         :ok <- verify_source(identity.payer, opts),
          :ok <- reverify_open_signature(payload, identity, opts) do
       update_channel(payload, put_tx_hash(opts, verified), fn
         :not_found ->
@@ -211,14 +220,66 @@ defmodule MPP.Session.Actions do
 
   defp fetch_live_channel(payload, opts), do: fetch_live_channel_id(payload.channel_id, opts)
 
-  defp fetch_live_channel_id(channel_id, opts) do
+  defp fetch_live_channel_id(channel_id, opts, allow_close_requested \\ false) do
     case Store.get(store(opts), channel_id) do
-      {:ok, %Channel{status: :closed}} -> {:error, Errors.new(:channel_closed, "channel is closed")}
-      {:ok, %Channel{closing: true}} -> {:error, store_error(:channel_closing)}
-      {:ok, %Channel{close_requested: true}} -> {:error, store_error(:channel_close_requested)}
-      {:ok, %Channel{} = channel} -> {:ok, channel}
-      :not_found -> {:error, Errors.new(:channel_not_found, "channel not found")}
-      {:error, reason} -> {:error, store_error(reason)}
+      {:ok, %Channel{status: :closed}} ->
+        {:error, Errors.new(:channel_closed, "channel is closed")}
+
+      {:ok, %Channel{closing: true}} ->
+        {:error, store_error(:channel_closing)}
+
+      {:ok, %Channel{close_requested: true}} when not allow_close_requested ->
+        {:error, store_error(:channel_close_requested)}
+
+      {:ok, %Channel{} = channel} ->
+        bound_channel(channel, opts)
+
+      :not_found ->
+        {:error, Errors.new(:channel_not_found, "channel not found")}
+
+      {:error, reason} ->
+        {:error, store_error(reason)}
+    end
+  end
+
+  defp bound_channel(channel, opts) do
+    with :ok <- verify_binding(channel, opts), do: {:ok, channel}
+  end
+
+  defp verify_binding(channel, opts) do
+    chain = Keyword.get(opts, :chain_id)
+    escrow = Keyword.get(opts, :escrow_contract)
+
+    cond do
+      channel.chain_id != chain ->
+        {:error, Errors.new(:credential_mismatch, "session chain does not match channel")}
+
+      channel.token == "XRP" and is_nil(channel.escrow) and is_nil(escrow) and is_nil(chain) and
+          opts[:method_name] == "xrpl" ->
+        :ok
+
+      not Address.equal?(channel.escrow, escrow) or is_nil(chain) ->
+        {:error, Errors.new(:credential_mismatch, "session escrow does not match channel")}
+
+      true ->
+        verify_source(channel.payer, opts)
+    end
+  end
+
+  defp verify_source(payer, opts) do
+    case Keyword.get(opts, :credential_source) do
+      nil ->
+        :ok
+
+      source ->
+        chain_id = Keyword.get(opts, :chain_id)
+
+        with {:ok, %{chain_id: ^chain_id, address: address}} <- DID.parse_evm_did(source),
+             true <- is_nil(payer) or Address.equal?(payer, address) do
+          :ok
+        else
+          _ -> {:error, Errors.new(:credential_mismatch, "credential source does not match channel payer and chain")}
+        end
     end
   end
 
@@ -336,7 +397,9 @@ defmodule MPP.Session.Actions do
   defp handle_close(payload, opts) do
     case Keyword.get(opts, :settle_close) do
       :caller ->
-        with_channel_signer(payload, opts, &close_channel/3)
+        with {:ok, closed} <- update_authorized_close(payload, opts, &close_channel/3) do
+          {:ok, receipt(closed, Keyword.put(opts, :action, :close))}
+        end
 
       fun when is_function(fun, 3) ->
         settle_and_close(payload, fun, opts)
@@ -354,7 +417,7 @@ defmodule MPP.Session.Actions do
   # voucher, spend, top-up or competing close can move it while the escrow
   # close is in flight (mpp-rs `mark_pending_close`, mppx CredentialVerification).
   defp settle_and_close(payload, settle, opts) do
-    with {:ok, reserved} <- reserve_close(payload, opts),
+    with {:ok, reserved} <- update_authorized_close(payload, opts, &reserve_close/3),
          {:ok, closing} <- reserved |> Channel.clear_closing() |> close_channel(payload, opts),
          {:ok, tx_hash} <- settle_reserved(payload, settle.(payload, closing, opts), opts) do
       finalize_close(payload, tx_hash, opts)
@@ -365,20 +428,34 @@ defmodule MPP.Session.Actions do
     end
   end
 
-  defp reserve_close(payload, opts) do
-    store_update(payload, opts, fn
-      :not_found ->
-        {:error, Errors.new(:channel_not_found, "channel not found")}
+  defp update_authorized_close(payload, opts, apply_close) do
+    with {:ok, channel} <- fetch_live_channel_id(payload.channel_id, opts, true),
+         :ok <- verify_channel_signer(channel, payload, opts),
+         :ok <- verify_close_authorization(channel, payload, channel_signer(channel, opts), opts) do
+      store_update(payload, opts, fn
+        %Channel{status: :closed} ->
+          {:error, Errors.new(:channel_closed, "channel is closed")}
 
-      %Channel{status: :closed} ->
-        {:error, Errors.new(:channel_closed, "channel is closed")}
+        %Channel{} = current ->
+          if close_authorities(current) == close_authorities(channel) do
+            apply_close.(current, payload, opts)
+          else
+            {:error, Errors.new(:credential_mismatch, "channel authorities changed")}
+          end
 
-      %Channel{} = channel ->
-        with :ok <- verify_channel_signer(channel, payload, opts),
-             {:ok, _closed} <- channel |> Channel.clear_closing() |> close_channel(payload, opts) do
-          Channel.mark_closing(channel)
-        end
-    end)
+        :not_found ->
+          {:error, Errors.new(:channel_not_found, "channel not found")}
+      end)
+    end
+  end
+
+  defp close_authorities(channel),
+    do: {channel.payer, channel.authorized_signer, channel.opening_commitment, channel.chain_id, channel.escrow}
+
+  defp reserve_close(channel, payload, opts) do
+    with {:ok, _closed} <- channel |> Channel.clear_closing() |> close_channel(payload, opts) do
+      Channel.mark_closing(channel)
+    end
   end
 
   # Only a definitive `{:error, %MPP.Errors{}}` releases the reservation. Any
@@ -450,49 +527,43 @@ defmodule MPP.Session.Actions do
     signer = channel_signer(channel, opts)
 
     with :ok <- ensure_same_descriptor(payload, signer, opts),
-         :ok <- maybe_verify_signature(payload, signer, opts) do
-      maybe_verify_close_authorization(channel, payload, signer, opts)
+         :ok <- allow_voucher_signature(channel) do
+      maybe_verify_signature(payload, signer, Keyword.put(opts, :opening_commitment, channel.opening_commitment))
     end
   end
 
-  # A close needs its own `CloseAuthorization` signature from the payer or the
-  # channel signer; the voucher signature alone never authorizes a close
-  # (mppx `CredentialVerification.ts`, mpp-rs `session_method/close.rs`).
-  # A custom `:verify_signature` callback receives the close payload, including
-  # `close_signature`, and is responsible for checking it.
-  defp maybe_verify_close_authorization(channel, %Payload{action: :close} = payload, signer, opts) do
-    case Keyword.get(opts, :verify_signature, :default) do
-      :default -> verify_close_authorization(channel, payload, signer, opts)
-      _custom_or_already_verified -> :ok
-    end
-  end
-
-  defp maybe_verify_close_authorization(_channel, _payload, _signer, _opts), do: :ok
+  defp verify_close_authorization(%Channel{token: "XRP", escrow: nil}, _payload, _signer, _opts), do: :ok
 
   defp verify_close_authorization(_channel, %Payload{close_signature: nil}, _signer, _opts),
     do: {:error, Errors.new(:invalid_signature, "close requires a close authorization signature (closeSignature)")}
 
-  defp verify_close_authorization(%Channel{payer: payer}, %Payload{} = payload, signer, opts) do
-    signers = Enum.uniq(Enum.filter([payer, signer], &is_binary/1))
-
+  defp verify_close_authorization(channel, %Payload{} = payload, signer, opts) do
     with {:ok, authorization} <-
            Voucher.new(
              channel_id: payload.channel_id,
              cumulative_amount: payload.cumulative_amount,
              signature: payload.close_signature
            ),
-         :ok <-
-           Voucher.verify_close_authorization(
-             authorization,
-             Keyword.get(opts, :escrow_contract),
-             Keyword.get(opts, :chain_id),
-             signers
-           ) do
-      :ok
+         {:ok, recovered} <- Voucher.recover_close_authorizer(authorization, channel.escrow, channel.chain_id) do
+      cond do
+        Address.equal?(recovered, signer) -> allow_voucher_signature(channel)
+        Address.equal?(recovered, channel.payer) -> verify_payer_commitment(channel.payer, opts)
+        true -> invalid_close_signature()
+      end
     else
-      {:error, _reason} -> {:error, Errors.new(:invalid_signature, "invalid close authorization signature")}
+      {:error, _reason} -> invalid_close_signature()
     end
   end
+
+  defp verify_payer_commitment(payer, opts) do
+    case AccountConfig.get_config_commitment(payer, Keyword.put(opts, :block, "latest")) do
+      {:ok, <<0::256>>} -> :ok
+      {:ok, _configured} -> invalid_close_signature()
+      {:error, _reason} -> {:error, Errors.new(:verification_failed, "could not verify payer account commitment")}
+    end
+  end
+
+  defp invalid_close_signature, do: {:error, Errors.new(:invalid_signature, "invalid close authorization signature")}
 
   defp channel_signer(%Channel{authorized_signer: signer, payer: payer}, _opts) when is_binary(signer),
     do: resolve_signer(signer, payer)
@@ -517,6 +588,9 @@ defmodule MPP.Session.Actions do
     with {:ok, channel} <-
            Channel.new(
              channel_id: payload.channel_id,
+             chain_id: Keyword.get(opts, :chain_id),
+             escrow: Keyword.get(opts, :escrow_contract),
+             opening_commitment: Map.get(verified, :opening_commitment),
              payer: identity.payer,
              recipient: identity.recipient,
              token: identity.token,
@@ -527,10 +601,21 @@ defmodule MPP.Session.Actions do
              cumulative_amount: payload.cumulative_amount,
              proof: settlement_proof(payload, opts)
            ),
+         :ok <- verify_binding(channel, opts),
+         :ok <- allow_voucher_signature(channel),
          {:ok, channel} <- Channel.activate(channel) do
       maybe_spend(channel, request_amount(opts))
     end
   end
+
+  defp allow_voucher_signature(%Channel{token: "XRP", escrow: nil}), do: :ok
+  defp allow_voucher_signature(%Channel{opening_commitment: <<0::256>>}), do: :ok
+
+  defp allow_voucher_signature(%Channel{opening_commitment: nil}),
+    do: {:error, Errors.new(:verification_failed, "channel opening commitment is required")}
+
+  defp allow_voucher_signature(_channel),
+    do: {:error, Errors.new(:invalid_signature, "opening commitment does not authorize a primitive voucher signature")}
 
   defp accept_voucher(channel, payload, opts) do
     delta = payload.cumulative_amount - channel.cumulative_amount
@@ -609,7 +694,19 @@ defmodule MPP.Session.Actions do
   defp store_update(%Payload{} = payload, opts, fun), do: store_update_id(payload.channel_id, opts, fun)
 
   defp store_update_id(channel_id, opts, fun) do
-    case Store.update(store(opts), channel_id, &normalize_update(fun.(&1))) do
+    update = fn
+      %Channel{} = channel ->
+        if opts[:action] == :open do
+          normalize_update(fun.(channel))
+        else
+          with :ok <- verify_binding(channel, opts), do: normalize_update(fun.(channel))
+        end
+
+      :not_found ->
+        normalize_update(fun.(:not_found))
+    end
+
+    case Store.update(store(opts), channel_id, update) do
       {:ok, channel} -> {:ok, channel}
       {:error, reason} -> {:error, reason |> store_error() |> put_funding_link(reason, channel_id, opts)}
     end
@@ -1025,6 +1122,9 @@ defmodule MPP.Session.Actions do
 
     [
       store: Map.get(details, "session_store"),
+      credential_source: Map.get(details, "credential_source"),
+      rpc_url: Map.get(details, "rpc_url"),
+      req_options: Map.get(details, "req_options") || [],
       payer: Map.get(details, "payer"),
       recipient: Map.get(details, "recipient", session.recipient),
       token: Map.get(details, "token", session.currency),

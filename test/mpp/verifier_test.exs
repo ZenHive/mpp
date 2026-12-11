@@ -328,7 +328,8 @@ defmodule MPP.VerifierTest do
           method_config: %{
             "session_store" => {ETSStore, [name: store_name]},
             "verify_open" => fn _payload, _opts ->
-              {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false}}
+              {:ok,
+               %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
             end,
             "verify_channel_state" => &MPP.Test.SessionChainState.mirror/2,
             "payer" => "0x1111111111111111111111111111111111111111",
@@ -339,7 +340,12 @@ defmodule MPP.VerifierTest do
           }
         )
 
-      assert {:ok, %Receipt{} = receipt} = Verifier.verify(credential, opts)
+      other_source = "did:pkh:eip155:42431:" <> SessionSigning.signer_address()
+      assert {:error, %Errors{detail: detail}} = Verifier.verify(%{credential | source: other_source}, opts)
+      assert detail =~ "source"
+
+      payer_source = "did:pkh:eip155:42431:" <> opts[:method_config]["payer"]
+      assert {:ok, %Receipt{} = receipt} = Verifier.verify(%{credential | source: payer_source}, opts)
       assert receipt.extensions["action"] == "open"
     end
   end

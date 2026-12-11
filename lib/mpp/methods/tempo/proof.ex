@@ -10,6 +10,8 @@ defmodule MPP.Methods.Tempo.Proof do
   use Onchain.Hex
 
   alias MPP.Hex
+  alias MPP.Methods.Tempo.AccessKey
+  alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.ProofSignature
   alias MPP.Methods.Tempo.SignatureEnvelope
   alias Onchain.Hash
@@ -74,6 +76,50 @@ defmodule MPP.Methods.Tempo.Proof do
     end
   end
 
+  @doc false
+  @spec verify_credential(params(), String.t(), keyword()) :: :ok | {:error, term()}
+  def verify_credential(%{account: account} = params, signature_hex, rpc_opts) do
+    with {:ok, envelope} <- ProofSignature.deserialize(signature_hex) do
+      verify_authority(envelope, hash(params), account, rpc_opts)
+    end
+  end
+
+  defp verify_authority({:configurable, config}, digest, account, rpc_opts) do
+    with true <- AccountConfig.verify_approvals(config, digest, account),
+         {:ok, stored} <- AccountConfig.get_config_commitment(account, rpc_opts),
+         true <- AccountConfig.matches_commitment?(config, stored) do
+      :ok
+    else
+      false -> {:error, "Proof signature does not match source"}
+      error -> error
+    end
+  end
+
+  defp verify_authority(envelope, digest, account, rpc_opts) do
+    with {:ok, signer} <- recover_authorized_signer(envelope, digest, account) do
+      if Onchain.Address.equal?(signer, account) do
+        verify_root(envelope, account, rpc_opts)
+      else
+        key_type = ProofSignature.key_type(envelope)
+
+        case AccessKey.fetch_active(account, signer, rpc_opts) do
+          {:ok, ^key_type} -> :ok
+          _ -> {:error, "Proof signature does not match source"}
+        end
+      end
+    end
+  end
+
+  defp verify_root({:keychain, _, _, _}, _account, _opts), do: {:error, "Proof signature does not match source"}
+
+  defp verify_root(_primitive, account, opts) do
+    case AccountConfig.get_config_commitment(account, opts) do
+      {:ok, <<0::256>>} -> :ok
+      {:ok, _} -> {:error, "Proof signature does not match source"}
+      error -> error
+    end
+  end
+
   @doc """
   Recover the authorized access-key signer when direct wallet verification fails.
 
@@ -129,6 +175,8 @@ defmodule MPP.Methods.Tempo.Proof do
   defp recover_authorized_signer({:p256, _} = envelope, digest, _source_address) do
     ProofSignature.extract_address(envelope, digest)
   end
+
+  defp recover_authorized_signer({:configurable, _}, _digest, _account), do: {:error, "proof signature recovery failed"}
 
   defp keychain_payload(digest, source_address, :v2) do
     addr = decode_address!(source_address)

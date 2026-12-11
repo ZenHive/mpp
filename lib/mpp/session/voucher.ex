@@ -93,13 +93,20 @@ defmodule MPP.Session.Voucher do
   @spec verify_close_authorization(t(), String.t(), non_neg_integer(), [String.t()]) :: :ok | {:error, term()}
   def verify_close_authorization(%__MODULE__{} = authorization, escrow_contract, chain_id, expected_signers)
       when is_list(expected_signers) do
-    with {:ok, digest} <- close_authorization_hash(authorization, escrow_contract, chain_id),
-         {:ok, _signature_hex, signature} <- decode_signature(authorization.signature),
-         {:ok, expected} <- validate_expected_signers(expected_signers),
-         {:ok, recovered} <- recover_address(digest, signature) do
+    with {:ok, recovered} <- recover_close_authorizer(authorization, escrow_contract, chain_id),
+         {:ok, expected} <- validate_expected_signers(expected_signers) do
       if recovered in expected,
         do: :ok,
         else: {:error, :signature_mismatch}
+    end
+  end
+
+  @doc "Recover the signer of the cooperative close authorization."
+  @spec recover_close_authorizer(t(), String.t(), non_neg_integer()) :: {:ok, <<_::160>>} | {:error, term()}
+  def recover_close_authorizer(%__MODULE__{} = authorization, escrow_contract, chain_id) do
+    with {:ok, digest} <- close_authorization_hash(authorization, escrow_contract, chain_id),
+         {:ok, _signature_hex, signature} <- decode_signature(authorization.signature) do
+      recover_address(digest, signature)
     end
   end
 

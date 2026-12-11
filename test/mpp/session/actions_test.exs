@@ -153,6 +153,139 @@ defmodule MPP.Session.ActionsTest do
     end
   end
 
+  describe "session binding" do
+    test "all actions bind a supplied credential source to the channel payer and chain", %{opts: opts, store: store} do
+      details = %{
+        "session_store" => store,
+        "verify_open" => funded(1_000),
+        "verify_channel_state" => &SessionChainState.mirror/2,
+        "verify_top_up" => fn _, _, _ -> flunk("unexpected topUp") end,
+        "settle_close" => fn _, _, _ -> flunk("unexpected settlement") end,
+        "payer" => @payer,
+        "authorizedSigner" => @signer,
+        "escrowContract" => @tip1034_escrow,
+        "chainId" => 42_431
+      }
+
+      {:ok, session} = Session.new(amount: "10", currency: @token, recipient: @recipient, method_details: details)
+
+      verify = fn payload, source ->
+        Actions.verify(payload, %{session | method_details: Map.put(details, "credential_source", source)})
+      end
+
+      for source <- [MPP.DID.evm_did(@signer, 42_431), MPP.DID.evm_did(@payer, 4217), "invalid"] do
+        assert {:error, %Errors{detail: "credential source does not match channel payer and chain"}} =
+                 verify.(open_payload(50), source)
+
+        assert :not_found = Store.get(store, @channel_id)
+      end
+
+      assert {:ok, _} = verify.(open_payload(50), MPP.DID.evm_did(@payer, 42_431))
+
+      assert {:ok, %Channel{chain_id: 42_431, escrow: @tip1034_escrow, opening_commitment: <<0::256>>} = channel} =
+               Store.get(store, @channel_id)
+
+      for payload <- [voucher_payload(80), top_up_payload(50), close_payload(50)],
+          source <- [MPP.DID.evm_did(@signer, 42_431), MPP.DID.evm_did(@payer, 4217), "invalid"] do
+        assert {:error, %Errors{detail: "credential source does not match channel payer and chain"}} =
+                 verify.(payload, source)
+
+        assert {:ok, ^channel} = Store.get(store, @channel_id)
+      end
+
+      assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
+    end
+
+    test "open checks the source against the payer confirmed by the funding verifier", %{opts: opts, store: store} do
+      opts =
+        opts
+        |> Keyword.delete(:payer)
+        |> Keyword.put(:verify_open, fn _, _ -> {:ok, state(%{deposit: 1_000, payer: @payer})} end)
+        |> Keyword.put(:credential_source, MPP.DID.evm_did(@signer, 42_431))
+
+      assert {:error, %Errors{detail: "credential source does not match channel payer and chain"}} =
+               Actions.dispatch(open_payload(50), opts)
+
+      assert :not_found = Store.get(store, @channel_id)
+    end
+
+    test "voucher, topUp and close require the stored chain and escrow", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      assert {:ok, channel} = Store.get(store, @channel_id)
+
+      opts =
+        Keyword.merge(opts,
+          verify_channel_state: fn _, _ -> flunk("unexpected channel read") end,
+          verify_top_up: fn _, _, _ -> flunk("unexpected topUp") end,
+          settle_close: fn _, _, _ -> flunk("unexpected settlement") end
+        )
+
+      for payload <- [voucher_payload(80), top_up_payload(50), close_payload(50)],
+          {key, value, detail} <- [
+            {:chain_id, 4217, "session chain does not match channel"},
+            {:escrow_contract, @recipient, "session escrow does not match channel"}
+          ] do
+        assert {:error, %Errors{detail: ^detail}} = Actions.dispatch(payload, Keyword.put(opts, key, value))
+        assert {:ok, ^channel} = Store.get(store, @channel_id)
+      end
+    end
+  end
+
+  describe "session account commitments" do
+    test "the open voucher requires a confirmed zero opening commitment", %{opts: opts, store: store} do
+      for {commitment, detail} <- [
+            {nil, "channel opening commitment is required"},
+            {Onchain.Hex.encode(<<1::256>>), "opening commitment does not authorize a primitive voucher signature"}
+          ] do
+        verify = fn _, _ -> {:ok, state(%{deposit: 1_000, opening_commitment: commitment})} end
+
+        assert {:error, %Errors{detail: ^detail}} =
+                 Actions.dispatch(open_payload(50), Keyword.put(opts, :verify_open, verify))
+
+        assert :not_found = Store.get(store, @channel_id)
+      end
+    end
+
+    test "primitive vouchers and signer closes use the opening commitment", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+
+      {:ok, channel} =
+        Store.update(store, @channel_id, fn stored -> {:ok, %{stored | opening_commitment: <<1::256>>}} end)
+
+      for payload <- [voucher_payload(80), close_payload(50)],
+          verify <- [:default, :already_verified] do
+        assert {:error, %Errors{detail: "opening commitment does not authorize a primitive voucher signature"}} =
+                 Actions.dispatch(payload, Keyword.put(opts, :verify_signature, verify))
+
+        assert {:ok, ^channel} = Store.get(store, @channel_id)
+      end
+    end
+
+    test "a distinct payer close requires a successful zero latest commitment read", %{opts: opts, store: store} do
+      payer = SessionSigning.other_signer_address()
+      opts = Keyword.put(opts, :payer, payer)
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      assert {:ok, channel} = Store.get(store, @channel_id)
+
+      payload = %{
+        close_payload(50)
+        | "closeSignature" => SessionSigning.sign_close_authorization_as_other(@channel_id, 50, @tip1034_escrow, 42_431)
+      }
+
+      for {configured, detail} <- [
+            {opts, "could not verify payer account commitment"},
+            {payer_commitment_rpc(opts, payer, :error), "could not verify payer account commitment"}
+          ] do
+        assert {:error, %Errors{detail: ^detail}} = Actions.dispatch(payload, configured)
+        assert {:ok, ^channel} = Store.get(store, @channel_id)
+      end
+
+      configured = payer_commitment_rpc(opts, payer, {:ok, <<1::256>>})
+      assert {:error, %Errors{detail: "invalid close authorization signature"}} = Actions.dispatch(payload, configured)
+      assert {:ok, ^channel} = Store.get(store, @channel_id)
+    end
+  end
+
   describe "open" do
     test "rejects a second open of the same channel", %{opts: opts} do
       assert {:ok, _receipt} = Actions.dispatch(open_payload(50), opts)
@@ -425,7 +558,12 @@ defmodule MPP.Session.ActionsTest do
             amount: "1",
             currency: @token,
             recipient: @recipient,
-            method_details: %{"session_store" => store, "verify_channel_state" => verifier}
+            method_details: %{
+              "session_store" => store,
+              "verify_channel_state" => verifier,
+              "chainId" => 42_431,
+              "escrowContract" => @tip1034_escrow
+            }
           )
 
         session
@@ -648,8 +786,9 @@ defmodule MPP.Session.ActionsTest do
       assert {:ok, %Channel{status: :closed}} = Store.get(store, @channel_id)
     end
 
-    test "accepts a close authorization from the channel payer", %{opts: opts, store: store} do
-      opts = Keyword.put(opts, :payer, SessionSigning.other_signer_address())
+    test "accepts a close authorization from the channel payer with a zero latest commitment", %{opts: opts, store: store} do
+      payer = SessionSigning.other_signer_address()
+      opts = opts |> Keyword.put(:payer, payer) |> payer_commitment_rpc(payer, {:ok, <<0::256>>})
       assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
 
       payload =
@@ -1118,6 +1257,9 @@ defmodule MPP.Session.ActionsTest do
           payer: @payer,
           recipient: @recipient,
           token: @token,
+          chain_id: 42_431,
+          escrow: @tip1034_escrow,
+          opening_commitment: <<0::256>>,
           deposit: 1_000
         )
 
@@ -1708,7 +1850,8 @@ defmodule MPP.Session.ActionsTest do
 
   defp funded(deposit), do: fn _payload, _opts -> {:ok, state(%{deposit: deposit})} end
 
-  defp state(fields), do: Map.merge(%{settled: 0, close_requested: false, finalized: false}, fields)
+  defp state(fields),
+    do: Map.merge(%{settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}, fields)
 
   defp bound_descriptor(signer, overrides \\ %{}) do
     descriptor =
@@ -1779,6 +1922,28 @@ defmodule MPP.Session.ActionsTest do
 
   defp sign(channel_id, amount) do
     SessionSigning.sign_voucher(channel_id, amount, @tip1034_escrow, 42_431)
+  end
+
+  defp payer_commitment_rpc(opts, payer, response) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      %{"id" => id, "method" => "eth_call", "params" => [%{"data" => data}, "latest"]} = Jason.decode!(body)
+      assert String.ends_with?(data, payer |> String.slice(2..-1//1) |> String.downcase())
+
+      case response do
+        {:ok, commitment} ->
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => id, "result" => Onchain.Hex.encode(commitment)})
+
+        :error ->
+          Req.Test.json(conn, %{
+            "jsonrpc" => "2.0",
+            "id" => id,
+            "error" => %{"code" => -32_000, "message" => "unavailable"}
+          })
+      end
+    end)
+
+    Keyword.merge(opts, rpc_url: "https://rpc.example", req_options: [plug: {Req.Test, __MODULE__}])
   end
 
   defp base_opts(store) do

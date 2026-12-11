@@ -943,33 +943,29 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  defp verify_proof_signature(parsed, config, signature) do
-    verify_proof_signature(parsed, config, signature, "Proof signature does not match source")
-  end
-
-  defp verify_proof_signature(%{address: address, chain_id: chain_id}, config, signature, mismatch_detail) do
-    challenge_id = config["challenge_id"]
-    realm = config["realm"]
-
-    if is_binary(challenge_id) and is_binary(realm) do
-      proof_params = %{
-        account: address,
-        chain_id: chain_id,
-        challenge_id: challenge_id,
-        realm: realm
-      }
-
-      case Proof.verify_signature(proof_params, signature, address) do
-        :ok ->
-          :ok
-
-        {:error, _} ->
-          verify_proof_access_key_authorization(proof_params, config, signature, address, mismatch_detail)
-      end
+  defp verify_proof_signature(%{address: address, chain_id: chain_id}, config, signature) do
+    with {:ok, params} <- proof_params(address, chain_id, config),
+         {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "Tempo"),
+         opts = Keyword.put(rpc_options(config), :rpc_url, rpc_url),
+         :ok <- Proof.verify_credential(params, signature, opts) do
+      :ok
     else
-      {:error, Errors.new(:verification_failed, "Proof verification missing challenge binding")}
+      {:error, %Errors{}} = error ->
+        error
+
+      {:error, "unsupported proof signature type: WebAuthn" = detail} ->
+        {:error, Errors.new(:verification_failed, detail)}
+
+      _ ->
+        {:error, Errors.new(:verification_failed, "Proof signature does not match source")}
     end
   end
+
+  defp proof_params(account, chain_id, %{"challenge_id" => id, "realm" => realm}) when is_binary(id) and is_binary(realm),
+    do: {:ok, %{account: account, chain_id: chain_id, challenge_id: id, realm: realm}}
+
+  defp proof_params(_account, _chain_id, _config),
+    do: {:error, Errors.new(:verification_failed, "Proof verification missing challenge binding")}
 
   defp verify_proof_access_key_authorization(proof_params, config, signature, source_address, mismatch_detail) do
     with {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "Tempo"),
@@ -1106,12 +1102,21 @@ defmodule MPP.Methods.Tempo do
   end
 
   defp verify_presenter_signature(account, chain_id, config, signature) do
-    verify_proof_signature(
-      %{address: account, chain_id: chain_id},
-      config,
-      signature,
-      "Presenter signature does not match the transfer sender"
-    )
+    with {:ok, params} <- proof_params(account, chain_id, config) do
+      case Proof.verify_signature(params, signature, account) do
+        :ok ->
+          :ok
+
+        {:error, _} ->
+          verify_proof_access_key_authorization(
+            params,
+            config,
+            signature,
+            account,
+            "Presenter signature does not match the transfer sender"
+          )
+      end
+    end
   end
 
   defp recover_transaction_sender(tx) do

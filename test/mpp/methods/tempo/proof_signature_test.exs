@@ -1,6 +1,7 @@
 defmodule MPP.Methods.Tempo.ProofSignatureTest do
   use ExUnit.Case, async: true
 
+  alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.Proof
   alias MPP.Methods.Tempo.ProofSignature
   alias Onchain.Hash
@@ -76,13 +77,66 @@ defmodule MPP.Methods.Tempo.ProofSignatureTest do
     end
   end
 
+  test "weighted owner approvals must be necessary to reach the threshold" do
+    {:ok, account} = Onchain.Address.validate(@account)
+    digest = Proof.hash(@params)
+    owner_digest = Hash.keccak(<<"tempo:configurable-account:signature", digest::binary, account::binary, 1::64>>)
+
+    [{first, light}, {second, heavy}] =
+      Enum.sort(
+        for _ <- 1..2 do
+          {approval, address} = sign(owner_digest, 0)
+          {:ok, owner} = Onchain.Address.validate(address)
+          {owner, approval}
+        end
+      )
+
+    owners = [[first, 1], [second, 2]]
+
+    for {threshold, approvals, expected} <- [
+          {3, [light, heavy], true},
+          {3, [heavy], false},
+          {2, [heavy], true},
+          {2, [light, heavy], false}
+        ] do
+      fields = [account, [<<0::256>>, 1, threshold, owners], approvals]
+      assert {:ok, config} = AccountConfig.decode(ExRLP.encode(fields))
+      assert AccountConfig.verify_approvals(config, digest, account) == expected
+    end
+  end
+
+  test "WebAuthn owner approvals bind the assertion type, challenge, and authenticator flags" do
+    digest = Proof.hash(@params)
+    challenge = Base.url_encode64(digest, padding: false)
+    fields = %{"challenge" => challenge, "type" => "webauthn.get"}
+    json = Jason.encode!(fields)
+
+    {valid, address} = webauthn_approval(0x05, json)
+    assert {:ok, ^address} = ProofSignature.recover_owner_approval(valid, digest)
+
+    for {flags, client_data} <- [
+          {0, json},
+          {0x41, json},
+          {0x81, json},
+          {0x11, json},
+          {0x05, Jason.encode!(%{fields | "type" => "webauthn.create"})},
+          {0x05, Jason.encode!(%{fields | "challenge" => Base.url_encode64(<<0::256>>, padding: false)})}
+        ] do
+      {approval, _address} = webauthn_approval(flags, client_data)
+      assert {:error, "invalid owner approval"} = ProofSignature.recover_owner_approval(approval, digest)
+    end
+  end
+
   test "wallet magic suffix and secp256k1 length precedence are preserved" do
     digest = Proof.hash(@params)
     {signature, address} = sign(digest, 0)
     assert {:ok, envelope} = ProofSignature.deserialize(hex(signature <> :binary.copy(<<0x77>>, 32)))
     assert {:ok, ^address} = ProofSignature.extract_address(envelope, digest)
-    assert {:ok, secp} = ProofSignature.deserialize(hex(<<2, 1::504, 27>>))
-    assert ProofSignature.key_type(secp) == :secp256k1
+
+    for prefix <- [2, 5] do
+      assert {:ok, secp} = ProofSignature.deserialize(hex(<<prefix, 1::504, 27>>))
+      assert ProofSignature.key_type(secp) == :secp256k1
+    end
   end
 
   test "legacy signer extraction delegates without changing secp256k1 signatures" do
@@ -92,6 +146,13 @@ defmodule MPP.Methods.Tempo.ProofSignatureTest do
     signature = MPP.Test.TempoAccessKey.sign_proof!(digest, private, address)
     assert {:ok, envelope} = ProofSignature.deserialize(signature)
     assert ProofSignature.extract_address(envelope, digest) == {:ok, hex(address)}
+  end
+
+  defp webauthn_approval(flags, json) do
+    auth = <<:crypto.hash(:sha256, "example.com")::binary, flags, 0::32>>
+    digest = :crypto.hash(:sha256, auth <> :crypto.hash(:sha256, json))
+    {<<1, signature_and_key::binary-size(128), 0>>, address} = sign(digest, 0)
+    {<<2, auth::binary, json::binary, signature_and_key::binary>>, address}
   end
 
   defp sign(digest, prehash) do

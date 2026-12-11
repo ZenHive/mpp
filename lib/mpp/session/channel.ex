@@ -48,6 +48,9 @@ defmodule MPP.Session.Channel do
         }
   @type t :: %__MODULE__{
           channel_id: String.t(),
+          chain_id: non_neg_integer() | nil,
+          escrow: String.t() | nil,
+          opening_commitment: <<_::256>> | nil,
           payer: String.t(),
           recipient: String.t(),
           token: String.t(),
@@ -66,6 +69,9 @@ defmodule MPP.Session.Channel do
   @enforce_keys [:channel_id, :payer, :recipient, :token, :deposit]
   defstruct [
     :channel_id,
+    :chain_id,
+    :escrow,
+    :opening_commitment,
     :payer,
     :recipient,
     :token,
@@ -101,6 +107,8 @@ defmodule MPP.Session.Channel do
     proof = Keyword.get(opts, :proof)
 
     with {:ok, channel_id} <- normalize_id(Keyword.get(opts, :channel_id)),
+         {:ok, escrow} <- normalize_route(Keyword.get(opts, :chain_id), Keyword.get(opts, :escrow)),
+         {:ok, commitment} <- normalize_commitment(Keyword.get(opts, :opening_commitment)),
          {:ok, payer} <- normalize_address(Keyword.get(opts, :payer), :payer),
          {:ok, recipient} <- normalize_address(Keyword.get(opts, :recipient), :recipient),
          {:ok, token} <- normalize_address(Keyword.get(opts, :token), :token),
@@ -116,6 +124,9 @@ defmodule MPP.Session.Channel do
       {:ok,
        %__MODULE__{
          channel_id: channel_id,
+         chain_id: Keyword.get(opts, :chain_id),
+         escrow: escrow,
+         opening_commitment: commitment,
          payer: payer,
          recipient: recipient,
          token: token,
@@ -417,6 +428,24 @@ defmodule MPP.Session.Channel do
   def action_from_wire("voucher"), do: {:ok, :voucher}
   def action_from_wire("close"), do: {:ok, :close}
   def action_from_wire(_value), do: {:error, :invalid_action}
+
+  defp normalize_route(nil, nil), do: {:ok, nil}
+
+  defp normalize_route(chain_id, escrow) do
+    with :ok <- validate_chain_id(chain_id), do: Address.normalize(escrow)
+  end
+
+  defp normalize_commitment(nil), do: {:ok, nil}
+  defp normalize_commitment(<<_::256>> = commitment), do: {:ok, commitment}
+
+  defp normalize_commitment("0x" <> hex) when byte_size(hex) == 64 do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, commitment} -> {:ok, commitment}
+      :error -> {:error, :invalid_opening_commitment}
+    end
+  end
+
+  defp normalize_commitment(_), do: {:error, :invalid_opening_commitment}
 
   defp normalize_optional_address(nil), do: {:ok, nil}
   defp normalize_optional_address(address), do: normalize_address(address, :authorized_signer)

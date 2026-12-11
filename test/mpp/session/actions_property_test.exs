@@ -211,7 +211,7 @@ defmodule MPP.Session.ActionsPropertyTest do
   end
 
   defp escrow(deposit, settled) do
-    {:ok, %{deposit: deposit, settled: settled, close_requested: false, finalized: false}}
+    {:ok, %{deposit: deposit, settled: settled, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
   end
 
   defp base_opts(store, request) do
@@ -268,7 +268,13 @@ defmodule MPP.Session.ActionsPropertyTest do
       "channelId" => @channel_id,
       "cumulativeAmount" => Integer.to_string(amount),
       "signature" => @signature,
-      "closeSignature" => @signature
+      "closeSignature" =>
+        MPP.Test.SessionSigning.sign_close_authorization(
+          @channel_id,
+          amount,
+          "0x4d50500000000000000000000000000000000000",
+          42_431
+        )
     }
   end
 end
