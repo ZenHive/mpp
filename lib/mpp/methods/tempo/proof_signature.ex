@@ -11,21 +11,27 @@ defmodule MPP.Methods.Tempo.ProofSignature do
 
   @p256_half_order 0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8
   @magic_suffix :binary.copy(<<0x77>>, 32)
+  # ox/tempo/SignaturePreAuthorized.ts:21 and :263 (TIP-1165).
+  @pre_authorized_magic :binary.copy(<<0x11, 0x65>>, 16)
   @unsupported_web_authn "unsupported proof signature type: WebAuthn"
 
   @max_owner_signature_bytes 2049
   @max_signature_bytes 1 + 4 + 21 + 4 + 33 + 9 + 2 + 4 + 48 * 24 + 4 + 8 * (3 + @max_owner_signature_bytes)
+  # At 30M gas a registrable grant has fewer than 6000 scope targets, rules and recipients
+  # combined. 256 KiB covers their RLP, 256 token limits and both primitive signatures.
+  @max_pre_authorized_bytes 256 * 1024
+  @pre_authorized_hex Base.encode16(@pre_authorized_magic)
 
-  @type primitive :: SignatureEnvelope.secp256k1() | {:p256, binary()}
+  @type primitive :: SignatureEnvelope.secp256k1() | {:p256, binary()} | {:web_authn, binary()}
   @type recoverable :: primitive() | {:keychain, String.t(), recoverable(), :v1 | :v2}
-  @type t :: recoverable() | {:configurable, AccountConfig.t()}
+  @type t :: recoverable() | {:configurable, AccountConfig.t()} | {:pre_authorized, recoverable(), KeyAuthorization.t()}
 
   @doc "Decode proof signatures while retaining legacy secp256k1 envelope semantics."
   @spec deserialize(String.t()) :: {:ok, t()} | {:error, String.t()}
   def deserialize(hex) do
     stripped = Hex.strip_0x(hex)
 
-    with true <- byte_size(stripped) <= @max_signature_bytes * 2,
+    with true <- valid_size?(stripped),
          {:ok, bytes} <- Base.decode16(stripped, case: :mixed) do
       decode_outer(bytes)
     else
@@ -33,23 +39,75 @@ defmodule MPP.Methods.Tempo.ProofSignature do
     end
   end
 
+  defp valid_size?(hex) when byte_size(hex) <= @max_signature_bytes * 2, do: true
+
+  defp valid_size?(<<first, _::binary>> = hex) when first in [?f, ?F] and byte_size(hex) <= @max_pre_authorized_bytes * 2,
+    do: String.ends_with?(hex, @pre_authorized_hex)
+
+  defp valid_size?(_hex), do: false
+
   defp decode_outer(<<legacy::binary-size(65), @magic_suffix>>), do: decode(legacy)
 
   defp decode_outer(<<0x05, rlp::binary>> = bytes) when byte_size(bytes) != 65 do
     with {:ok, config} <- AccountConfig.decode(rlp), do: {:ok, {:configurable, config}}
   end
 
+  defp decode_outer(<<prefix, _::binary>> = bytes) when prefix >= 0xC0 and byte_size(bytes) > 65 do
+    body_size = byte_size(bytes) - byte_size(@pre_authorized_magic)
+
+    case bytes do
+      <<body::binary-size(^body_size), @pre_authorized_magic>> -> decode_pre_authorized(body)
+      _ -> decode(strip_magic(bytes))
+    end
+  end
+
   defp decode_outer(bytes), do: decode(strip_magic(bytes))
+
+  defp decode_pre_authorized(rlp) do
+    with [<<4, account::binary-size(20), inner::binary>>, signed] = fields <- ExRLP.decode(rlp),
+         true <- ExRLP.encode(fields) == rlp,
+         {:ok, primitive} <- decode_pre_authorized_primitive(inner),
+         {:ok, authorization} <- KeyAuthorization.from_proof(signed) do
+      {:ok, {:pre_authorized, {:keychain, hex(account), primitive, :v2}, authorization}}
+    else
+      _ -> {:error, "invalid proof signature"}
+    end
+  rescue
+    _ in [ExRLP.DecodeError, MatchError, ArgumentError, FunctionClauseError] -> {:error, "invalid proof signature"}
+  end
+
+  @doc false
+  @spec decode_pre_authorized_primitive(term()) :: {:ok, primitive()} | {:error, String.t()}
+  def decode_pre_authorized_primitive(<<_::512, v>> = bytes) when v in [27, 28] do
+    with {:ok, {:secp256k1, signature} = envelope} <- legacy_decode(bytes),
+         ^signature <- Onchain.Recover.normalize_low_s(signature) do
+      {:ok, envelope}
+    else
+      _ -> {:error, "invalid proof signature"}
+    end
+  end
+
+  def decode_pre_authorized_primitive(<<1, _::1024, prehash>> = bytes) when prehash in [0, 1], do: {:ok, {:p256, bytes}}
+
+  # With no attestation or extensions the signed authenticator data is 37 bytes.
+  # ox/tempo/internal/webauthnData.ts splits the JSON object at its opening/closing braces.
+  def decode_pre_authorized_primitive(<<2, _auth::binary-size(37), ?{, _::binary>> = bytes)
+      when byte_size(bytes) in 168..@max_owner_signature_bytes and binary_part(bytes, byte_size(bytes) - 129, 1) == "}",
+      do: {:ok, {:web_authn, bytes}}
+
+  def decode_pre_authorized_primitive(_bytes), do: {:error, "invalid proof signature"}
 
   @doc "Return the primitive key type, including through a keychain wrapper."
   @spec key_type(recoverable()) :: KeyAuthorization.key_type()
   def key_type({:keychain, _user, inner, _version}), do: key_type(inner)
   def key_type({:p256, _signature}), do: :p256
+  def key_type({:web_authn, _signature}), do: :web_authn
   def key_type({:secp256k1, _signature}), do: :secp256k1
 
   @doc "Verify a primitive proof signature and return its signer address."
   @spec extract_address(primitive(), <<_::256>>) :: {:ok, String.t()} | {:error, String.t()}
   def extract_address({:p256, signature}, digest), do: verify_p256(signature, digest)
+  def extract_address({:web_authn, signature}, digest), do: recover_owner_approval(signature, digest)
   def extract_address(envelope, digest), do: SignatureEnvelope.extract_address(envelope, digest)
 
   defp decode(<<rs::binary-size(64), parity>>) when parity in [0, 1], do: legacy_decode(<<rs::binary, parity + 27>>)

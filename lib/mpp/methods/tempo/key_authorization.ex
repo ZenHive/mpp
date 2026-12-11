@@ -1,6 +1,6 @@
 defmodule MPP.Methods.Tempo.KeyAuthorization do
   @moduledoc """
-  Tempo subscription key-authorization wire codec and verifier.
+  Tempo key-authorization wire codec and verifier for subscriptions and proofs.
 
   The RLP layout and primitive signature envelopes match `ox/tempo`'s
   `KeyAuthorization` (`[chainId, keyType, keyId, expiry, limits, calls,
@@ -11,6 +11,7 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
 
   alias MPP.Hex
   alias MPP.Intents.Subscription
+  alias MPP.Methods.Tempo.ProofSignature
   alias MPP.Methods.Tempo.SignatureEnvelope
   alias Onchain.Address
   alias Onchain.Hash
@@ -33,9 +34,9 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
           chain_id: non_neg_integer(),
           key_type: key_type(),
           key_id: String.t(),
-          expiry: pos_integer(),
-          limits: [map()],
-          scopes: [map()],
+          expiry: pos_integer() | nil,
+          limits: [map()] | nil,
+          scopes: [map()] | nil,
           witness: binary() | nil,
           is_admin: boolean(),
           account: String.t() | nil,
@@ -72,6 +73,116 @@ defmodule MPP.Methods.Tempo.KeyAuthorization do
   end
 
   def deserialize(_serialized), do: {:error, "invalid keyAuthorization payload"}
+
+  @invalid_proof {:error, "invalid proof key authorization"}
+  @zero_address "0x0000000000000000000000000000000000000000"
+
+  @doc "Decode a signed TIP-1165 authorization tuple and recover its root signer."
+  @spec from_proof(term()) :: {:ok, t()} | {:error, String.t()}
+  def from_proof([[chain, type, <<_::160>> = key | optional] = fields, signature] = tuple)
+      when is_list(optional) and length(optional) <= 6 and key != <<0::160>> do
+    # ox/tempo KeyAuthorization.toTuple omits trailing absent fields and emits
+    # an empty string for an absent slot followed by a present one.
+    [expiry, limits, scopes, witness, admin, account] = Enum.take(optional ++ List.duplicate(<<>>, 6), 6)
+
+    with true <- List.last(optional) != <<>> and admin == <<>>,
+         true <- canonical_uint?(chain, @uint64_max) and canonical_uint?(expiry, @max_safe_integer),
+         true <- type != <<0>>,
+         {:ok, key_type} <- parse_key_type(type),
+         {:ok, limits} <- proof_limits(limits),
+         {:ok, scopes} <- proof_scopes(scopes),
+         {:ok, witness} <- parse_witness(witness),
+         {:ok, account} <- parse_account(account),
+         {:ok, primitive} <- ProofSignature.decode_pre_authorized_primitive(signature),
+         {:ok, source} <- ProofSignature.extract_address(primitive, Hash.keccak(ExRLP.encode(fields))) do
+      {:ok,
+       %__MODULE__{
+         chain_id: :binary.decode_unsigned(chain),
+         key_type: key_type,
+         key_id: hex(key),
+         expiry: if(expiry != <<>>, do: :binary.decode_unsigned(expiry)),
+         limits: limits,
+         scopes: scopes,
+         witness: witness,
+         account: account,
+         signature: signature,
+         source: String.downcase(source),
+         field: tuple
+       }}
+    else
+      _ -> @invalid_proof
+    end
+  end
+
+  def from_proof(_tuple), do: @invalid_proof
+
+  defp canonical_uint?(<<>>, _max), do: true
+
+  defp canonical_uint?(<<first, _rest::binary>> = bytes, max) when first > 0 and byte_size(bytes) <= 16,
+    do: :binary.decode_unsigned(bytes) <= max
+
+  defp canonical_uint?(_value, _max), do: false
+
+  # viem/tempo/internal/preAuthorized.ts isRegistrable: authorizeKey accepts
+  # up to 256 unique token limits and 128-bit amounts. Lifetime limits omit period.
+  defp proof_limits(<<>>), do: {:ok, nil}
+
+  defp proof_limits(limits) when is_list(limits) and length(limits) <= 256 do
+    parsed = Enum.map(limits, &proof_limit/1)
+
+    if Enum.all?(parsed, &is_map/1) and Enum.uniq_by(parsed, & &1.token) == parsed,
+      do: {:ok, parsed},
+      else: @invalid_proof
+  end
+
+  defp proof_limits(_limits), do: @invalid_proof
+
+  defp proof_limit([token, amount]), do: decode_proof_limit(token, amount, nil)
+
+  defp proof_limit([token, amount, period]) when is_binary(period) and period != <<>> do
+    if canonical_uint?(period, @max_safe_integer),
+      do: decode_proof_limit(token, amount, :binary.decode_unsigned(period))
+  end
+
+  defp proof_limit(_limit), do: nil
+
+  defp decode_proof_limit(<<_::160>> = token, amount, period) do
+    if canonical_uint?(amount, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF),
+      do: %{token: hex(token), amount: :binary.decode_unsigned(amount), period: period}
+  end
+
+  defp decode_proof_limit(_token, _amount, _period), do: nil
+
+  defp proof_scopes(<<>>), do: {:ok, nil}
+
+  defp proof_scopes(scopes) when is_list(scopes) and length(scopes) <= 64 do
+    with {:ok, scopes} <- parse_scopes(scopes),
+         true <- Enum.uniq_by(scopes, & &1.target) == scopes and Enum.all?(scopes, &registrable_scope?/1) do
+      # TIP-1165 counts base gas, a new key slot, and the call-scope surcharge.
+      rules = Enum.flat_map(scopes, & &1.rules)
+      recipients = Enum.reduce(rules, 0, fn rule, count -> count + length(rule.recipients) end)
+      gas = 21_000 + 20_000 + 5_000 + 7_000 * (length(scopes) + length(rules)) + 5_000 * recipients
+      if gas <= 30_000_000, do: {:ok, scopes}, else: @invalid_proof
+    else
+      _ -> @invalid_proof
+    end
+  end
+
+  defp proof_scopes(_scopes), do: @invalid_proof
+
+  defp registrable_scope?(%{target: target, rules: rules}) do
+    target != @zero_address and length(rules) <= 64 and Enum.uniq_by(rules, & &1.selector) == rules and
+      Enum.all?(rules, &registrable_rule?(target, &1))
+  end
+
+  defp registrable_rule?(_target, %{recipients: []}), do: true
+
+  defp registrable_rule?("0x20c000000000000000000000" <> _, %{selector: selector, recipients: recipients}) do
+    selector in [@transfer_selector, <<0x09, 0x5E, 0xA7, 0xB3>>, @transfer_with_memo_selector] and
+      length(recipients) <= 64 and @zero_address not in recipients and Enum.uniq(recipients) == recipients
+  end
+
+  defp registrable_rule?(_target, _rule), do: false
 
   @doc "Verify that a signed authorization is exactly scoped to a subscription request."
   @spec verify(t(), Subscription.t(), keyword()) :: :ok | {:error, String.t()}

@@ -14,8 +14,11 @@ defmodule MPP.Methods.Tempo.Proof do
   alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.ProofSignature
   alias MPP.Methods.Tempo.SignatureEnvelope
+  alias Onchain.Address
+  alias Onchain.Contract
   alias Onchain.Hash
   alias Onchain.Recover
+  alias Onchain.RPC
   alias Onchain.Signature
   alias Onchain.Typed
   alias Onchain.Typed.Domain
@@ -24,6 +27,8 @@ defmodule MPP.Methods.Tempo.Proof do
   @domain_name "MPP"
   @domain_version "3"
   @primary_type "Proof"
+  @keychain "0xaaaaaaaa00000000000000000000000000000000"
+  @mismatch {:error, "Proof signature does not match source"}
 
   @type params :: %{
           account: String.t(),
@@ -70,7 +75,7 @@ defmodule MPP.Methods.Tempo.Proof do
 
     with {:ok, signature} <- decode_signature(signature_hex),
          {:ok, recovered} <- recover_address(digest, signature, expected_account) do
-      if Onchain.Address.equal?(recovered, expected_account),
+      if Address.equal?(recovered, expected_account),
         do: :ok,
         else: {:error, "Proof signature does not match source"}
     end
@@ -79,9 +84,64 @@ defmodule MPP.Methods.Tempo.Proof do
   @doc false
   @spec verify_credential(params(), String.t(), keyword()) :: :ok | {:error, term()}
   def verify_credential(%{account: account} = params, signature_hex, rpc_opts) do
-    with {:ok, envelope} <- ProofSignature.deserialize(signature_hex) do
-      verify_authority(envelope, hash(params), account, rpc_opts)
+    case ProofSignature.deserialize(signature_hex) do
+      {:ok, {:pre_authorized, keychain, authorization}} ->
+        verify_pre_authorized(params, keychain, authorization, rpc_opts)
+
+      {:ok, envelope} ->
+        verify_authority(envelope, hash(params), account, rpc_opts)
+
+      error ->
+        error
     end
+  end
+
+  defp verify_pre_authorized(%{account: account, chain_id: chain_id} = params, keychain, authorization, opts) do
+    with true <- authorization.chain_id == chain_id,
+         true <- Address.equal?(authorization.source, account),
+         true <- is_nil(authorization.account) or Address.equal?(authorization.account, account),
+         true <- ProofSignature.key_type(keychain) == authorization.key_type,
+         {:ok, signer} <- recover_authorized_signer(keychain, hash(params), account),
+         true <- Address.equal?(signer, authorization.key_id) and not Address.equal?(signer, account),
+         {:ok, %{number: block, timestamp: now}} when is_integer(block) and is_integer(now) <-
+           RPC.get_block_by_number("latest", opts),
+         true <- is_nil(authorization.expiry) or authorization.expiry > now do
+      # Read registration, revocation and witness state at the same height as the expiry check.
+      opts = Keyword.merge(opts, block: block, strict: true)
+      verify_key_state(authorization, decode_address!(account), decode_address!(signer), now, opts)
+    else
+      _ -> @mismatch
+    end
+  end
+
+  defp verify_key_state(authorization, root, key, now, opts) do
+    case Contract.call(@keychain, "getKey(address,address)", [root, key], "(uint8,address,uint64,bool,bool)", opts) do
+      {:ok, [_, <<0::160>>, 0, _, false]} ->
+        with {:ok, [true]} <- admin_key(root, opts),
+             {:ok, [true]} <- admin_key(key, opts),
+             {:ok, [false]} <- witness_burned(root, authorization.witness, opts) do
+          :ok
+        else
+          _ -> @mismatch
+        end
+
+      {:ok, [_, ^key, expiry, _, false]} when expiry > now ->
+        case AccessKey.fetch_active(root, key, opts) do
+          {:ok, type} when type == authorization.key_type -> :ok
+          _ -> @mismatch
+        end
+
+      _ ->
+        @mismatch
+    end
+  end
+
+  defp admin_key(key, opts), do: Contract.call(@keychain, "isAdminKey(address,address)", [key, key], "(bool)", opts)
+
+  defp witness_burned(_root, nil, _opts), do: {:ok, [false]}
+
+  defp witness_burned(root, witness, opts) do
+    Contract.call(@keychain, "isKeyAuthorizationWitnessBurned(address,bytes32)", [root, witness], "(bool)", opts)
   end
 
   defp verify_authority({:configurable, config}, digest, account, rpc_opts) do
@@ -97,7 +157,7 @@ defmodule MPP.Methods.Tempo.Proof do
 
   defp verify_authority(envelope, digest, account, rpc_opts) do
     with {:ok, signer} <- recover_authorized_signer(envelope, digest, account) do
-      if Onchain.Address.equal?(signer, account) do
+      if Address.equal?(signer, account) do
         verify_root(envelope, account, rpc_opts)
       else
         key_type = ProofSignature.key_type(envelope)
@@ -154,7 +214,7 @@ defmodule MPP.Methods.Tempo.Proof do
   end
 
   defp recover_authorized_signer({:keychain, user_address, inner, version}, digest, source_address) do
-    if Onchain.Address.equal?(user_address, source_address) do
+    if Address.equal?(user_address, source_address) do
       keychain_payload = keychain_payload(digest, source_address, version)
 
       recover_authorized_signer(inner, keychain_payload, source_address)
@@ -172,11 +232,14 @@ defmodule MPP.Methods.Tempo.Proof do
     end
   end
 
-  defp recover_authorized_signer({:p256, _} = envelope, digest, _source_address) do
+  defp recover_authorized_signer({type, _} = envelope, digest, _source_address) when type in [:p256, :web_authn] do
     ProofSignature.extract_address(envelope, digest)
   end
 
   defp recover_authorized_signer({:configurable, _}, _digest, _account), do: {:error, "proof signature recovery failed"}
+
+  defp recover_authorized_signer({:pre_authorized, _, _}, _digest, _account),
+    do: {:error, "proof signature recovery failed"}
 
   defp keychain_payload(digest, source_address, :v2) do
     addr = decode_address!(source_address)

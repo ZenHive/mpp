@@ -4,7 +4,10 @@ defmodule MPP.Methods.Tempo.ProofSignatureTest do
   alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.Proof
   alias MPP.Methods.Tempo.ProofSignature
+  alias MPP.Test.SubscriptionHelpers
+  alias MPP.Test.TempoAccessKey
   alias Onchain.Hash
+  alias Onchain.Signer.Secp256k1
 
   @order 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
   @account "0x" <> String.duplicate("12", 20)
@@ -141,11 +144,95 @@ defmodule MPP.Methods.Tempo.ProofSignatureTest do
 
   test "legacy signer extraction delegates without changing secp256k1 signatures" do
     private = :binary.copy(<<1>>, 32)
-    {:ok, address} = Onchain.Signer.Secp256k1.get_address(private)
+    {:ok, address} = Secp256k1.get_address(private)
     digest = Proof.hash(@params)
-    signature = MPP.Test.TempoAccessKey.sign_proof!(digest, private, address)
+    signature = TempoAccessKey.sign_proof!(digest, private, address)
     assert {:ok, envelope} = ProofSignature.deserialize(signature)
     assert ProofSignature.extract_address(envelope, digest) == {:ok, hex(address)}
+  end
+
+  test "TIP-1165 accepts only a canonical two-item wrapper containing a V2 primitive proof" do
+    {_, authorization, _} = SubscriptionHelpers.signed_authorization(SubscriptionHelpers.subscription())
+    {:ok, account} = Onchain.Address.validate(authorization.source)
+    {:ok, access} = Onchain.Address.validate(authorization.key_id)
+    private = Base.decode16!(SubscriptionHelpers.access_private_key(), case: :mixed)
+    digest = Proof.hash(%{@params | account: authorization.source})
+    payload = Hash.keccak(<<4, digest::binary, account::binary>>)
+    "0x" <> encoded = TempoAccessKey.sign_proof!(payload, private, access)
+    <<rs::binary-size(64), v>> = inner = Base.decode16!(encoded, case: :mixed)
+    keychain = <<4, account::binary, inner::binary>>
+    signed = authorization.field
+    body = ExRLP.encode([keychain, signed])
+    magic = :binary.copy(<<0x11, 0x65>>, 16)
+    assert {:ok, {:pre_authorized, _, _}} = ProofSignature.deserialize(hex(body <> magic))
+
+    invalid_bodies = [
+      body <> <<0>>,
+      ExRLP.encode([keychain, ExRLP.encode(signed)]),
+      ExRLP.encode([keychain, signed, <<>>]),
+      ExRLP.encode([inner, signed]),
+      ExRLP.encode([<<3, account::binary, inner::binary>>, signed]),
+      ExRLP.encode([<<4, account::binary, keychain::binary>>, signed]),
+      ExRLP.encode([keychain <> :binary.copy(<<0x77>>, 32), signed]),
+      ExRLP.encode([<<4, account::binary, rs::binary, v - 27>>, signed]),
+      ExRLP.encode([<<4, account::binary, 1, 0::1024, 2>>, signed])
+    ]
+
+    for invalid <- invalid_bodies do
+      assert {:error, "invalid proof signature"} = ProofSignature.deserialize(hex(invalid <> magic))
+    end
+  end
+
+  describe "pre-authorized P-256 and WebAuthn proof signatures" do
+    test "verifies each primitive for its signed challenge" do
+      root_key = MPP.Test.TempoTestHelpers.test_sender_key()
+      {:ok, root} = Secp256k1.get_address(root_key)
+      params = %{@params | account: hex(root)}
+      keychain_digest = Hash.keccak(<<4, Proof.hash(params)::binary, root::binary>>)
+      json = Jason.encode!(%{type: "webauthn.get", challenge: Base.url_encode64(keychain_digest, padding: false)})
+      opts = [rpc_url: "http://tempo.test", req_options: [plug: {Req.Test, __MODULE__}]]
+
+      for {inner, address} <- [sign(keychain_digest, 0), sign(keychain_digest, 1), webauthn_approval(0x05, json)] do
+        {:ok, key} = Onchain.Address.validate(address)
+        <<key_type, _::binary>> = inner
+        authorization = [params.chain_id, key_type, key]
+        digest = authorization |> ExRLP.encode() |> Hash.keccak()
+        signature = TempoAccessKey.sign_proof!(digest, root_key, root)
+        signed = [authorization, Onchain.Hex.from_hex!(signature)]
+        wrapper = ExRLP.encode([<<4, root::binary, inner::binary>>, signed]) <> :binary.copy(<<0x11, 0x65>>, 16)
+
+        stub_pending_key(root, key)
+        assert :ok = Proof.verify_credential(params, hex(wrapper), opts)
+
+        assert {:error, "Proof signature does not match source"} =
+                 Proof.verify_credential(%{params | challenge_id: "different"}, hex(wrapper), opts)
+      end
+    end
+  end
+
+  defp stub_pending_key(root, key) do
+    responses = %{
+      Onchain.ABI.encode_call("getKey(address,address)", [root, key]) => <<0::1280>>,
+      Onchain.ABI.encode_call("isAdminKey(address,address)", [root, root]) => <<1::256>>,
+      Onchain.ABI.encode_call("isAdminKey(address,address)", [key, key]) => <<1::256>>
+    }
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+
+      result =
+        case request do
+          %{"method" => "eth_getBlockByNumber", "params" => ["latest", false]} ->
+            %{"number" => "0x1", "timestamp" => "0x1"}
+
+          %{"method" => "eth_call", "params" => [call, "0x1"]} ->
+            data = Onchain.Hex.from_hex!(call["data"] || call["input"])
+            responses |> Map.fetch!(data) |> hex()
+        end
+
+      Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
+    end)
   end
 
   defp webauthn_approval(flags, json) do

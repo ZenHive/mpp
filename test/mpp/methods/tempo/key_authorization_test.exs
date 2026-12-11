@@ -35,6 +35,60 @@ defmodule MPP.Methods.Tempo.KeyAuthorizationTest do
              )
   end
 
+  test "proof authorization preserves lifetime limits, recurring limits and constrained scopes" do
+    access = decode_address(SubscriptionHelpers.access_address())
+    token = decode_address(SubscriptionHelpers.token())
+    recipient = decode_address(SubscriptionHelpers.recipient())
+    selector = decode_hex!(@transfer_selector)
+    limits = [[token, <<>>], [recipient, <<50>>, <<60>>]]
+    scopes = [[token, [[selector, [recipient]]]]]
+    fields = [encode_uint(42_431), <<>>, access, <<>>, limits, scopes]
+
+    private = Base.decode16!(SubscriptionHelpers.root_private_key(), case: :mixed)
+    digest = fields |> ExRLP.encode() |> Hash.keccak()
+
+    signature =
+      digest
+      |> MPP.Test.TempoAccessKey.sign_proof!(private, decode_address(SubscriptionHelpers.root_address()))
+      |> decode_hex!()
+
+    assert {:ok, authorization} = KeyAuthorization.from_proof([fields, signature])
+    assert authorization.source == SubscriptionHelpers.root_address()
+    assert authorization.expiry == nil
+
+    assert authorization.limits == [
+             %{token: hex(token), amount: 0, period: nil},
+             %{token: hex(recipient), amount: 50, period: 60}
+           ]
+
+    assert authorization.scopes == [%{target: hex(token), rules: [%{selector: selector, recipients: [hex(recipient)]}]}]
+    assert authorization.field == [fields, signature]
+
+    # A structurally valid signature cannot make an unregistrable grant valid.
+    grant = Enum.take(fields, 3)
+
+    for invalid <- [
+          List.replace_at(grant, 0, <<0, 1>>),
+          List.replace_at(grant, 1, <<0>>),
+          List.replace_at(grant, 2, <<0::160>>),
+          grant ++ [<<>>],
+          grant ++ [<<0, 1>>],
+          grant ++ [<<>>, [[token, <<0>>]]],
+          grant ++ [<<>>, [[token, <<1::8, 0::128>>]]],
+          grant ++ [<<>>, [[token, <<>>, <<>>]]],
+          grant ++ [<<>>, [[token, <<1>>], [token, <<2>>]]],
+          grant ++ [<<>>, <<>>, [[recipient, [[selector, [recipient]]]]]],
+          grant ++ [<<>>, <<>>, [[token, [[<<99::32>>, [recipient]]]]]],
+          grant ++ [<<>>, <<>>, [[token, [[selector, [recipient, recipient]]]]]],
+          grant ++ [<<>>, <<>>, [[token, [[selector, [<<0::160>>]]]]]],
+          grant ++ [<<>>, <<>>, [[token, [[selector, []], [selector, []]]]]],
+          grant ++ [<<>>, <<>>, scopes ++ scopes],
+          grant ++ [<<>>, <<>>, <<>>, <<>>, <<1>>]
+        ] do
+      assert {:error, "invalid proof key authorization"} = KeyAuthorization.from_proof([invalid, signature])
+    end
+  end
+
   test "builds the normative wallet_authorizeAccessKey parameter shape" do
     subscription = SubscriptionHelpers.subscription(amount: "16", period_unit: :week, period_count: "2")
 

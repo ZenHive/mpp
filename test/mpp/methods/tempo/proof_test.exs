@@ -2,7 +2,9 @@ defmodule MPP.Methods.Tempo.ProofTest do
   use ExUnit.Case, async: true
   use Onchain.Hex
 
+  alias MPP.Methods.Tempo.KeyAuthorization
   alias MPP.Methods.Tempo.Proof
+  alias MPP.Methods.Tempo.ProofSignature
   alias Onchain.Recover
   alias Onchain.Signer.Secp256k1
 
@@ -100,6 +102,31 @@ defmodule MPP.Methods.Tempo.ProofTest do
                  fixture_address(0x33)
                )
     end
+
+    @tag :cross_validation
+    test "decodes an ox/tempo pre-authorization around the mpp-rs keychain V2 proof" do
+      # refs/mpp-rs/src/protocol/methods/tempo/proof.rs:490 pins the inner bytes.
+      # refs/mppx/src/tempo/server/Charge.test.ts:5050 signs this minimal authorization.
+      rt = start_supervised!({QuickBEAM, apis: :browser})
+      entry = Path.join(__DIR__, "pre_authorized_proof.mjs")
+      {bundle, status} = System.cmd("npx", ["esbuild", entry, "--bundle", "--format=iife", "--target=es2020"])
+      assert status == 0, "Failed to bundle ox/tempo"
+      assert {:ok, _} = QuickBEAM.eval(rt, bundle)
+      root = fixture_address(0x11)
+      access = fixture_address(0x22)
+
+      assert {:ok, [wrapped, signed_authorization]} =
+               QuickBEAM.call(rt, "preAuthorizedProof", [access, @viem_keychain_signature])
+
+      assert {:ok, {:keychain, ^root, _, :v2} = keychain} =
+               ProofSignature.deserialize(@viem_keychain_signature)
+
+      assert {:ok, {:pre_authorized, ^keychain, authorization}} = ProofSignature.deserialize(wrapped)
+      assert authorization.source == root
+      assert authorization.key_id == access
+      assert authorization.chain_id == 42_431
+      assert KeyAuthorization.serialize(authorization) == signed_authorization
+    end
   end
 
   describe "access-key proof signer recovery (mppx Charge.test.ts)" do
@@ -193,6 +220,143 @@ defmodule MPP.Methods.Tempo.ProofTest do
       assert {:error, "proof signature recovery failed"} =
                Proof.recover_authorized_proof_signer(params, signature, root_hex)
     end
+  end
+
+  describe "TIP-1165 pre-authorized proof credentials" do
+    @reference_time 2_000_000_000
+    @witness <<17::256>>
+    @magic :binary.copy(<<0x11, 0x65>>, 16)
+
+    setup do
+      {:ok, root} = Secp256k1.get_address(@root_private_key)
+      {:ok, access} = Secp256k1.get_address(@access_private_key)
+      digest = Onchain.Hash.keccak(<<4, Proof.hash(vector_params())::binary, root::binary>>)
+      inner = sign_proof_digest!(digest, @access_private_key, access)
+      keychain = <<4, root::binary, Onchain.Hex.from_hex!(inner)::binary>>
+
+      {:ok, charge} =
+        MPP.Intents.Charge.new(
+          amount: "0",
+          currency: "0x20c0000000000000000000000000000000000000",
+          recipient: @vector_account,
+          method_details: %{
+            "rpc_url" => "https://tempo.test",
+            "req_options" => [plug: {Req.Test, __MODULE__}],
+            "store" => false,
+            "chain_id" => @vector_chain_id,
+            "credential_source" => "did:pkh:eip155:#{@vector_chain_id}:#{@vector_account}",
+            "challenge_id" => @vector_challenge_id,
+            "realm" => @vector_realm
+          }
+        )
+
+      %{root: root, access: access, grant: [@vector_chain_id, <<>>, access], keychain: keychain, charge: charge}
+    end
+
+    test "accepts an unregistered key with an open-ended or unexpired grant", ctx do
+      stub_pre_authorization_state(ctx)
+
+      for tail <- [[], [@reference_time + 1], [<<>>, <<>>, <<>>, @witness, <<>>, ctx.root]] do
+        assert {:ok, %MPP.Receipt{reference: @vector_challenge_id}} = verify_bundle(ctx, ctx.grant ++ tail)
+      end
+    end
+
+    test "accepts a registrable scoped grant larger than a configurable-account envelope", ctx do
+      recipients = for i <- 1..64, do: <<i::160>>
+      transfer = <<0xA9, 0x05, 0x9C, 0xBB>>
+      scopes = for token_id <- 1..14, do: [<<0x20C0::16, 0::80, token_id::64>>, [[transfer, recipients]]]
+      assert byte_size(ExRLP.encode(scopes)) > 18_000
+
+      stub_pre_authorization_state(ctx)
+
+      assert {:ok, %MPP.Receipt{reference: @vector_challenge_id}} =
+               verify_bundle(ctx, ctx.grant ++ [<<>>, <<>>, scopes])
+    end
+
+    test "requires the root signature, the same chain, signer, key type and account binding", ctx do
+      stub_pre_authorization_state(ctx)
+
+      for {grant, signer} <- [
+            {ctx.grant, @access_private_key},
+            {List.replace_at(ctx.grant, 0, @vector_chain_id + 1), @root_private_key},
+            {List.replace_at(ctx.grant, 2, ctx.root), @root_private_key},
+            {List.replace_at(ctx.grant, 1, <<1>>), @root_private_key},
+            {ctx.grant ++ [<<>>, <<>>, <<>>, <<>>, <<>>, ctx.access], @root_private_key},
+            {ctx.grant ++ [@reference_time], @root_private_key}
+          ] do
+        assert {:error, %MPP.Errors{detail: "Proof signature does not match source"}} =
+                 verify_bundle(ctx, grant, signer)
+      end
+    end
+
+    test "a registered key keeps verifying with the on-chain key type", ctx do
+      state = [registered_key: ctx.access, expiry: 0xFFFFFFFFFFFFFFFF]
+      stub_pre_authorization_state(ctx, state)
+      assert {:ok, %MPP.Receipt{reference: @vector_challenge_id}} = verify_bundle(ctx, ctx.grant)
+
+      stub_pre_authorization_state(ctx, Keyword.put(state, :key_type, 1))
+      assert {:error, %MPP.Errors{detail: "Proof signature does not match source"}} = verify_bundle(ctx, ctx.grant)
+    end
+
+    test "rejects a revoked or expired registered key, a retired root or key, and a burned witness", ctx do
+      for {state, tail} <- [
+            {[revoked: 1], []},
+            {[registered_key: ctx.access], []},
+            {[root_active: 0], []},
+            {[key_active: 0], []},
+            {[burned: 1], [<<>>, <<>>, <<>>, @witness]}
+          ] do
+        stub_pre_authorization_state(ctx, state)
+
+        assert {:error, %MPP.Errors{detail: "Proof signature does not match source"}} =
+                 verify_bundle(ctx, ctx.grant ++ tail)
+      end
+    end
+  end
+
+  defp verify_bundle(ctx, fields, signer \\ @root_private_key) do
+    {:ok, address} = Secp256k1.get_address(signer)
+    digest = Onchain.Hash.keccak(ExRLP.encode(fields))
+    "0x" <> signature = sign_proof_digest!(digest, signer, address)
+    signed = [fields, Base.decode16!(signature, case: :mixed)]
+    wrapped = to_hex(ExRLP.encode([ctx.keychain, signed]) <> @magic)
+    MPP.Test.TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => wrapped}, ctx.charge)
+  end
+
+  defp stub_pre_authorization_state(%{root: root, access: access}, state \\ []) do
+    key = Keyword.get(state, :registered_key, <<0::160>>)
+    revoked = Keyword.get(state, :revoked, 0)
+    expiry = Keyword.get(state, :expiry, 0)
+    key_type = Keyword.get(state, :key_type, 0)
+
+    responses = %{
+      Onchain.ABI.encode_call("getKey(address,address)", [root, access]) =>
+        <<key_type::256, 0::96, key::binary, expiry::256, 0::256, revoked::256>>,
+      Onchain.ABI.encode_call("isAdminKey(address,address)", [root, root]) =>
+        <<Keyword.get(state, :root_active, 1)::256>>,
+      Onchain.ABI.encode_call("isAdminKey(address,address)", [access, access]) =>
+        <<Keyword.get(state, :key_active, 1)::256>>,
+      Onchain.ABI.encode_call("isKeyAuthorizationWitnessBurned(address,bytes32)", [root, @witness]) =>
+        <<Keyword.get(state, :burned, 0)::256>>
+    }
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+
+      result =
+        case request do
+          %{"method" => "eth_getBlockByNumber", "params" => ["latest", false]} ->
+            %{"number" => "0x10", "timestamp" => "0x" <> Integer.to_string(@reference_time, 16)}
+
+          %{"method" => "eth_call", "params" => [call, "0x10"]} ->
+            assert String.downcase(call["to"]) == "0xaaaaaaaa00000000000000000000000000000000"
+            "0x" <> data = call["data"] || call["input"]
+            responses |> Map.fetch!(Base.decode16!(data, case: :mixed)) |> to_hex()
+        end
+
+      Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
+    end)
   end
 
   defp wrap_keychain_v1!(user_address, inner_hex) do
