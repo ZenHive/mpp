@@ -8567,7 +8567,7 @@
       "id": "211",
       "phase": 2,
       "bundle": "stripe",
-      "status": "pending",
+      "status": "done",
       "title": "Stripe charge: report any replayed PaymentIntent as a replayed credential",
       "scores": {
         "d": 2,
@@ -8586,9 +8586,16 @@
         "The problem type matches what mppx and mpp-rs return for a replayed credential; the decision is cited from both",
         "Tests cover replayed processing and requires_action PaymentIntents, and a Stripe test-API :integration test pins the header on a real replayed create"
       ],
+      "shipped_in": "873a487191fe5930e9a761587bccd9e3c551ccf5",
       "body": "mpp-rs #825 (b9c84dd, refs/mpp-rs/src/protocol/methods/stripe/method.rs) follows mppx (refs/mppx/src/stripe/server/Charge.ts, pi.replayed checked before status): a replayed PaymentIntent is a replayed credential whatever its status. Ours treats the header as a replay only for status succeeded (lib/mpp/methods/stripe.ex, idempotent_replayed?/1 next to the succeeded match) and answers :invalid_challenge; a replayed processing or requires_action PaymentIntent falls through to a status error. Nothing replayed is accepted either way, only the error class differs.",
       "created_at": "2026-12-10",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-10",
+      "implemented": "Checked Idempotent-Replayed: true on 2xx PaymentIntent create before status matching (returning invalid-challenge, matching mppx and mpp-rs), added unit tests for processing/requires_action/succeeded replays, and added a live Stripe test-API integration test.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "herdr-review:rev-211",
       "cross_repo": []
     },
     {
