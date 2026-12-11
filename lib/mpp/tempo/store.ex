@@ -242,6 +242,15 @@ defmodule MPP.Tempo.Store do
   @callback put(key :: String.t(), value :: term()) :: :ok | {:error, term()}
 
   @doc """
+  Store a value with a per-write expiry. A positive `:ttl_ms` in milliseconds
+  replaces the key's previous TTL. A plain put uses the store's default again.
+
+  Optional. Stores without this callback receive `c:put/2` and retain the
+  value according to their own expiry policy.
+  """
+  @callback put(key :: String.t(), value :: term(), opts :: keyword()) :: :ok | {:error, term()}
+
+  @doc """
   Atomically check if a key exists and mark it if not.
 
   This is the critical operation for preventing concurrent replay attacks.
@@ -328,7 +337,7 @@ defmodule MPP.Tempo.Store do
   @callback check_and_mark_ttl(key :: String.t(), value :: term(), ttl_ms :: pos_integer()) ::
               :ok | {:error, :already_exists} | {:error, term()}
 
-  @optional_callbacks [update: 3, delete: 2, check_and_mark_ttl: 3]
+  @optional_callbacks [put: 3, update: 3, delete: 2, check_and_mark_ttl: 3]
 
   @doc """
   Look up a key using either a store module or `{MPP.Tempo.ConCacheStore, opts}`.
@@ -344,6 +353,28 @@ defmodule MPP.Tempo.Store do
   @spec put(store_ref(), String.t(), term()) :: :ok | {:error, term()}
   def put({ConCacheStore, opts}, key, value), do: ConCacheStore.put(key, value, opts)
   def put(store, key, value), do: store.put(key, value)
+
+  @doc """
+  Store a value with an optional positive `:ttl_ms` in milliseconds.
+  Stores without `c:put/3` use their ordinary `c:put/2` expiry policy.
+  """
+  @spec put(store_ref(), String.t(), term(), keyword()) :: :ok | {:error, term()}
+  def put(store, key, value, opts) do
+    case Keyword.fetch(opts, :ttl_ms) do
+      :error -> put(store, key, value)
+      {:ok, ttl_ms} when is_integer(ttl_ms) and ttl_ms > 0 -> put_with_ttl(store, key, value, ttl_ms)
+      {:ok, invalid} -> {:error, {:invalid_ttl_ms, invalid}}
+    end
+  end
+
+  defp put_with_ttl({ConCacheStore, opts}, key, value, ttl_ms),
+    do: ConCacheStore.put(key, value, Keyword.put(opts, :ttl_ms, ttl_ms))
+
+  defp put_with_ttl(store, key, value, ttl_ms) do
+    if Code.ensure_loaded?(store) and function_exported?(store, :put, 3),
+      do: store.put(key, value, ttl_ms: ttl_ms),
+      else: store.put(key, value)
+  end
 
   @doc """
   Atomically check and mark a key using either a store module or `{MPP.Tempo.ConCacheStore, opts}`.
@@ -364,7 +395,7 @@ defmodule MPP.Tempo.Store do
   @spec check_and_mark(store_ref(), String.t(), term(), keyword()) ::
           :ok | {:error, :already_exists} | {:error, term()}
   def check_and_mark(store, key, value, opts) do
-    case mark_ttl_ms(Keyword.get(opts, :challenge_expires)) do
+    case expiry_ttl_ms(Keyword.get(opts, :challenge_expires)) do
       nil -> check_and_mark(store, key, value)
       ttl_ms -> check_and_mark_ttl(store, key, value, ttl_ms)
     end
@@ -385,14 +416,16 @@ defmodule MPP.Tempo.Store do
   # (`refs/mpp-rs/src/protocol/methods/tempo/method/proof_credential.rs`, #673).
   @mark_margin_ms 30_000
 
-  defp mark_ttl_ms(expires) when is_binary(expires) do
+  @doc "Milliseconds until an RFC 3339 expiry plus the 30-second retention margin."
+  @spec expiry_ttl_ms(String.t() | nil) :: pos_integer() | nil
+  def expiry_ttl_ms(expires) when is_binary(expires) do
     case DateTime.from_iso8601(expires) do
       {:ok, expires_at, _offset} -> max(DateTime.diff(expires_at, DateTime.utc_now(), :millisecond), 0) + @mark_margin_ms
       {:error, _reason} -> nil
     end
   end
 
-  defp mark_ttl_ms(_expires), do: nil
+  def expiry_ttl_ms(_expires), do: nil
 
   @doc """
   Atomically update a key using either a store module or configured `ConCacheStore`.

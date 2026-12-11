@@ -2,6 +2,7 @@ defmodule MPP.Tempo.ConCacheStoreTest do
   use ExUnit.Case, async: true
 
   alias MPP.Tempo.ConCacheStore
+  alias MPP.Tempo.Store
 
   # Only the tests tagged :short_ttl exercise expiry; every other test runs
   # against a long-lived cache so a slow suite cannot expire a value between
@@ -63,6 +64,18 @@ defmodule MPP.Tempo.ConCacheStoreTest do
   end
 
   describe "TTL expiry" do
+    test "a per-value TTL expires the prefixed key and a later plain put resets it", %{store_opts: opts} do
+      store = {ConCacheStore, Keyword.put(opts, :key_prefix, "tenant:")}
+
+      assert :ok = Store.put(store, "short", :first, ttl_ms: @ttl_ms)
+      assert :ok = Store.put(store, "replaced", :first, ttl_ms: @ttl_ms)
+      assert :ok = Store.put(store, "replaced", :second)
+      assert {:ok, :first} = ConCacheStore.get("tenant:short", opts)
+
+      assert_eventually_not_found("tenant:short", opts)
+      assert {:ok, :second} = Store.get(store, "replaced")
+    end
+
     @tag :short_ttl
     test "expires stored values after the configured TTL", %{store_opts: store_opts} do
       key = "mpp:charge:ttl"

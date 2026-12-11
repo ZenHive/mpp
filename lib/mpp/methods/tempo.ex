@@ -1568,9 +1568,11 @@ defmodule MPP.Methods.Tempo do
 
   defp recorded_hosted_fill(_store, _hash, _config), do: :none
 
-  defp record_hosted_fill(store, hash, %Transaction{raw: raw}, %{"fee_payer_url" => url})
+  defp record_hosted_fill(store, hash, %Transaction{raw: raw} = tx, %{"fee_payer_url" => url} = config)
        when is_binary(url) and not is_nil(store) do
-    case Store.put(store, hosted_fill_key(hash), raw) do
+    ttl_ms = Store.expiry_ttl_ms(broadcast_record_expires(config, tx))
+
+    case Store.put(store, hosted_fill_key(hash), raw, ttl_ms: ttl_ms) do
       :ok -> :ok
       {:error, _reason} -> {:error, {:pre_broadcast, Errors.new(:internal_payment_error, @internal_payment_error_detail)}}
     end

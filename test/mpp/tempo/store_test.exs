@@ -104,6 +104,22 @@ defmodule MPP.Tempo.StoreTest do
     end
   end
 
+  describe "put/4" do
+    test "falls back to put/2 on a store without TTL support" do
+      assert :ok = Store.put(TempoMemoryStore, "ttl-key", :stored, ttl_ms: 100)
+      assert {:ok, :stored} = Store.get(TempoMemoryStore, "ttl-key")
+      assert {:error, :store_failure} = Store.put(FailingPutStore, "ttl-key", :stored, ttl_ms: 100)
+    end
+
+    test "rejects invalid TTLs before writing even on a store without TTL support" do
+      for invalid <- [0, -1, nil, "100"] do
+        assert {:error, {:invalid_ttl_ms, ^invalid}} = Store.put(TempoMemoryStore, "ttl-key", :value, ttl_ms: invalid)
+      end
+
+      assert :not_found = Store.get(TempoMemoryStore, "ttl-key")
+    end
+  end
+
   describe "check_and_mark/3" do
     test "dispatches to a store module" do
       assert :ok = Store.check_and_mark(TempoMemoryStore, "module-atomic", :first)

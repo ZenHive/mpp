@@ -41,8 +41,9 @@ defmodule MPP.Tempo.ConCacheStore do
 
   A mark bound to a challenge (`MPP.Tempo.Store.check_and_mark/4`) is kept
   until the challenge expires plus 30 seconds when that is later than the
-  store's TTL, so a long `expires_in` cannot outlive its replay mark. Other
-  entries expire after the TTL. This needs the TTL recorded by `child_spec/1`:
+  store's TTL, so a long `expires_in` cannot outlive its replay mark. A put
+  with `:ttl_ms` overrides the store's TTL for that value. Extending a
+  challenge-bound mark needs the TTL recorded by `child_spec/1`:
   for a ConCache started any other way the TTL **must be ≥ your challenge
   `expires_in`**. A good default is 2× the challenge expiry.
 
@@ -136,15 +137,18 @@ defmodule MPP.Tempo.ConCacheStore do
   @spec put(String.t(), term()) :: :ok
   def put(key, value), do: put(key, value, [])
 
+  @impl Store
   @doc """
-  Stores a dedup key, optionally using a non-default ConCache name from opts.
+  Stores a dedup key, optionally using a non-default cache name and a
+  per-value `:ttl_ms` in milliseconds.
 
   Same as `put/2` when `opts` is `[]`.
   """
-  @spec put(String.t(), term(), keyword()) :: :ok
+  @spec put(String.t(), term(), keyword()) :: :ok | {:error, term()}
   def put(key, value, opts) do
-    ConCache.put(cache_name(opts), Store.storage_key(key, opts), value)
-    :ok
+    with {:ok, stored} <- stored_value(value, opts) do
+      ConCache.put(cache_name(opts), Store.storage_key(key, opts), stored)
+    end
   end
 
   @impl Store

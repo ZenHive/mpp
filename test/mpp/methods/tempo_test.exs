@@ -80,6 +80,12 @@ defmodule MPP.Methods.TempoTest do
     end
 
     @impl Store
+    def put(key, value, opts) do
+      send(self(), {:put_with_ttl, key, value, Keyword.fetch!(opts, :ttl_ms)})
+      put(key, value)
+    end
+
+    @impl Store
     def check_and_mark(key, value) do
       run_hook(:check_and_mark)
 
@@ -6461,6 +6467,32 @@ defmodule MPP.Methods.TempoTest do
       refute_received {:rpc_call, "eth_sendRawTransactionSync"}
       assert {:ok, "0xnot-a-transaction"} = ConCacheStore.get(record_key, store_opts)
       assert :not_found = ConCacheStore.get("mpp:charge:" <> keccak256_hex(tx_hex), store_opts)
+    end
+
+    test "the hosted fill TTL covers the later of challenge expiry and transaction validity plus 30 seconds", %{
+      charge: charge
+    } do
+      {:ok, tx_hex} = build_hosted_client_tx()
+      {:ok, tx} = Transaction.deserialize(tx_hex)
+      key = "mpp:charge:hosted:" <> keccak256_hex(tx_hex)
+      payload = %{"type" => "transaction", "signature" => tx_hex}
+      charge = put_in(charge.method_details["store"], SponsorLifecycleStore)
+
+      for expires <- [tx.valid_before - 5, tx.valid_before + 60] do
+        :ok = SponsorLifecycleStore.configure(999)
+        chain = stub_hosted_chain(hosted_fill_tx_map(tx), mined: false)
+        charge = put_in(charge.method_details["challenge_expires"], DateTime.to_iso8601(DateTime.from_unix!(expires)))
+        deadline = (max(expires, tx.valid_before) + 30) * 1_000
+        before_write = System.system_time(:millisecond)
+
+        assert {:error, %Errors{detail: "Broadcast outcome is unknown" <> _}} =
+                 TempoTestHelpers.verify_nonced(payload, charge)
+
+        after_write = System.system_time(:millisecond)
+        assert_received {:put_with_ttl, ^key, filled, ttl_ms}
+        assert keccak256_hex(filled) == Agent.get(chain, & &1.sent_hash)
+        assert ttl_ms in (deadline - after_write)..(deadline - before_write)
+      end
     end
 
     test "a hosted fill that cannot be recorded is not sent and frees the transaction", %{charge: charge} do
