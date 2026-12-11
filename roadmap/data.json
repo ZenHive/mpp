@@ -8397,7 +8397,7 @@
       "id": "206",
       "phase": 2,
       "bundle": "stripe",
-      "status": "pending",
+      "status": "done",
       "title": "Stripe charge: livemode in challenges, held SPT in the client, API version in sync",
       "scores": {
         "d": 3,
@@ -8417,9 +8417,16 @@
         "The client provider accepts :spt as a binary or a 1-arity function given the charge terms, exclusive with :secret_key / :payment_method, and refuses an empty result",
         "Server and client pin the same Stripe API version, verified against the Stripe test API in an integration test"
       ],
+      "shipped_in": "325d0b508ed24e7ce8ecc327ae207e3c9922328f",
       "body": "mpp-specs #429 (981eec3, refs/mpp-specs/specs/methods/stripe/draft-stripe-charge-00.md) adds optional methodDetails.livemode; mppx #1441 (b5f98ea) emits it and the client refuses a mismatch (refs/mppx/src/stripe/client/Charge.ts). Ours emits only networkId and paymentMethodTypes (lib/mpp/methods/stripe.ex challenge_method_details/1) and the client ignores the field; a cross-mode payment fails late at Stripe with a wasted SPT. mppx #1433 (bdd9fc2) lets the client pay with an SPT the caller already holds; ours always creates one (lib/mpp/client/providers/stripe.ex). Separately the server pins Stripe-Version 2026-02-25.preview while our client and mppx (refs/mppx/src/stripe/internal/constants.ts) use 2026-07-29.preview, against the comment that says to keep them in sync; confirm the newer version against the live test API before changing it.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "Emitted methodDetails.livemode when set, added client livemode mismatch check and :spt binary/function option, and synced server/client Stripe-Version to 2026-07-29.preview verified live against Stripe test API.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-206",
       "cross_repo": []
     },
     {
