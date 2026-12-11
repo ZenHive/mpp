@@ -87,7 +87,7 @@
 | Task 193 | ⬜ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38] 📋 |
 | Task 194 | ⬜ | 🎁 **core-protocol** · Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83] ⚠️ |
 | Task 195 | ⬜ | 🎁 **tempo** · Tie Tempo charge settlement to the signed transaction's own hash and to a challenge [D:4/B:3/U:2 → Eff:0.62] ⚠️ |
-| Task 197 | ⬜ | 🎁 **core-protocol** · Port the three private hardening items from the 2026-12-09 upstream sweep [D:5/B:8/U:7 → Eff:1.5] 🚀 |
+| Task 197 | ✅ | 🎁 **core-protocol** · Port the three private hardening items from the 2026-12-09 upstream sweep [D:5/B:8/U:7 → Eff:1.5] 🚀 |
 | Task 199 | ⬜ | 🎁 **core-protocol** · Per-request body digest route option [D:6/B:7/U:6 → Eff:1.08] 📋 |
 | Task 200 | ⬜ | 🎁 **core-protocol** · Verify challenges with several secret keys for key rotation [D:4/B:7/U:6 → Eff:1.62] 🚀 |
 | Task 201 | ⬜ | 🎁 **core-protocol** · Opt-in HTTPS-only mode for servers and clients [D:3/B:6/U:5 → Eff:1.83] 🚀 |

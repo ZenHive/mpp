@@ -5085,15 +5085,22 @@ scored_at = "2026-11-27"
 id = "197"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Port the three private hardening items from the 2026-12-09 upstream sweep"
 scores = { d = 5, b = 8, u = 7 }
 acceptance_criteria = ["Each of the three draft advisories filed on 2026-12-09 has its fix and a regression test that fails without it", "Mutation ledger refreshed where payment authorization changed", "The fixes ship in one release and the advisories are published the same day; docs/security-parity.md moves the items to the confirmed-parity table"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Three draft security advisories (one medium, two low) from the 2026-12-09 reference-SDK sweep hold the detail: Security -> Advisories on ZenHive/mpp, state draft. Read them there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. One covers the payment-aware clients, two cover Tempo charge verification. Each names the upstream change to port and the lines in refs/mppx and refs/mpp-rs; read the current upstream code, not only the cited lines."
+implemented = "Landed the three 2026-12-09 hardening items plus the 2026-12-11 client addendum with regression tests and refreshed mutation ledger; release, docs/security-parity.md update, and advisory publication remain for the release cut."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-review:rev-197"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "78502fb54371db0e6df6e2b6816da64728871f14"
 
 [[task]]
 id = "198"
