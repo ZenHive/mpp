@@ -8535,7 +8535,7 @@
       "id": "210",
       "phase": 4,
       "bundle": "tempo",
-      "status": "pending",
+      "status": "done",
       "title": "Tempo proof credentials: verify proofs from pre-authorized access keys",
       "scores": {
         "d": 5,
@@ -8558,9 +8558,16 @@
       "out_of_scope": [
         "Anything Task 209 covers"
       ],
+      "shipped_in": "ee1748d0f5d6b9d423578c373a6336d5fda5920f",
       "body": "mppx #1465 (4235c20, refs/mppx/src/tempo/server/Charge.ts, mode allowAccessKey) verifies a TIP-1165 pre-authorized signature on zero-amount proof credentials. Ours rejects such a proof: lib/mpp/methods/tempo.ex verify_proof_access_key_authorization/5 ends in AccessKey.fetch_active/3, which needs the key on chain, and ProofSignature.decode handles prefixes 1 to 4 only. Nothing is accepted that should not be, we only refuse a valid client. Reuse MPP.Methods.Tempo.KeyAuthorization for the bundled authorization. Read the current mppx and mpp-rs sources for the layout; do not take byte offsets from memory.",
       "created_at": "2026-12-10",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-10",
+      "implemented": "Verified TIP-1165 pre-authorized access-key proof signatures reusing MPP.Methods.Tempo.KeyAuthorization, cross-validated against ox/tempo via QuickBEAM, and pinned with a live Moderato integration test.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-210",
       "cross_repo": []
     },
     {
