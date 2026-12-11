@@ -5340,15 +5340,22 @@ shipped_in = "873a487191fe5930e9a761587bccd9e3c551ccf5"
 id = "212"
 phase = 10
 bundle = "client-sdk"
-status = "pending"
+status = "done"
 title = "MPP.Client.Req: return the 402 unpaid when the request body cannot be sent again"
 scores = { d = 3, b = 5, u = 5 }
 acceptance_criteria = ["A request whose body is not a binary or iodata is not paid unless the caller opts in that the body can be enumerated again; the 402 is returned as is", "Binary, iodata and form/json bodies are paid and retried as today", "A test with a single-use stream body proves no provider call happens", "The MPP.Client.Spend moduledoc states that network fees paid in the charged asset are not counted against the limits"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mppx #1484 (7af7c5b, refs/mppx/src/client/internal/Fetch.ts isSingleUseBody) returns a 402 unpaid when the first request already consumed a body that can be read only once, because the paid retry could not send it again. MPP.Client.Req never looks at request.body and re-runs the same struct for the paid retry (lib/mpp/client/req.ex pay_and_retry/4), so a single-use Enumerable would be paid for and then sent empty or partial. Elixir cannot tell a re-enumerable stream from a single-use one, hence the opt-in instead of detection. Second item, docs only: mpp-rs #829 counts Zone withdrawal fees in limits and documents that network fees are not counted; we have no Zone client, and unsponsored Tempo charges pay gas in the charge currency (lib/mpp/client/providers/tempo.ex fee_token) outside the Spend check, which the moduledoc should say."
+implemented = "Added pre-adapter body replayability check in MPP.Client.Req (returning 402 unpaid for non-iodata bodies unless :replayable_body opt-in is set, before challenge selection) and documented network-fee exclusion in MPP.Client.Spend moduledoc."
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
+verification_ref = "herdr-review:rev-212"
 created_at = "2026-12-10"
 scored_at = "2026-12-10"
+done_at = "2026-12-11"
+shipped_in = "bac6a0b107b791dae3e55fd3ac427646a5ce9db3"
 
 [bundles.testnet-funding]
 phase = 1
