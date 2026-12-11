@@ -5212,15 +5212,22 @@ shipped_in = "70fe7652a2e576e12ac03c9b6276d049f3dc9a87"
 id = "203"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Answer 404/410 without settling when the resource is gone after a credential"
 scores = { d = 3, b = 5, u = 4 }
 acceptance_criteria = ["MPP.Plug offers a way to learn the resource is gone before the credential is consumed or settled, and then answers 404 or 410 without a challenge", "The README documents the plug ordering that achieves the same without the hook", "A test shows no dedup mark and no settlement for such a request"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mpp-specs #422 (5dbfa3e) adds a MUST (req-core-101, refs/mpp-specs/specs/core/draft-httpauth-payment-01.md): with a valid credential and a missing resource the server does not consume or settle and answers 404/410 without a challenge. MPP.Plug verifies and settles before the downstream handler runs and has no existence hook (lib/mpp/plug.ex). A host complies today only by resolving the resource in a plug mounted before MPP.Plug. Decide between documenting that ordering alone and an optional pre-settlement callback; read the spec text first."
+implemented = "Added optional :resource_check 1-arity callback to MPP.Plug (native via Verifier.verify/3 and x402 via MPP.X402.Plug) returning 404/410 with Cache-Control: no-store and no challenge before dedup mark or settlement; documented both :resource_check and mounting a lookup plug before MPP.Plug in README.md"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "format, compile --warnings-as-errors, 282/282 focused plug/x402/verifier/telemetry tests, Claude review APPROVE"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "6074e0b03db2e95a3c44b57c9633c848ade50aa7"
 
 [[task]]
 id = "204"
