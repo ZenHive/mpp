@@ -8230,7 +8230,7 @@
       "id": "200",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Verify challenges with several secret keys for key rotation",
       "scores": {
         "d": 4,
@@ -8250,9 +8250,16 @@
         "A challenge issued under the previous key verifies after rotation on Plug, MCP, JSON-RPC and WebSocket transports and in the pre-body binding check",
         "A challenge under an unlisted key is rejected"
       ],
+      "shipped_in": "cb06f976460778e196a337d28b12e525b45cc17a",
       "body": "secret_key is one binary (lib/mpp/plug.ex, lib/mpp/verifier.ex, lib/mpp/challenge.ex), so rotating it invalidates every in-flight challenge, including ones already paid on-chain. mppx #1411 (c3c90b1, refs/mppx/src/Challenge.ts verify with several secrets) and mpp-rs #783 (a155d38, refs/mpp-rs/src/server/mpp.rs previous secret keys) accept current plus previous keys. Keep the constant-time comparison per key and do not short-circuit across keys.",
       "created_at": "2026-12-08",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-08",
+      "implemented": "secret_key accepts a single binary or non-empty list of keys; issues with first key, validates all keys at init, and verifies against every key without short-circuiting using constant-time comparison across Plug, MCP, JSON-RPC, WebSocket, and pre-body binding checks",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "format, compile --warnings-as-errors, 496/496 + 465/465 focused unit & MCP cross-validation tests, Codex review APPROVE",
       "cross_repo": []
     },
     {
