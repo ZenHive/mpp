@@ -5261,7 +5261,7 @@ scored_at = "2026-12-08"
 id = "209"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Port the private hardening items from the 2026-12-11 upstream sweep"
 scores = { d = 6, b = 7, u = 6 }
 acceptance_criteria = ["Each of the two draft advisories filed on 2026-12-11 has its fix and a regression test that fails without it", "The addendum dated 2026-12-11 on the medium client advisory from Task 197 is fixed together with that advisory", "On-chain reads the fixes add are pinned by an :integration test against Moderato, and every wire constant is cited from both reference SDKs", "The fixes ship in one release and the advisories are published the same day; docs/security-parity.md moves the items to the confirmed-parity table"]
@@ -5269,8 +5269,15 @@ out_of_scope = ["Publishing the advisories before the patched release"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Two draft security advisories (both low) from the 2026-12-11 reference-SDK sweep hold the detail: Security -> Advisories on ZenHive/mpp, state draft. Read them there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. One covers Tempo signature verification (charge and session), one covers session credentials. The medium client advisory from Task 197 also got an addendum on the same date; do it with Task 197 or here, once. Each advisory names the upstream commits to read; read the reference SDKs at their current head rather than at the cited commit. Blast radius: payment authorization and session state, so focused tests plus the mutation campaign where authorization dispatch changes."
+implemented = "Landed the two 2026-12-11 hardening items (client addendum already landed in Task 197) with regression tests, live Moderato precompile integration test, and refreshed mutation ledger; release, docs/security-parity.md update, and advisory publication remain for the release cut."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-review:rev-209"
 created_at = "2026-12-10"
 scored_at = "2026-12-10"
+done_at = "2026-12-11"
+shipped_in = "908981363614f48a607144c8af6e0c105f5d69d6"
 
 [[task]]
 id = "210"

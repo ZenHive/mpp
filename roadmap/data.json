@@ -8475,7 +8475,7 @@
       "id": "209",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Port the private hardening items from the 2026-12-11 upstream sweep",
       "scores": {
         "d": 6,
@@ -8498,9 +8498,16 @@
       "out_of_scope": [
         "Publishing the advisories before the patched release"
       ],
+      "shipped_in": "908981363614f48a607144c8af6e0c105f5d69d6",
       "body": "Two draft security advisories (both low) from the 2026-12-11 reference-SDK sweep hold the detail: Security -> Advisories on ZenHive/mpp, state draft. Read them there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. One covers Tempo signature verification (charge and session), one covers session credentials. The medium client advisory from Task 197 also got an addendum on the same date; do it with Task 197 or here, once. Each advisory names the upstream commits to read; read the reference SDKs at their current head rather than at the cited commit. Blast radius: payment authorization and session state, so focused tests plus the mutation campaign where authorization dispatch changes.",
       "created_at": "2026-12-10",
+      "done_at": "2026-12-11",
       "scored_at": "2026-12-10",
+      "implemented": "Landed the two 2026-12-11 hardening items (client addendum already landed in Task 197) with regression tests, live Moderato precompile integration test, and refreshed mutation ledger; release, docs/security-parity.md update, and advisory publication remain for the release cut.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-209",
       "cross_repo": []
     },
     {
