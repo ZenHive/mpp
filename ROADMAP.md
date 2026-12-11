@@ -94,6 +94,8 @@
 | Task 202 | ✅ | 🎁 **core-protocol** · Match reference strictness for null credential fields and challenge parsing [D:2/B:4/U:4 → Eff:2.0] 🎯 |
 | Task 203 | ✅ | 🎁 **core-protocol** · Answer 404/410 without settling when the resource is gone after a credential [D:3/B:5/U:4 → Eff:1.5] 🚀 |
 | Task 209 | ✅ | 🎁 **core-protocol** · Port the private hardening items from the 2026-12-11 upstream sweep [D:6/B:7/U:6 → Eff:1.08] 📋 |
+| Task 213 | ⬜ | 🎁 **core-protocol** · Port the private hardening item from the 2026-12-12 upstream sweep [D:3/B:6/U:6 → Eff:2.0] 🎯 |
+| Task 214 | ⬜ | 🎁 **core-protocol** · Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency [D:4/B:5/U:5 → Eff:1.25] 📋 |
 <!-- TASKS:END -->
 
 ---

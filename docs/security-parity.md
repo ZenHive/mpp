@@ -245,6 +245,10 @@ open-items note below).
 | mppx #1475 (commit ba336c1) / mpp-rs #826 (commit b5217ca) session client amounts from confirmed state | A session client planning from server-reported deposits | Not applicable: no session client |
 | mpp-rs #829 (commit 04608e6) Zone withdrawal fees in spending limits | A Zone fee outside the caller's limit | Not applicable: no Zone client |
 | mppx #1468 (commit 96c53f0) / #1473 (commit de7cb90) / #1474 (commit e5028fb) / #1478 (commit f70a48d) CLI and identity requests | CLI payment summaries and retries, identity issuer requests | Not applicable: no payment CLI and no identity extension |
+| mppx #1477 (commit 5058169) retired root key signatures in session close and ERC-8004 | A close authorized by a payer root key after the account registered a config | A close signed by a payer distinct from the voucher signer needs a zero config commitment read at `latest`, and a failed read rejects the close (`GHSA-8vp9-4w6x-q253`, 0.28.0) — `session/actions.ex`; no ERC-8004 identity extension |
+| mppx #1485 (commit 3a4e938) sponsored session transactions capped per payer | A payer using up a sponsor's fees with opens, top-ups and closes that capture nothing | Not applicable: the session layer sponsors and broadcasts nothing; open verification and close settlement are application callbacks (`verify_open`, `settle_close`) — `session/actions.ex` |
+| mppx #1479 (commit 3351a39) / #1481 (commit 866fcb1) / #1487 (commit 02bffea) / mpp-rs #832 (commit a8a85e4) proxy route matching, proxy body bounds, CLI dependencies | An encoded path priced as another route; an unbounded request body read without a credential | Not applicable: no proxy or CLI. `MPP.Plug` is mounted on a route the host router already matched on the decoded path, and a challenge is sent without reading the body |
+| mppx #1486 (commit 5b39cb7) Zone retries held back while a withdrawal is unresolved | A Zone payment paid twice | Not applicable: no Zone client |
 
 ## 📋 Tracked as roadmap work (parity pending)
 
@@ -267,13 +271,14 @@ open-items note below).
 | Proofs from pre-authorized access keys (mppx #1465) | ✓ Task 210 (0.28.0): TIP-1165 pre-authorized access-key verification for zero-amount Tempo proofs |
 | Any replayed PaymentIntent reported as a replayed credential (mpp-rs #825) | ✓ Task 211 (0.28.0): `Idempotent-Replayed` checked before PaymentIntent status in `MPP.Methods.Stripe` |
 | No payment for a request whose body cannot be sent again (mppx #1484) | ✓ Task 212 (0.28.0): `MPP.Client.Req` skips paying non-replayable bodies; `MPP.Client.Spend` documents gas exclusion |
+| OUSD first in the default Tempo fee tokens (mppx #1491, commit c1ac9c8) | 📋 **Task 214**: default sponsor allowlist and client fee-token fallback; today stricter than upstream (pathUSD plus the chain default) |
 | Session integrity parity for published upstream advisories | 📋 **Task 50** (done) built the session machinery; residual hardening is tracked as counted open items, never enumerated here |
 
 ---
 
 ## Open hardening items
 
-**0 open items** as of 2026-12-11.
+**1 open item** as of 2026-12-12 (low, client side; private draft advisory, scheduled as Task 213).
 
 Previously resolved items: the five draft advisories from the 2026-12-09 and 2026-12-11 upstream sweeps (Tasks 197 and 209) shipped in 0.28.0 and were published the same day (`GHSA-3jq8-c4v9-8rgc`, `GHSA-m9cm-wcwc-4597`, `GHSA-997m-qqc7-78jr`, `GHSA-8vp9-4w6x-q253`, `GHSA-wvfm-h2f7-fmh6`).
 
