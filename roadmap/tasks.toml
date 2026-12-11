@@ -5268,15 +5268,22 @@ shipped_in = "325d0b508ed24e7ce8ecc327ae207e3c9922328f"
 id = "207"
 phase = 12
 bundle = "client-sdk"
-status = "pending"
+status = "done"
 title = "x402: Tempo facilitator nonce-v1 recipient binding and facilitator resource handling"
 scores = { d = 5, b = 5, u = 4 }
 acceptance_criteria = ["For an offer with extra.tempoSettlementBinding nonce-v1 the client signs the derived nonce and sends payload.tempoSettlementSalt; an offer it cannot bind is declined", "The server verifies the derived nonce against the salt and forwards the salt to the facilitator", "The derivation is cross-validated against mppx through QuickBEAM, since mpp-rs and the specs have no second reference", "The facilitator receives the route's advertised resource when the client sends none, without query string or fragment"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mppx #1432 (2f51065, refs/mppx/src/x402/internal/TempoSettlement.ts) binds the EIP-3009 nonce to the Tempo settlement recipient: a keccak over a domain string, chain id, extra.tempoSettlement and a salt, with the salt sent as payload.tempoSettlementSalt. We implement neither side: MPP.X402.Nonce has only :random and :extension_bound, the client signs an unbound nonce (lib/mpp/x402/exact.ex) and the server drops the salt (lib/mpp/x402/headers.ex parse_exact_payload), so both directions fail closed against the Tempo facilitator. There is only one reference for this wire format; take every constant from the current mppx source and pin it with a cross-validation test, not from this text. mppx #1392 (fbd88a7, refs/mppx/src/x402/server/EvmCharge.ts) also defaults the resource to the route's and strips query and fragment before it goes to the facilitator; ours forwards the client's value unchanged (lib/mpp/x402/plug.ex)."
+implemented = "Client derives Tempo nonce-v1 commitment and sends payload.tempoSettlementSalt while declining unbindable offers; server verifies derived nonce against salt and forwards salt plus route resource stripped of query and fragment to facilitator; QuickBEAM cross-validation pins derivation against refs/mppx"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "format, compile --warnings-as-errors, 86/86 x402 unit tests, 3/3 QuickBEAM cross-validation tests vs refs/mppx, independent viem probe, Claude review APPROVE"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "d033a60f9399c03640b9802b42c8b7e02209ebe8"
 
 [[task]]
 id = "208"
