@@ -88,6 +88,74 @@ defmodule MPP.X402.PlugTest do
       refute_received {:verify, _payload, _requirements}
       refute_received {:settle, _payload, _requirements}
     end
+
+    test "both facilitator calls receive the advertised or echoed resource without query and fragment" do
+      resource = %{"url" => @url <> "?item=1#part"}
+      opts = plug_opts(self(), resource: resource)
+      signed = signed_payload(opts)
+      assert signed["resource"] == resource
+
+      plain = Map.delete(signed, "extensions")
+      enriched = Map.put(resource, "description", "A paid route.")
+
+      for {payload, expected} <- [
+            {signed, %{"url" => @url}},
+            {Map.delete(plain, "resource"), %{"url" => @url}},
+            {Map.put(plain, "resource", enriched), %{enriched | "url" => @url}}
+          ] do
+        assert settle(opts, payload).status == 200
+        assert_received {:verify, %{"resource" => ^expected}, _}
+        assert_received {:settle, %{"resource" => ^expected}, _}
+      end
+
+      changed_query = put_in(plain, ["resource", "url"], @url <> "?item=2#part")
+      assert problem_detail(settle(opts, changed_query)) =~ "resource_mismatch"
+      refute_received {:verify, _, _}
+    end
+  end
+
+  describe "Tempo settlement recipient binding" do
+    setup do
+      accept =
+        @accept
+        |> put_in(["extra", "tempoSettlement"], "0x5555555555555555555555555555555555555555")
+        |> put_in(["extra", "tempoSettlementBinding"], "nonce-v1")
+
+      %{opts: plug_opts(self(), accepts: [accept])}
+    end
+
+    test "forwards a verified commitment and its salt with or without route binding", %{opts: opts} do
+      signed = signed_payload(opts)
+      %{"authorization" => %{"nonce" => nonce}, "tempoSettlementSalt" => salt} = signed["payload"]
+
+      for payload <- [signed, Map.delete(signed, "extensions")] do
+        assert settle(opts, payload).status == 200
+        assert_received {:verify, %{"payload" => forwarded}, _}
+        assert forwarded["tempoSettlementSalt"] == salt
+        assert forwarded["authorization"]["nonce"] == nonce
+        assert_received {:settle, %{"payload" => ^forwarded}, _}
+      end
+    end
+
+    test "rejects a missing or mismatched salt before either facilitator call", %{opts: opts} do
+      signed = signed_payload(opts)
+
+      for payload <- [signed, Map.delete(signed, "extensions")] do
+        missing = update_in(payload, ["payload"], &Map.delete(&1, "tempoSettlementSalt"))
+        assert problem_detail(settle(opts, missing)) =~ "invalid_tempo_salt"
+
+        changed = put_in(payload, ["payload", "tempoSettlementSalt"], X402.Nonce.random())
+        assert problem_detail(settle(opts, changed)) =~ "nonce_mismatch"
+      end
+
+      changed_route = put_in(signed, ["extensions", "mppx", "info", "nonce"], "changed")
+      assert problem_detail(settle(opts, changed_route)) =~ "nonce_mismatch"
+
+      bad_prefix = update_in(signed, ["payload", "authorization", "nonce"], &String.upcase/1)
+      assert problem_detail(settle(opts, bad_prefix)) =~ "nonce_mismatch"
+      refute_received {:verify, _, _}
+      refute_received {:settle, _, _}
+    end
   end
 
   describe "route binding" do
@@ -739,8 +807,10 @@ defmodule MPP.X402.PlugTest do
 
   defp plug_opts(parent, overrides \\ []) do
     x402 =
-      [facilitator: facilitator(parent), accepts: [@accept], resource: %{"url" => @url}] ++
-        Keyword.take(overrides, [:extensions, :route_binding, :digest, :opaque])
+      Keyword.merge(
+        [facilitator: facilitator(parent), accepts: [@accept], resource: %{"url" => @url}],
+        Keyword.take(overrides, [:accepts, :resource, :extensions, :route_binding, :digest, :opaque])
+      )
 
     PaymentPlug.init(
       secret_key: "x402-plug-secret-xxxxxxxxxxxxxxx",

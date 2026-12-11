@@ -23,15 +23,14 @@ defmodule MPP.X402.Exact do
   @doc """
   Sign an x402 exact PAYMENT-SIGNATURE payload for a synthetic challenge.
 
-  Uses Task 40's `Authorization.sign_transfer/2` with a random nonce, or an
-  extension-bound nonce when the offer advertised `extensions.mppx`.
+  With Tempo `nonce-v1`, the random or route-bound nonce salts the commitment
+  to the settlement recipient.
   """
   @spec sign(Challenge.t(), map()) :: {:ok, map()} | {:error, term()}
   def sign(%Challenge{} = challenge, config) when is_map(config) do
     with {:ok, prepared} <- prepare(challenge, config),
          {:ok, from} <- payer(config),
          {:ok, to} <- Address.normalize(prepared.accepted["payTo"]),
-         {:ok, chain_id} <- X402.chain_id(prepared.accepted["network"]),
          {:ok, value} <- parse_amount(prepared.accepted["amount"]),
          now = System.system_time(:second),
          authorization = %{
@@ -48,7 +47,7 @@ defmodule MPP.X402.Exact do
                currency: prepared.accepted["asset"],
                name: prepared.name,
                version: prepared.version,
-               chain_id: chain_id,
+               chain_id: prepared.chain_id,
                from: from,
                to: to,
                value: value,
@@ -61,7 +60,12 @@ defmodule MPP.X402.Exact do
       payload = %{
         "x402Version" => X402.version(),
         "accepted" => prepared.accepted,
-        "payload" => %{"signature" => signature, "authorization" => authorization}
+        "payload" =>
+          maybe_put(
+            %{"signature" => signature, "authorization" => authorization},
+            "tempoSettlementSalt",
+            prepared.tempo_salt
+          )
       }
 
       payload =
@@ -79,19 +83,23 @@ defmodule MPP.X402.Exact do
          {:ok, accepted} <- Headers.parse_requirements(request),
          :ok <- Headers.reject_permit2(accepted),
          {:ok, resource} <- require_resource(request),
-         :ok <- assert_policy(config, accepted),
-         {:ok, name, version} <- eip3009_domain(accepted) do
-      extensions = prepare_extensions(request["extensions"])
-      nonce = nonce_for(accepted, resource, extensions)
-
+         {:ok, chain_id} <- X402.chain_id(accepted["network"]),
+         :ok <- assert_policy(config, accepted, chain_id),
+         {:ok, name, version} <- eip3009_domain(accepted),
+         {:ok, recipient} <- Nonce.tempo_recipient(accepted),
+         extensions = prepare_extensions(request["extensions"]),
+         base_nonce = nonce_for(accepted, resource, extensions),
+         {:ok, nonce, tempo_salt} <- bind_recipient(chain_id, recipient, base_nonce) do
       {:ok,
        %{
          accepted: accepted,
+         chain_id: chain_id,
          resource: resource,
          extensions: extensions,
          name: name,
          version: version,
-         nonce: nonce
+         nonce: nonce,
+         tempo_salt: tempo_salt
        }}
     else
       false -> {:error, :not_x402_challenge}
@@ -110,6 +118,12 @@ defmodule MPP.X402.Exact do
   end
 
   defp nonce_for(_accepted, _resource, _extensions), do: Nonce.random()
+
+  defp bind_recipient(_chain_id, nil, nonce), do: {:ok, nonce, nil}
+
+  defp bind_recipient(chain_id, recipient, salt) do
+    with {:ok, nonce} <- Nonce.tempo_bound(chain_id, recipient, salt), do: {:ok, nonce, salt}
+  end
 
   defp require_resource(%{"resource" => %{"url" => url} = resource}) when is_binary(url) and url != "" do
     {:ok, resource}
@@ -130,9 +144,8 @@ defmodule MPP.X402.Exact do
 
   defp eip3009_domain(_accepted), do: {:error, :missing_eip3009_domain}
 
-  defp assert_policy(config, accepted) do
-    with {:ok, chain_id} <- X402.chain_id(accepted["network"]),
-         :ok <- allowed_network(config, chain_id),
+  defp assert_policy(config, accepted, chain_id) do
+    with :ok <- allowed_network(config, chain_id),
          :ok <- allowed_amount(config, accepted) do
       allowed_currency(config, accepted)
     end

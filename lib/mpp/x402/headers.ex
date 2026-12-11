@@ -10,12 +10,14 @@ defmodule MPP.X402.Headers do
 
   use Descripex, namespace: "/x402"
 
+  alias MPP.X402.Nonce
+
   @payment_required "PAYMENT-REQUIRED"
   @payment_signature "PAYMENT-SIGNATURE"
   @payment_response "PAYMENT-RESPONSE"
   @max_header_len 16 * 1024
   @evm_network_prefix "eip155:"
-  @atomic_amount ~r/\A\d+\z/
+  @decimal_digits ~r/\A[0-9]+\z/
 
   api(:payment_required_header, "Return the x402 payment-required HTTP field name.",
     returns: %{type: :string, description: "`PAYMENT-REQUIRED`"}
@@ -240,10 +242,11 @@ defmodule MPP.X402.Headers do
     with 2 <- value["x402Version"],
          {:ok, accepted} <- parse_requirements(value["accepted"]),
          :ok <- reject_permit2(accepted),
-         {:ok, payload} <- parse_exact_payload(value["payload"]) do
+         {:ok, payload} <- parse_exact_payload(value["payload"]),
+         {:ok, resource} <- optional_resource(value) do
       {:ok,
        %{"x402Version" => 2, "accepted" => accepted, "payload" => payload}
-       |> maybe_put("resource", resource_or_nil(value["resource"]))
+       |> maybe_put("resource", resource)
        |> maybe_put_extensions(value["extensions"])}
     else
       {:error, reason} -> {:error, reason}
@@ -277,14 +280,8 @@ defmodule MPP.X402.Headers do
 
   defp parse_resource(_other), do: {:error, :invalid_resource}
 
-  defp resource_or_nil(nil), do: nil
-
-  defp resource_or_nil(resource) do
-    case parse_resource(resource) do
-      {:ok, parsed} -> parsed
-      {:error, _reason} -> nil
-    end
-  end
+  defp optional_resource(%{"resource" => resource}), do: parse_resource(resource)
+  defp optional_resource(_value), do: {:ok, nil}
 
   defp parse_exact_payload(%{"authorization" => authorization, "signature" => signature} = payload)
        when is_map(authorization) and is_binary(signature) do
@@ -293,27 +290,33 @@ defmodule MPP.X402.Headers do
          {:ok, value} <- require_atomic(authorization, "value"),
          {:ok, valid_after} <- require_atomic(authorization, "validAfter"),
          {:ok, valid_before} <- require_atomic(authorization, "validBefore"),
-         {:ok, nonce} <- require_string(authorization, "nonce") do
+         {:ok, nonce} <- require_string(authorization, "nonce"),
+         {:ok, salt} <- optional_tempo_salt(payload) do
       {:ok,
-       maybe_put_extensions(
-         %{
-           "signature" => signature,
-           "authorization" => %{
-             "from" => from,
-             "to" => to,
-             "value" => value,
-             "validAfter" => valid_after,
-             "validBefore" => valid_before,
-             "nonce" => nonce
-           }
-         },
-         payload["extensions"]
-       )}
+       %{
+         "signature" => signature,
+         "authorization" => %{
+           "from" => from,
+           "to" => to,
+           "value" => value,
+           "validAfter" => valid_after,
+           "validBefore" => valid_before,
+           "nonce" => nonce
+         }
+       }
+       |> maybe_put("tempoSettlementSalt", salt)
+       |> maybe_put_extensions(payload["extensions"])}
     end
   end
 
   defp parse_exact_payload(%{"permit2Authorization" => _}), do: {:error, :unsupported_transfer_method}
   defp parse_exact_payload(_other), do: {:error, :invalid_payment_payload}
+
+  defp optional_tempo_salt(%{"tempoSettlementSalt" => salt}) do
+    with {:ok, _bytes} <- Nonce.decode_tempo_salt(salt), do: {:ok, salt}
+  end
+
+  defp optional_tempo_salt(_payload), do: {:ok, nil}
 
   defp encode_json(value) do
     {:ok, value |> Jason.encode!() |> Base.encode64()}
@@ -342,7 +345,7 @@ defmodule MPP.X402.Headers do
     end
   end
 
-  defp evm_network?(@evm_network_prefix <> rest), do: match?({_id, ""}, Integer.parse(rest))
+  defp evm_network?(@evm_network_prefix <> rest), do: Regex.match?(@decimal_digits, rest)
 
   defp evm_network?(_other), do: false
 
@@ -363,7 +366,7 @@ defmodule MPP.X402.Headers do
   defp require_atomic(map, key) do
     case map[key] do
       value when is_binary(value) ->
-        if Regex.match?(@atomic_amount, value), do: {:ok, value}, else: {:error, :invalid_header}
+        if Regex.match?(@decimal_digits, value), do: {:ok, value}, else: {:error, :invalid_header}
 
       _other ->
         {:error, :invalid_header}

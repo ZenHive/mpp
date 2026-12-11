@@ -2,20 +2,22 @@ defmodule MPP.X402.CrossValidationTest do
   @moduledoc """
   SDK-compatibility checks against `refs/mppx/src/x402`.
 
-  Protocol authority remains the official x402 v2 spec and live facilitator
-  traffic. These tests only pin the mppx surface Task 81 must match.
+  The Tempo facilitator's nonce-v1 wire format is defined by mppx.
   """
 
   use ExUnit.Case, async: true
+
+  alias MPP.X402.Nonce
 
   @moduletag :cross_validation
 
   @types "refs/mppx/src/internal/x402/Types.ts"
   @exact "refs/mppx/src/x402/client/Exact.ts"
+  @tempo_settlement "refs/mppx/src/x402/internal/TempoSettlement.ts"
   @transport "refs/mppx/src/client/Transport.ts"
   @x402_protocol "refs/mppx/src/client/internal/protocols/X402.ts"
 
-  test "mppx ships scheme exact only and random-or-extension-bound nonces" do
+  test "mppx ships scheme exact with random and route-bound nonce inputs" do
     types = read!(@types)
     exact = read!(@exact)
 
@@ -26,6 +28,31 @@ defmodule MPP.X402.CrossValidationTest do
     assert exact =~ "randomAuthorizationNonce()"
     assert exact =~ "RouteBinding.nonce("
     refute exact =~ "challengeHash"
+  end
+
+  test "Tempo recipient-bound nonces match the mppx implementation in QuickBEAM" do
+    rt = start_supervised!({QuickBEAM, apis: :browser})
+
+    {bundle, status} =
+      System.cmd("npx", [
+        "esbuild",
+        @tempo_settlement,
+        "--bundle",
+        "--format=iife",
+        "--target=es2020",
+        "--global-name=TempoSettlement"
+      ])
+
+    assert status == 0, "Failed to bundle #{@tempo_settlement} with esbuild"
+    assert {:ok, _} = QuickBEAM.eval(rt, bundle <> "\nglobalThis.tempoNonce = TempoSettlement.nonce; void 0")
+
+    for {chain_id, recipient, salt} <- [
+          {84_532, "0x5555555555555555555555555555555555555555", "0x" <> String.duplicate("11", 32)},
+          {8453, "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "0x" <> String.duplicate("00", 31) <> "fe"}
+        ] do
+      assert {:ok, expected} = QuickBEAM.call(rt, "tempoNonce", [%{chainId: chain_id, recipient: recipient, salt: salt}])
+      assert {:ok, ^expected} = Nonce.tempo_bound(chain_id, recipient, salt)
+    end
   end
 
   test "mppx HTTP transport collects native Payment and x402 offers together" do

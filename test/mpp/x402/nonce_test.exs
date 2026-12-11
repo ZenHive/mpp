@@ -43,4 +43,17 @@ defmodule MPP.X402.NonceTest do
     assert byte_size(salted["mppx"]["info"]["nonce"]) == 64
     assert salted["mppx"]["schema"] == %{}
   end
+
+  test "Base Sepolia recipient commitment matches the mppx nonce-v1 vector" do
+    recipient = "0x5555555555555555555555555555555555555555"
+    salt = "0x" <> String.duplicate("11", 32)
+
+    assert {:ok, "0x9286faec3a54497fc49e504f7fbd0fe59e160d06cc236489c6a2ee714c596767"} =
+             Nonce.tempo_bound(84_532, recipient, salt)
+  end
+
+  test "a legacy Tempo settlement hint leaves the nonce unbound" do
+    assert {:ok, nil} =
+             Nonce.tempo_recipient(%{"extra" => %{"tempoSettlement" => "0x5555555555555555555555555555555555555555"}})
+  end
 end

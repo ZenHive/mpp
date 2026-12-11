@@ -158,6 +158,7 @@ defmodule MPP.X402.HeadersTest do
           {"scheme", "other", :invalid_requirements},
           {"network", "solana:1", :invalid_requirements},
           {"network", "eip155:bad", :invalid_requirements},
+          {"network", "eip155:+84532", :invalid_requirements},
           {"asset", "", :invalid_header},
           {"amount", "-1", :invalid_header},
           {"amount", 1, :invalid_header},
@@ -174,7 +175,7 @@ defmodule MPP.X402.HeadersTest do
     assert :ok = X402Headers.reject_permit2(%{})
   end
 
-  test "payload validation rejects malformed authorization and strips invalid optional resource" do
+  test "payload validation rejects malformed authorization and malformed resource" do
     for value <- [[], %{}, Map.put(@official_payment_payload, "payload", %{})] do
       assert {:error, :invalid_payment_payload} = X402Headers.decode_payment_signature(encode(value))
     end
@@ -185,9 +186,23 @@ defmodule MPP.X402.HeadersTest do
     invalid = put_in(@official_payment_payload, ["payload", "authorization", "value"], "1.5")
     assert {:error, :invalid_header} = X402Headers.encode_payment_signature(invalid)
 
-    assert {:ok, header} = X402Headers.encode_payment_signature(Map.put(@official_payment_payload, "resource", %{}))
-    assert {:ok, decoded} = X402Headers.decode_payment_signature(header)
-    refute Map.has_key?(decoded, "resource")
+    for resource <- [%{}, nil] do
+      assert {:error, :invalid_resource} =
+               X402Headers.decode_payment_signature(encode(Map.put(@official_payment_payload, "resource", resource)))
+    end
+  end
+
+  test "a supplied Tempo settlement salt must be a 0x-prefixed bytes32" do
+    hex = String.duplicate("aB", 32)
+
+    for salt <- ["0x00", hex, "0X" <> hex, "0x" <> hex <> "00", "0x" <> String.duplicate("zz", 32), nil, 1] do
+      payload = put_in(@official_payment_payload, ["payload", "tempoSettlementSalt"], salt)
+      assert {:error, :invalid_tempo_salt} = X402Headers.decode_payment_signature(encode(payload))
+    end
+
+    payload = put_in(@official_payment_payload, ["payload", "tempoSettlementSalt"], "0x" <> hex)
+    assert {:ok, header} = X402Headers.encode_payment_signature(payload)
+    assert {:ok, ^payload} = X402Headers.decode_payment_signature(header)
   end
 
   test "response parsers preserve failure details and reject malformed responses" do

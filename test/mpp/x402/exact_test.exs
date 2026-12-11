@@ -23,6 +23,11 @@ defmodule MPP.X402.ExactTest do
   }
 
   @config %{private_key: EVMAuthorization.private_key(), networks: [84_532]}
+  @tempo_recipient "0x5555555555555555555555555555555555555555"
+  @tempo_extra Map.merge(@accept["extra"], %{
+                 "tempoSettlementBinding" => "nonce-v1",
+                 "tempoSettlement" => @tempo_recipient
+               })
 
   test "signs a synthetic challenge with a random nonce, not challengeHash" do
     challenge = synthetic_challenge()
@@ -30,18 +35,10 @@ defmodule MPP.X402.ExactTest do
     assert {:ok, payload} = Exact.sign(challenge, @config)
 
     authorization = payload["payload"]["authorization"]
+    refute Map.has_key?(payload["payload"], "tempoSettlementSalt")
     assert authorization["from"] == EVMAuthorization.signer_address()
     assert String.to_integer(authorization["validBefore"]) - String.to_integer(authorization["validAfter"]) == 900
-
-    assert {:ok, parsed} =
-             Authorization.parse_payload(
-               Map.merge(authorization, %{"type" => "authorization", "signature" => payload["payload"]["signature"]})
-             )
-
-    assert {:ok, recovered} =
-             Authorization.recover_authorization(parsed, @accept["asset"], 84_532, "USDC", "2")
-
-    assert Onchain.Address.equal?(recovered, authorization["from"])
+    assert_signed_by_payer(payload)
 
     nonce = authorization["nonce"]
     refute Nonce.challenge_hash?(nonce, challenge.id, challenge.realm)
@@ -149,6 +146,55 @@ defmodule MPP.X402.ExactTest do
 
     assert first["payload"]["authorization"]["nonce"] ==
              Nonce.extension_bound(first["accepted"], first["resource"], first["extensions"])
+  end
+
+  test "nonce-v1 signs the recipient commitment with a fresh salt for each payment" do
+    challenge = challenge_with(%{"extra" => @tempo_extra})
+    assert X402Exact.supports_challenge?(challenge, @config)
+
+    salts =
+      for _ <- 1..2 do
+        assert {:ok, payment} = Exact.sign(challenge, @config)
+        salt = payment["payload"]["tempoSettlementSalt"]
+        assert salt =~ ~r/\A0x[0-9a-f]{64}\z/
+        assert {:ok, nonce} = Nonce.tempo_bound(84_532, @tempo_recipient, salt)
+        assert payment["payload"]["authorization"]["nonce"] == nonce
+        assert_signed_by_payer(payment)
+        salt
+      end
+
+    assert [first, second] = salts
+    refute first == second
+  end
+
+  test "nonce-v1 salts the recipient commitment with the route-bound nonce" do
+    challenge = challenge_with(%{"extra" => @tempo_extra, "extensions" => %{"mppx" => %{"info" => %{}}}})
+    assert {:ok, payment} = Exact.sign(challenge, @config)
+    salt = Nonce.extension_bound(payment["accepted"], payment["resource"], payment["extensions"])
+    assert payment["payload"]["tempoSettlementSalt"] == salt
+    assert {:ok, nonce} = Nonce.tempo_bound(84_532, @tempo_recipient, salt)
+    assert payment["payload"]["authorization"]["nonce"] == nonce
+    assert_signed_by_payer(payment)
+  end
+
+  test "declines offers with invalid Tempo binding parameters before signing" do
+    for {extra, reason} <- [
+          {Map.delete(@tempo_extra, "tempoSettlement"), :invalid_tempo_recipient},
+          {Map.put(@tempo_extra, "tempoSettlement", "0x1234"), :invalid_tempo_recipient},
+          {Map.put(@tempo_extra, "tempoSettlementBinding", "nonce-v2"), :unsupported_tempo_binding}
+        ] do
+      challenge = challenge_with(%{"extra" => extra})
+      refute X402Exact.supports_challenge?(challenge, @config)
+      assert {:error, ^reason} = Exact.sign(challenge, @config)
+    end
+  end
+
+  defp assert_signed_by_payer(%{"payload" => %{"authorization" => authorization, "signature" => signature}}) do
+    assert {:ok, parsed} =
+             Authorization.parse_payload(Map.merge(authorization, %{"type" => "authorization", "signature" => signature}))
+
+    assert {:ok, recovered} = Authorization.recover_authorization(parsed, @accept["asset"], 84_532, "USDC", "2")
+    assert Onchain.Address.equal?(recovered, EVMAuthorization.signer_address())
   end
 
   defp challenge_with(changes) do

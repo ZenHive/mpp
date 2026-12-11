@@ -170,7 +170,8 @@ defmodule MPP.X402.Plug do
          {:ok, accepted, conn} <- bind_route(payload, conn, x402),
          :ok <- reject_native_nonce(payload, conn, x402),
          :ok <- Replay.claim(store, authorization_nonce(payload)),
-         payload = Map.put(payload, "accepted", accepted),
+         resource = payload["resource"] || %{"url" => resource_url(conn, x402)},
+         payload = Map.merge(payload, %{"accepted" => accepted, "resource" => facilitator_resource(resource)}),
          {:ok, verified} <- facilitator_call(:verify, Facilitator.verify(x402.facilitator, payload, accepted)),
          :ok <- require_valid(verified),
          {:ok, settled} <- facilitator_call(:settle, Facilitator.settle(x402.facilitator, payload, accepted)),
@@ -203,7 +204,7 @@ defmodule MPP.X402.Plug do
          :ok <- match_resource(payload, conn, x402, binding),
          :ok <- match_digest(conn, x402),
          :ok <- match_extensions(payload, binding),
-         :ok <- match_extension_nonce(payload, accepted, conn, x402) do
+         :ok <- match_payment_nonce(payload, accepted, conn, x402) do
       {:ok, accepted, conn}
     end
   end
@@ -324,24 +325,38 @@ defmodule MPP.X402.Plug do
 
   defp binding_digest(_key, extension), do: extension
 
-  defp match_extension_nonce(payload, accepted, conn, x402) do
-    extensions = payload["extensions"]
+  defp match_payment_nonce(payload, accepted, conn, x402) do
+    with {:ok, recipient} <- Nonce.tempo_recipient(accepted),
+         {:ok, nonce} <- verify_tempo_nonce(recipient, accepted, payload) do
+      extensions = payload["extensions"]
 
-    case Nonce.contract(extensions) do
-      :extension_bound -> assert_extension_nonce(payload, accepted, conn, x402, extensions)
-      :random -> :ok
+      case Nonce.contract(extensions) do
+        :extension_bound ->
+          compare_nonce(nonce, Nonce.extension_bound(accepted, %{"url" => resource_url(conn, x402)}, extensions))
+
+        :random ->
+          :ok
+      end
     end
   end
 
-  defp assert_extension_nonce(payload, accepted, conn, x402, extensions) do
-    expected = Nonce.extension_bound(accepted, %{"url" => resource_url(conn, x402)}, extensions)
+  defp verify_tempo_nonce(nil, _accepted, payload), do: {:ok, authorization_nonce(payload)}
 
-    if String.downcase(authorization_nonce(payload)) == String.downcase(expected) do
-      :ok
-    else
-      {:error, :nonce_mismatch}
+  defp verify_tempo_nonce(recipient, accepted, payload) do
+    salt = payload["payload"]["tempoSettlementSalt"]
+
+    with {:ok, chain_id} <- X402.chain_id(accepted["network"]),
+         {:ok, expected} <- Nonce.tempo_bound(chain_id, recipient, salt),
+         :ok <- compare_nonce(authorization_nonce(payload), expected) do
+      {:ok, salt}
     end
   end
+
+  defp compare_nonce("0x" <> actual, "0x" <> expected) do
+    if String.downcase(actual, :ascii) == expected, do: :ok, else: {:error, :nonce_mismatch}
+  end
+
+  defp compare_nonce(_actual, _expected), do: {:error, :nonce_mismatch}
 
   defp reject_native_nonce(payload, conn, x402) do
     nonce = authorization_nonce(payload)
@@ -394,6 +409,11 @@ defmodule MPP.X402.Plug do
 
   defp resource_url(_conn, %__MODULE__{resource: %{"url" => url}}) when is_binary(url) and url != "", do: url
   defp resource_url(%Conn{} = conn, _x402), do: Conn.request_url(conn)
+
+  defp facilitator_resource(%{"url" => url} = resource) do
+    uri = URI.parse(url)
+    Map.put(resource, "url", URI.to_string(%{uri | query: nil, fragment: nil, path: uri.path || "/"}))
+  end
 
   defp resource_host(conn, x402) do
     case conn |> resource_url(x402) |> URI.parse() do
