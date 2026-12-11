@@ -5184,15 +5184,22 @@ scored_at = "2026-12-08"
 id = "202"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Match reference strictness for null credential fields and challenge parsing"
 scores = { d = 2, b = 4, u = 4 }
 acceptance_criteria = ["A credential with source: null, or a null expires / digest / description / opaque echo, is rejected", "Headers.parse_challenge/1 skips leading non-Payment schemes like parse_challenges/1 does", "A description containing C0, DEL or C1 characters is refused when formatting a challenge", 'A fee_payer route configured with supported_modes ["push"] raises at init', "Authorization with several schemes has its stale Payment member removed when the challenge selects Payment-Authorization", "Tempo subscription in-flight activation and renewal answers carry Retry-After", "Tests pin the sponsored-swap calldata rejections and a voucher equal to the settled amount being rejected"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Small differences found against mpp-rs #806 (ea4f73b), #811 (06f0217), #788 (bcddafb) and mppx #1408 / #1333. None changes what a valid exchange looks like. lib/mpp/credential.ex treats null as absent where both references reject it (refs/mppx/src/Credential.ts, refs/mpp-rs/src/protocol/core/challenge.rs); lib/mpp/headers.ex escapes control characters in description where mpp-rs refuses them (auth_params.rs) and returns :invalid_scheme for a leading non-Payment scheme in the single-challenge parser; lib/mpp/client/transport/http.ex delete_payment_scheme/2 inspects only the first scheme; mpp-rs refuses a sponsored push-only route at issuance (refs/mpp-rs/src/protocol/methods/tempo/mod.rs). The challenge id still binds the raw request string here while both references bind the JCS form of the decoded request; ours pins the request to canonical form, so leave that as is and note it in the test."
+implemented = "Strict null rejection on credential and echo fields (HTTP/MCP), Headers.parse_challenge/1 skipping leading non-Payment schemes, C0/DEL/C1 control char refusal in challenge description, init-time raise on fee_payer push-only routes, multi-scheme Authorization stale Payment stripping, Retry-After on in-flight Tempo subscription activation/renewal, and pinned tests for sponsored-swap calldata, equal-voucher rejection, and raw-request id binding"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "format, compile --warnings-as-errors, 1471/1471 focused tests + 16/16 QuickBEAM cross-validation tests, post-rebase challenge+mcp check, Claude review APPROVE"
 created_at = "2026-12-08"
 scored_at = "2026-12-08"
+done_at = "2026-12-11"
+shipped_in = "70fe7652a2e576e12ac03c9b6276d049f3dc9a87"
 
 [[task]]
 id = "203"

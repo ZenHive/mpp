@@ -91,7 +91,7 @@
 | Task 199 | ✅ | 🎁 **core-protocol** · Per-request body digest route option [D:6/B:7/U:6 → Eff:1.08] 📋 |
 | Task 200 | ✅ | 🎁 **core-protocol** · Verify challenges with several secret keys for key rotation [D:4/B:7/U:6 → Eff:1.62] 🚀 |
 | Task 201 | ⬜ | 🎁 **core-protocol** · Opt-in HTTPS-only mode for servers and clients [D:3/B:6/U:5 → Eff:1.83] 🚀 |
-| Task 202 | ⬜ | 🎁 **core-protocol** · Match reference strictness for null credential fields and challenge parsing [D:2/B:4/U:4 → Eff:2.0] 🎯 |
+| Task 202 | ✅ | 🎁 **core-protocol** · Match reference strictness for null credential fields and challenge parsing [D:2/B:4/U:4 → Eff:2.0] 🎯 |
 | Task 203 | ⬜ | 🎁 **core-protocol** · Answer 404/410 without settling when the resource is gone after a credential [D:3/B:5/U:4 → Eff:1.5] 🚀 |
 | Task 209 | ✅ | 🎁 **core-protocol** · Port the private hardening items from the 2026-12-11 upstream sweep [D:6/B:7/U:6 → Eff:1.08] 📋 |
 <!-- TASKS:END -->
