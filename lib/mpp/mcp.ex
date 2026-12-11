@@ -31,6 +31,9 @@ defmodule MPP.Mcp do
       the receipt on `result._meta` (or envelope `_meta` when the result is not
       an object), or return a `-32042`/`-32602`/`-32603`/`-32043` error with challenges
 
+  With `digest: true`, MCP challenges omit the digest because the decoded
+  message has no separate request body.
+
   ## Server Helpers
 
   Build JSON-RPC error responses and extract/attach payment data:

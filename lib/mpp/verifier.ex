@@ -34,12 +34,13 @@ defmodule MPP.Verifier do
     * `:charge` — (required) `MPP.Intents.Charge.t()` or `MPP.Intents.Session.t()`
       for this endpoint. `:intent` is accepted as an alias.
     * `:method_config` — (optional) server-only config map, default `%{}`
-    * `:digest` — (optional) expected endpoint digest value
+    * `:digest` — (optional) a static endpoint digest or `true` to require
+      the digest of the current request whenever its body is nonempty
     * `:request_body` — `{:ok, raw_body}`, `:unavailable`, or `:none` for a
       transport without a request body (MCP, JSON-RPC, WebSocket). When the
-      credential's challenge carries a digest, the body's SHA-256 must match it;
-      `:unavailable`, and leaving the option out, fail that check. A challenge
-      without a digest ignores the option
+      credential's challenge carries a digest, the body's SHA-256 must match it.
+      An unavailable or omitted body fails verification if the route uses
+      `digest: true` or the challenge carries a digest.
     * `:opaque` — (optional) expected endpoint opaque value. It is matched as JSON
       without the members reserved for issued challenges (`_mpp_nonce`,
       `_mppx_nonce`, `_mppx_identity`, `_mppx_expiry_grace`); setting one of them
@@ -80,7 +81,7 @@ defmodule MPP.Verifier do
       opts: [
         kind: :value,
         description:
-          "Keyword list: :secret_key (HMAC key, at least 32 bytes), :realm, :method (module), :charge (Charge.t()), :method_config (optional map), :request_body (`{:ok, raw_body}`, `:unavailable` or `:none`; required when the challenge carries a digest)"
+          "Keyword list: :secret_key (HMAC key, at least 32 bytes), :realm, :method (module), :charge (Charge.t()), :method_config (optional map), :digest (static digest or true for per-request binding), :request_body (`{:ok, raw_body}`, `:unavailable` or `:none`)"
       ]
     ],
     returns: %{type: :tagged_tuple, description: "`{:ok, receipt}` on success, `{:error, %Errors{}}` on failure"},
@@ -122,8 +123,8 @@ defmodule MPP.Verifier do
 
     result =
       with :ok <- verify_tier1(credential.challenge, secret_key, realm),
-           :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, digest, opaque),
-           :ok <- check_body_digest(credential.challenge.digest, Keyword.get(opts, :request_body)),
+           :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque),
+           :ok <- verify_digest(credential.challenge, digest, Keyword.get(opts, :request_body)),
            :ok <- check_credential_type(credential, method, charge),
            {:ok, receipt} <- verify_payment(method, credential.payload, charge_for_verify) do
         {:ok, receipt}
@@ -170,16 +171,21 @@ defmodule MPP.Verifier do
     end
   end
 
-  # A digest bound into the challenge must match this request's body (mppx
-  # `matchesBodyDigest`, refs/mppx/src/server/Mppx.ts). A transport without a
-  # request body says so with `:none`; a caller that passes nothing has not
-  # shown the body, which mpp-rs also refuses
-  # (refs/mpp-rs/src/server/mpp/verify.rs).
-  defp check_body_digest(nil, _request_body), do: :ok
-  defp check_body_digest(_digest, :none), do: :ok
+  # A bodiless HTTP request can answer a digest-free challenge or one that
+  # explicitly binds the empty bytes (mpp-rs `verified_body`).
+  defp verify_digest(%Challenge{digest: nil}, true, request_body) when request_body in [:none, {:ok, ""}], do: :ok
+  defp verify_digest(_challenge, true, :none), do: {:error, :digest_mismatch}
+
+  defp verify_digest(%Challenge{digest: digest}, true, request_body), do: check_body_digest(digest, request_body)
+
+  defp verify_digest(%Challenge{digest: digest} = challenge, expected, request_body) do
+    with :ok <- check_digest_match(challenge, expected) do
+      if is_nil(digest) or request_body == :none, do: :ok, else: check_body_digest(digest, request_body)
+    end
+  end
 
   defp check_body_digest(digest, {:ok, body}) when is_binary(body) do
-    if BodyDigest.verify(digest, body) do
+    if is_binary(digest) and BodyDigest.verify(digest, body) do
       :ok
     else
       {:error, Errors.new(:invalid_challenge, "Request body does not match the challenge digest")}
@@ -213,7 +219,7 @@ defmodule MPP.Verifier do
 
   # Tier 2: pinned field safety net — explicit field-by-field comparison against
   # endpoint configuration. Matches mpp-rs `verify_pinned_fields/2` semantics.
-  defp verify_pinned_fields(challenge, method_module, expected_realm, charge, expected_digest, expected_opaque) do
+  defp verify_pinned_fields(challenge, method_module, expected_realm, charge, expected_opaque) do
     with :ok <- check_method_match(challenge, method_module),
          :ok <- check_intent_match(challenge, expected_intent(charge)),
          :ok <- check_realm_match(challenge, expected_realm),
@@ -221,9 +227,8 @@ defmodule MPP.Verifier do
          {:ok, request} <- decode_credential_request(challenge),
          :ok <- check_request_currency(request, charge),
          :ok <- check_request_recipient(request, charge),
-         :ok <- check_request_chain_id(request, charge),
-         :ok <- check_request_match(challenge, charge) do
-      check_digest_match(challenge, expected_digest)
+         :ok <- check_request_chain_id(request, charge) do
+      check_request_match(challenge, charge)
     end
   end
 

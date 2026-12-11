@@ -1016,6 +1016,21 @@ defmodule MPP.McpTest do
   end
 
   describe "server-side MCP transport adapter" do
+    test "digest: true issues a challenge without a body digest and accepts it on retry" do
+      config = server_config(digest: true)
+      request = sample_json_rpc_request()
+      unpaid = Mcp.call(request, config, fn _ -> flunk("handler ran without payment") end)
+
+      assert {:ok, [challenge]} = Mcp.extract_challenges(unpaid)
+      refute Map.has_key?(hd(unpaid["error"]["data"]["challenges"]), "digest")
+
+      credential = %Credential{challenge: challenge, payload: %{"proof" => "valid"}}
+      paid_request = Map.update!(request, "params", &Mcp.attach_credential(&1, credential))
+      paid = Mcp.call(paid_request, config, fn _ -> %{"content" => []} end)
+
+      assert get_in(paid, ["result", "_meta", Mcp.receipt_meta_key(), "challengeId"]) == challenge.id
+    end
+
     test "returns mppx-shaped payment-required JSON-RPC error when credential is missing" do
       response =
         Mcp.call(sample_json_rpc_request(), server_config(), fn _request ->

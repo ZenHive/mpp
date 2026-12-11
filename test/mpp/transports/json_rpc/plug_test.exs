@@ -223,7 +223,32 @@ defmodule MPP.Transports.JsonRpc.PlugTest do
     end
   end
 
-  test "init/1 refuses a body digest" do
+  test "digest: true leaves the credential-carrying envelope unbound across a paid retry" do
+    opts =
+      RpcPlug.init(
+        handler: &PaidRouter.handle/1,
+        secret_key: @secret_key,
+        realm: @realm,
+        method: DemoMethod,
+        amount: "1",
+        currency: "usd",
+        store: false,
+        digest: true
+      )
+
+    call = fn request -> :post |> conn("/rpc", Jason.encode!(request)) |> RpcPlug.call(opts) |> decode() end
+    request = %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_chainId"}
+    unpaid = call.(request)
+    assert {:ok, [challenge]} = ClientTransport.get_challenges(unpaid)
+    refute Map.has_key?(hd(unpaid["error"]["data"]["challenges"]), "digest")
+
+    credential = %Credential{challenge: challenge, payload: %{"token" => "demo-token"}}
+    paid = request |> ClientTransport.set_credential(credential) |> call.()
+    assert paid["result"] == "0xa61"
+    assert paid["_meta"][JsonRpc.receipt_meta_key()]["challengeId"] == challenge.id
+  end
+
+  test "init/1 refuses a static body digest" do
     assert_raise ArgumentError, ~r/does not take :digest/, fn ->
       RpcPlug.init(
         handler: & &1,

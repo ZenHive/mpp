@@ -605,6 +605,40 @@ defmodule MPP.VerifierTest do
       assert {:ok, %Receipt{}} = Verifier.verify(credential, opts ++ [request_body: {:ok, body}])
     end
 
+    test "a per-request digest must cover the exact nonempty body", %{body: body, credential: credential} do
+      opts = verify_opts(digest: true, request_body: {:ok, body})
+      assert {:ok, %Receipt{}} = Verifier.verify(credential, opts)
+
+      for other <- [build_credential(), build_credential(digest: MPP.BodyDigest.compute(body <> " "))] do
+        assert {:error, %Errors{detail: "Request body does not match the challenge digest"}} =
+                 Verifier.verify(other, opts)
+      end
+    end
+
+    test "an empty HTTP body accepts no digest or the digest of empty bytes", %{credential: credential} do
+      opts = verify_opts(digest: true, request_body: {:ok, ""})
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(), opts)
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(digest: MPP.BodyDigest.compute("")), opts)
+
+      assert {:error, %Errors{detail: "Request body does not match the challenge digest"}} =
+               Verifier.verify(credential, opts)
+    end
+
+    test "a transport without a body accepts a digest-free per-request challenge", %{credential: credential} do
+      opts = verify_opts(digest: true, request_body: :none)
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(), opts)
+
+      assert {:error, %Errors{detail: "Credential digest does not match this endpoint"}} =
+               Verifier.verify(credential, opts)
+    end
+
+    test "an unavailable body fails per-request verification even without a challenge digest", %{credential: bound} do
+      for credential <- [bound, build_credential()], body_opts <- [[], [request_body: :unavailable]] do
+        assert {:error, %Errors{detail: detail}} = Verifier.verify(credential, verify_opts([digest: true] ++ body_opts))
+        assert detail =~ "not available"
+      end
+    end
+
     test "a different body is invalid-challenge", %{credential: credential, opts: opts} do
       for body <- ["", ~s({"amount":"9999"})] do
         assert {:error, %Errors{type: type, detail: "Request body does not match the challenge digest"}} =

@@ -45,9 +45,10 @@ defmodule MPP.Plug do
     * `:secret_key` — (required) HMAC-SHA256 key for challenge binding
     * `:realm` — (required) server protection space
     * `:expires_in` — (optional) challenge TTL in seconds (integer, defaults to 300)
-    * `:digest` — (optional) content digest (`MPP.BodyDigest.compute/1`) bound into
-      the route's challenges. A credential is accepted only with a request body
-      whose SHA-256 matches it; a mismatch is answered with `invalid-challenge`.
+    * `:digest` — set to `true` to bind each challenge to the raw request body
+      with `MPP.BodyDigest.compute/1`. An empty body gets no digest. A digest
+      string pins a static value for the route. A paid retry must match the
+      challenge's digest. Defaults to disabled.
       The body is read once and kept in `conn.private.raw_body`; mount
       `MPP.BodyReader` as the `Plug.Parsers` `:body_reader` so parsers see it
     * `:opaque` — (optional) base64url-encoded server correlation data. A JSON
@@ -177,7 +178,7 @@ defmodule MPP.Plug do
             realm: String.t(),
             method_entries: [MethodEntry.t()],
             expires_in: pos_integer(),
-            digest: String.t() | nil,
+            digest: true | String.t() | nil,
             opaque: String.t() | nil,
             challenge_nonce: boolean(),
             store: module() | {module(), keyword()} | nil,
@@ -241,13 +242,14 @@ defmodule MPP.Plug do
 
     configured_store = opts |> Keyword.get(:store) |> validate_store!()
     route_opaque = route_opaque!(opts)
+    digest = Keyword.get(opts, :digest) || nil
 
     %Config{
       secret_key: opts |> require_opt!(:secret_key) |> Challenge.validate_secret_key!(),
       realm: require_opt!(opts, :realm),
       method_entries: entries,
       expires_in: expires_in,
-      digest: Keyword.get(opts, :digest),
+      digest: digest,
       opaque: route_opaque,
       challenge_nonce: validate_challenge_nonce!(Keyword.get(opts, :challenge_nonce, true)),
       store: Store.resolve(configured_store),
@@ -257,7 +259,7 @@ defmodule MPP.Plug do
       requires_auth: validate_requires_auth!(Keyword.get(opts, :requires_auth, false)),
       x402:
         X402Plug.configure(Keyword.get(opts, :x402),
-          digest: Keyword.get(opts, :digest),
+          digest: digest,
           opaque: route_opaque,
           scope: Keyword.get(opts, :scope)
         )
@@ -481,8 +483,8 @@ defmodule MPP.Plug do
       raise ArgumentError, "MPP.Plug :realm must be a string, got: #{inspect(config.realm)}"
     end
 
-    if !(is_nil(config.digest) or is_binary(config.digest)) do
-      raise ArgumentError, "MPP.Plug :digest must be a string, got: #{inspect(config.digest)}"
+    if !(config.digest in [nil, true] or is_binary(config.digest)) do
+      raise ArgumentError, "MPP.Plug :digest must be a string or a boolean, got: #{inspect(config.digest)}"
     end
 
     if !(is_nil(config.opaque) or is_binary(config.opaque) or is_map(config.opaque)) do
@@ -617,7 +619,7 @@ defmodule MPP.Plug do
 
   # An x402 payment on a route with a digest is bound to the request body too;
   # read it so `MPP.X402.Plug` finds it in `conn.private.raw_body`.
-  defp keep_x402_body(conn, %Config{x402: %X402Plug{digest: digest}}) when is_binary(digest) do
+  defp keep_x402_body(conn, %Config{x402: %X402Plug{digest: digest}}) when is_binary(digest) or digest == true do
     case {Plug.Conn.get_req_header(conn, "payment-signature"), conn} do
       {[], conn} -> conn
       {_signature, conn} -> conn |> MPP.BodyReader.fetch() |> fetched_conn()
@@ -627,8 +629,10 @@ defmodule MPP.Plug do
   defp keep_x402_body(conn, _config), do: conn
 
   defp fetched_conn({:ok, _body, conn}), do: conn
-  # A body that cannot be had complete must not be compared, kept or not.
-  defp fetched_conn({:error, conn}), do: Plug.Conn.put_private(conn, :mpp_raw_body_unavailable, true)
+  defp fetched_conn({:error, conn}), do: body_unavailable(conn)
+
+  # A failed read can consume bytes. A fresh challenge must not bind the remainder.
+  defp body_unavailable(conn), do: Plug.Conn.put_private(conn, :mpp_raw_body_unavailable, true)
 
   defp native_handshake(conn, config, credential) do
     case credential do
@@ -692,25 +696,18 @@ defmodule MPP.Plug do
 
   defp absent_credential(_authorization, _requires_auth), do: nil
 
-  # The raw request body, for a credential whose challenge binds the route's
-  # digest. Read once and kept in `conn.private.raw_body`, where
-  # `MPP.BodyReader` hands it to a downstream `Plug.Parsers`. A body a parser
-  # already consumed without caching cannot be compared. The body is read only
-  # for a challenge this server issued (mppx verifies the challenge before it
-  # reads the body, refs/mppx/src/server/Mppx.ts); any other credential fails
-  # in `MPP.Verifier` before the body is looked at.
-  #
-  # The digests compare normalized (`MPP.BodyDigest.normalize/1`), as in
-  # `MPP.Verifier`: a challenge in flight keeps the form it was issued with.
+  # Static routes can reject a different pinned digest before reading. Dynamic
+  # routes need the bytes even for a credential without a digest, to establish
+  # that the retry is bodiless. Authenticate the challenge before this read.
   defp request_body(conn, %Config{digest: route} = config, %Challenge{digest: digest} = challenge)
-       when is_binary(route) and is_binary(digest) do
-    with true <- MPP.BodyDigest.normalize(route) == MPP.BodyDigest.normalize(digest),
+       when route == true or (is_binary(route) and is_binary(digest)) do
+    with true <- route == true or MPP.BodyDigest.normalize(route) == MPP.BodyDigest.normalize(digest),
          :ok <- Challenge.verify_server_binding(challenge, config.secret_key, config.realm),
          {:ok, body, conn} <- MPP.BodyReader.fetch(conn) do
       {conn, {:ok, body}}
     else
       false -> {conn, :unavailable}
-      {:error, %Plug.Conn{} = conn} -> {conn, :unavailable}
+      {:error, %Plug.Conn{} = conn} -> {body_unavailable(conn), :unavailable}
       {:error, :invalid_challenge} -> {conn, :unavailable}
     end
   end
@@ -818,9 +815,9 @@ defmodule MPP.Plug do
 
   # Sends an error response with RFC 9457 error body.
   # Only 402 responses include WWW-Authenticate challenge headers.
-  defp respond_error(conn, config, %Errors{} = error) do
-    conn =
-      if error.status == 402 do
+  defp respond_error(conn, config, %Errors{status: 402} = error) do
+    case challenge_config(conn, config) do
+      {:ok, conn, config} ->
         entries = filter_method_entries_by_accept_payment(conn, config.method_entries)
 
         challenge_headers =
@@ -833,10 +830,26 @@ defmodule MPP.Plug do
         conn
         |> Plug.Conn.prepend_resp_headers(challenge_headers)
         |> X402Plug.put_challenge(config.x402)
-      else
-        conn
-      end
+        |> send_error(error)
 
+      {:error, conn} ->
+        send_error(conn, Errors.new(:bad_request, "Request body is not available to compute the challenge digest"))
+    end
+  end
+
+  defp respond_error(conn, _config, error), do: send_error(conn, error)
+
+  # Resolve the digest once for all offers advertised in this response.
+  defp challenge_config(conn, %Config{digest: native, x402: x402} = config) when native == true or x402.digest == true do
+    with {:ok, digest, conn} <- MPP.BodyReader.fetch_digest(conn) do
+      x402 = if match?(%X402Plug{digest: true}, x402), do: %{x402 | digest: digest}, else: x402
+      {:ok, conn, %{config | digest: if(native == true, do: digest, else: native), x402: x402}}
+    end
+  end
+
+  defp challenge_config(conn, config), do: {:ok, conn, config}
+
+  defp send_error(conn, error) do
     conn =
       case error.retry_after do
         seconds when is_integer(seconds) -> Plug.Conn.put_resp_header(conn, "retry-after", Integer.to_string(seconds))
@@ -868,7 +881,8 @@ defmodule MPP.Plug do
 
   # Generates a fresh challenge for a specific method entry. Public (but
   # undocumented) so the MCP server adapter (`MPP.Mcp`) can reuse the exact same
-  # challenge-generation logic instead of duplicating it.
+  # challenge-generation logic instead of duplicating it. With no HTTP body,
+  # a per-request digest is absent. HTTP issuance resolves it in challenge_config/2.
   @doc false
   @spec generate_challenge(Config.t(), MethodEntry.t()) :: Challenge.t()
   def generate_challenge(config, entry) do
@@ -881,7 +895,7 @@ defmodule MPP.Plug do
         nonce: config.challenge_nonce
       ]
       |> maybe_add(:expires, compute_expires(config.expires_in))
-      |> maybe_add(:digest, config.digest)
+      |> maybe_add(:digest, if(is_binary(config.digest), do: config.digest))
       |> maybe_add(:opaque, config.opaque)
       |> maybe_add(:header, advertised_header(config))
 

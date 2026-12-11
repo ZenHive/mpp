@@ -21,6 +21,9 @@ defmodule MPP.Transports.JsonRpc.Plug do
   `-32602` / `-32043`) on HTTP 200, matching JSON-RPC-over-HTTP convention
   and the MPP transport spec's `error.data.httpStatus: 402` field. Payment-gated
   notifications (JSON-RPC requests with no `id`) are dropped with HTTP 204.
+
+  With `digest: true`, challenges omit the digest. The HTTP body is the
+  JSON-RPC envelope, which carries the credential on retry.
   """
 
   @behaviour Plug
@@ -44,7 +47,7 @@ defmodule MPP.Transports.JsonRpc.Plug do
     config = JsonRpc.init(plug_opts)
 
     # The posted envelope carries the credential, so no body digest can cover it.
-    if config.digest do
+    if is_binary(config.digest) do
       raise ArgumentError, "MPP.Transports.JsonRpc.Plug does not take :digest: a JSON-RPC request has no body to bind"
     end
 

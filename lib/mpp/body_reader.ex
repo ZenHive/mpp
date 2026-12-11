@@ -128,6 +128,21 @@ defmodule MPP.BodyReader do
     end
   end
 
+  @doc """
+  Fetch the request body and compute its per-request challenge digest.
+  A request with no body bytes binds no digest.
+  """
+  @spec fetch_digest(Conn.t()) :: {:ok, String.t() | nil, Conn.t()} | {:error, Conn.t()}
+  def fetch_digest(%Conn{private: %{mpp_raw_body_unavailable: true}} = conn), do: {:error, conn}
+
+  def fetch_digest(conn) do
+    case fetch(conn) do
+      {:ok, "", conn} -> {:ok, nil, conn}
+      {:ok, body, conn} -> {:ok, MPP.BodyDigest.compute(body), conn}
+      {:error, conn} -> {:error, conn}
+    end
+  end
+
   defp read_rest(conn, _read, size, _deadline) when size > @default_length, do: {:error, conn}
 
   defp read_rest(conn, read, size, deadline) do

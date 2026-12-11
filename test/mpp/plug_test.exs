@@ -1536,6 +1536,99 @@ defmodule MPP.PlugTest do
     end
   end
 
+  describe "per-request body digest" do
+    test "all offers bind the raw bytes, including on a rejected paid retry" do
+      config =
+        PaymentPlug.init(
+          secret_key: @secret_key,
+          realm: "api.test.com",
+          store: false,
+          digest: true,
+          methods: [
+            [method: MockMethod, amount: "1000", currency: "usd"],
+            [method: MockMethodB, amount: "950", currency: "eur"]
+          ]
+        )
+
+      body = ~s({ "amount": "1000" })
+      changed = ~s({"amount":"1000"})
+
+      request = fn bytes ->
+        :post
+        |> Plug.Test.conn("/premium", bytes)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Parsers.call(body_reader_parsers())
+      end
+
+      unpaid = call_plug(request.(body), config)
+      assert unpaid.status == 402
+      offers = digest_offers(unpaid)
+      assert length(offers) == 2
+      assert Enum.all?(offers, &(&1.digest == MPP.BodyDigest.compute(body)))
+      challenge = Enum.find(offers, &(&1.method == "mock"))
+      header = Headers.format_credential(%Credential{challenge: challenge, payload: %{"proof" => "valid"}})
+
+      retry = fn bytes ->
+        bytes |> request.() |> Plug.Conn.put_req_header("authorization", header) |> call_plug(config)
+      end
+
+      rejected = retry.(changed)
+      assert rejected.status == 402
+      assert decode_json_body(rejected)["type"] =~ "invalid-challenge"
+      refreshed = digest_offers(rejected)
+      assert length(refreshed) == 2
+      assert Enum.all?(refreshed, &(&1.digest == MPP.BodyDigest.compute(changed)))
+
+      paid = retry.(body)
+      assert %Receipt{status: "success"} = paid.assigns.mpp_receipt
+      assert paid.private.raw_body == body
+    end
+
+    test "a bodiless challenge pays only for a bodiless retry" do
+      config = init_config(digest: true)
+      unpaid = :post |> Plug.Test.conn("/premium") |> call_plug(config)
+      assert [%Challenge{digest: nil} = challenge] = digest_offers(unpaid)
+      header = Headers.format_credential(%Credential{challenge: challenge, payload: %{"proof" => "valid"}})
+
+      retry = fn bytes ->
+        :post
+        |> Plug.Test.conn("/premium", bytes)
+        |> Plug.Conn.put_req_header("authorization", header)
+        |> call_plug(config)
+      end
+
+      assert %Receipt{} = retry.(nil).assigns.mpp_receipt
+      changed = <<0, 255>>
+      rejected = retry.(changed)
+      assert rejected.status == 402
+      assert [%Challenge{digest: digest}] = digest_offers(rejected)
+      assert digest == MPP.BodyDigest.compute(changed)
+    end
+
+    test "an incomplete request body cannot issue a challenge" do
+      config = init_config(digest: true)
+
+      conn =
+        :post
+        |> Plug.Test.conn("/premium", "partial")
+        |> Plug.Conn.put_req_header("content-length", "12")
+        |> call_plug(config)
+
+      assert conn.status == 400
+      assert decode_json_body(conn)["detail"] =~ "not available"
+      assert get_all_resp_headers(conn, "www-authenticate") == []
+    end
+
+    defp digest_offers(conn) do
+      conn
+      |> get_all_resp_headers("www-authenticate")
+      |> Enum.map(fn header ->
+        assert {:ok, [challenge]} = Headers.parse_challenges(header)
+        challenge
+      end)
+    end
+  end
+
   describe "issuance nonce" do
     defp issued_challenge(config) do
       conn = :get |> Plug.Test.conn("/premium") |> call_plug(config)

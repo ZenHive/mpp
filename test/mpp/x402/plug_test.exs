@@ -176,6 +176,23 @@ defmodule MPP.X402.PlugTest do
       refute_received {:verify, _payload, _requirements}
     end
 
+    test ":resource requires the mppx nonce when the challenge has a digest" do
+      opts = plug_opts(self(), route_digest: MPP.BodyDigest.compute(""), route_binding: :resource)
+      payload = signed_payload(opts)
+
+      for plain <- [
+            Map.delete(payload, "extensions"),
+            update_in(payload, ["extensions", "mppx", "info"], &Map.delete(&1, "nonce"))
+          ] do
+        conn = settle(opts, plain)
+        assert conn.status == 402
+        assert problem_detail(conn) =~ "route_binding_required"
+        refute_received {:verify, _, _}
+      end
+
+      assert settle(opts, payload).status == 200
+    end
+
     test "explicit :required rejects unbound payloads on scoped routes and accepts them on unscoped routes" do
       scoped = plug_opts(self(), extensions: @scoped_extensions, route_binding: :required)
       unbound = scoped |> signed_payload() |> Map.delete("extensions")
@@ -388,9 +405,6 @@ defmodule MPP.X402.PlugTest do
       %{opts: opts, header: header}
     end
 
-    defp put_adapter_has_body(%Plug.Conn{adapter: {adapter, state}} = conn, has_body),
-      do: %{conn | adapter: {adapter, Map.put(state, :has_body, has_body)}}
-
     defp digest_conn(header, method, req_headers, raw_body, protocol \\ :"HTTP/1.1") do
       conn =
         method
@@ -474,24 +488,82 @@ defmodule MPP.X402.PlugTest do
       assert {:ok, _} = X402.Plug.maybe_settle(conn, opts.x402, nil)
     end
 
-    test "skips binding only for a request without a body", %{opts: opts, header: header} do
+    test "a bodiless request verifies a static digest against empty bytes", %{opts: opts, header: header} do
       for raw_body <- [nil, ""] do
-        assert {:ok, _} = X402.Plug.maybe_settle(digest_conn(header, :get, [], raw_body), opts.x402, nil)
+        conn = digest_conn(header, :get, [], raw_body)
+        assert {:error, error} = X402.Plug.maybe_settle(conn, opts.x402, nil)
+        assert error.detail =~ "body_digest_mismatch"
       end
+
+      refute_received {:verify, _, _}
+
+      empty = plug_opts(self(), route_digest: MPP.BodyDigest.compute(""))
+      assert settle(empty, signed_payload(empty)).status == 200
     end
 
     # Cowboy decodes chunked bodies and drops `transfer-encoding`; only the
     # adapter's request map (`has_body`) shows that a body is present.
     test "an adapter-reported body without framing headers is never skipped", %{opts: opts, header: header} do
       for raw_body <- [nil, ""] do
-        conn = header |> digest_conn(:get, [], raw_body) |> put_adapter_has_body(true)
+        conn = digest_conn(header, :get, [], raw_body)
+        {adapter, state} = conn.adapter
+        conn = %{conn | adapter: {adapter, Map.put(state, :has_body, true)}}
         assert {:error, error} = X402.Plug.maybe_settle(conn, opts.x402, nil)
         expected = if raw_body, do: "body_digest_mismatch", else: "body_digest_unavailable"
         assert error.detail =~ expected
       end
+    end
 
-      conn = header |> digest_conn(:get, [], nil) |> put_adapter_has_body(false)
-      assert {:ok, _} = X402.Plug.maybe_settle(conn, opts.x402, nil)
+    test "per-request digests bind a paid retry to the advertised body" do
+      body = <<255, 0, 128>>
+
+      for route <- [[route_digest: true], [digest: true]] do
+        extensions = put_in(@extensions, ["mppx", "info", "digest"], MPP.BodyDigest.compute("configured"))
+        opts = plug_opts(self(), route ++ [route_binding: :resource, extensions: extensions])
+        payload = signed_payload(opts, body)
+        assert get_in(payload, ["extensions", "mppx", "info", "digest"]) == MPP.BodyDigest.compute(body)
+
+        empty = signed_payload(opts)
+        refute Map.has_key?(get_in(empty, ["extensions", "mppx", "info"]), "digest")
+
+        for {credential, retry_body} <- [{payload, "changed"}, {payload, nil}, {empty, body}] do
+          conn = settle(opts, credential, retry_body)
+          assert conn.status == 402
+          assert problem_detail(conn) =~ "extension_mismatch"
+        end
+
+        plain = Map.delete(payload, "extensions")
+        assert problem_detail(settle(opts, plain, body)) =~ "route_binding_required"
+        refute_received {:verify, _, _}
+        assert settle(opts, payload, body).status == 200
+        assert_received {:verify, _, _}
+        assert settle(opts, empty).status == 200
+        assert_received {:verify, _, _}
+      end
+    end
+
+    test "the x402 adapter resolves per-request digests and refuses an incomplete body" do
+      x402 = plug_opts(self(), digest: true).x402
+      conn = :post |> Plug.Test.conn(@url, "complete") |> X402.Plug.put_challenge(x402)
+      [required] = Plug.Conn.get_resp_header(conn, "payment-required")
+      assert {:ok, [challenge]} = X402.challenges_from_header(required)
+      assert {:ok, payload} = Exact.sign(challenge, @config)
+      assert get_in(payload, ["extensions", "mppx", "info", "digest"]) == MPP.BodyDigest.compute("complete")
+      assert {:ok, header} = Headers.encode_payment_signature(payload)
+
+      paid = :post |> Plug.Test.conn(@url, "complete") |> Plug.Conn.put_req_header("payment-signature", header)
+      assert {:ok, settled} = X402.Plug.maybe_settle(paid, x402, nil)
+      assert settled.assigns.x402_settlement["success"]
+      assert_received {:verify, _, _}
+
+      incomplete = :post |> Plug.Test.conn(@url, "short") |> Plug.Conn.put_req_header("content-length", "8")
+      assert Plug.Conn.get_resp_header(X402.Plug.put_challenge(incomplete, x402), "payment-required") == []
+
+      assert {:error, error} =
+               X402.Plug.maybe_settle(Plug.Conn.put_req_header(incomplete, "payment-signature", header), x402, nil)
+
+      assert error.detail =~ "body_digest_unavailable"
+      refute_received {:verify, _, _}
     end
 
     test "checks an empty body against the digest", %{opts: opts, header: header} do
@@ -629,8 +701,8 @@ defmodule MPP.X402.PlugTest do
     refute_received {:verify, _, _}
   end
 
-  defp signed_payload(opts) do
-    unpaid = :get |> Plug.Test.conn(@url) |> PaymentPlug.call(opts)
+  defp signed_payload(opts, body \\ nil) do
+    unpaid = :get |> Plug.Test.conn(@url, body) |> PaymentPlug.call(opts)
     assert unpaid.status == 402
     [required] = Plug.Conn.get_resp_header(unpaid, "payment-required")
     assert {:ok, [challenge]} = X402.challenges_from_header(required)
@@ -638,12 +710,12 @@ defmodule MPP.X402.PlugTest do
     payload
   end
 
-  defp settle(opts, payload) do
+  defp settle(opts, payload, body \\ nil) do
     {:ok, header} = Headers.encode_payment_signature(payload)
 
     conn =
       :get
-      |> Plug.Test.conn(@url)
+      |> Plug.Test.conn(@url, body)
       |> Plug.Conn.put_req_header("payment-signature", header)
       |> PaymentPlug.call(opts)
 

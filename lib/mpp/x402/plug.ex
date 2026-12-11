@@ -36,9 +36,9 @@ defmodule MPP.X402.Plug do
 
     * `:required` (default) — rejected with `route_binding_required`. Only
       clients implementing the mppx route binding can pay a scoped route.
-    * `:resource` — accepted when it echoes the route's `resource.url` and
-      `accepted`. `resource` is not covered by the EIP-3009 signature, so this
-      binds weaker than the route-bound nonce.
+    * `:resource` — accepted on a route without a digest when the credential
+      echoes `resource.url` and `accepted`. The EIP-3009 signature leaves
+      `resource` unsigned.
 
   Unscoped routes accept plain x402 exact payloads in either mode; an echoed
   `resource.url` must still match. Route-bound credentials are always checked
@@ -46,19 +46,16 @@ defmodule MPP.X402.Plug do
 
   ## Body digest
 
-  A route with a digest verifies it against the raw request body, which the
-  host must cache in `conn.private.raw_body` (for example with a
-  `Plug.Parsers` `:body_reader`). An empty body is checked like any other.
-  Only a request without a body skips the check; a body that was not cached
-  is rejected (`body_digest_unavailable`). Without a body means an HTTP/1.x
-  request with neither `content-length` nor `transfer-encoding`, which the
-  adapter did not mark as having a body (Cowboy's `has_body`). An HTTP/2
-  request whose body was not cached is rejected unless it carries
-  `content-length: 0`, because the absence of a body cannot be established
-  from its headers.
+  A digest challenge requires the route-bound `extensions.mppx` in both
+  binding modes. With `digest: true`, `MPP.Plug` hashes the raw request body
+  for each challenge and omits the digest on a bodiless request. A static
+  digest is checked against the raw bytes, including the empty byte string
+  on a bodiless request. When a parser runs before the payment plug,
+  configure `MPP.BodyReader` to preserve the bytes for verification.
   """
 
   alias MPP.BodyDigest
+  alias MPP.BodyReader
   alias MPP.Errors
   alias MPP.Methods.Shared
   alias MPP.X402
@@ -91,7 +88,7 @@ defmodule MPP.X402.Plug do
           resource: map() | nil,
           extensions: map() | nil,
           route_binding: :resource | :required,
-          digest: String.t() | nil,
+          digest: String.t() | true | nil,
           opaque: String.t() | nil,
           scope: String.t() | nil
         }
@@ -122,17 +119,27 @@ defmodule MPP.X402.Plug do
   def configure(opts, route) when is_list(opts), do: configure(Map.new(opts), route)
 
   def configure(%{} = opts, route) do
+    digest = route_scope!(:digest, Map.get(opts, :digest), Keyword.get(route, :digest)) || nil
+
     %__MODULE__{
       facilitator: Facilitator.resolve(Map.get(opts, :facilitator)),
       accepts: normalize_accepts(opts),
       resource: Map.get(opts, :resource),
-      extensions: Map.get(opts, :extensions),
+      extensions: configured_extensions(Map.get(opts, :extensions), digest),
       route_binding: configure_binding(opts),
-      digest: route_scope!(:digest, Map.get(opts, :digest), Keyword.get(route, :digest)),
+      digest: digest,
       opaque: route_scope!(:opaque, Map.get(opts, :opaque), Keyword.get(route, :opaque)),
       scope: Keyword.get(route, :scope)
     }
   end
+
+  # A per-request digest owns this member, including its absence on a bodiless request.
+  defp configured_extensions(%{"mppx" => %{"info" => %{"digest" => _}}} = extensions, true) do
+    {_digest, extensions} = pop_in(extensions, ["mppx", "info", "digest"])
+    extensions
+  end
+
+  defp configured_extensions(extensions, _digest), do: extensions
 
   @doc "Settle a `PAYMENT-SIGNATURE` when present; otherwise continue the native handshake."
   @spec maybe_settle(Conn.t(), t() | nil, term()) :: :continue | {:ok, Conn.t()} | {:error, Errors.t()}
@@ -150,17 +157,17 @@ defmodule MPP.X402.Plug do
   def put_challenge(%Conn{} = conn, nil), do: conn
 
   def put_challenge(%Conn{} = conn, %__MODULE__{} = x402) do
-    envelope = payment_required_envelope(conn, x402)
-
-    case Headers.encode_payment_required(envelope) do
-      {:ok, header} -> Conn.put_resp_header(conn, "payment-required", header)
-      {:error, _reason} -> conn
+    with {:ok, binding, conn} <- request_binding(conn, x402),
+         {:ok, header} <- Headers.encode_payment_required(payment_required_envelope(conn, x402, binding)) do
+      Conn.put_resp_header(conn, "payment-required", header)
+    else
+      {:error, _reason} -> Conn.delete_resp_header(conn, "payment-required")
     end
   end
 
   defp settle_header(conn, x402, store, header) do
     with {:ok, payload} <- Headers.decode_payment_signature(header),
-         {:ok, accepted} <- bind_route(payload, conn, x402),
+         {:ok, accepted, conn} <- bind_route(payload, conn, x402),
          :ok <- reject_native_nonce(payload, conn, x402),
          :ok <- Replay.claim(store, authorization_nonce(payload)),
          payload = Map.put(payload, "accepted", accepted),
@@ -191,16 +198,24 @@ defmodule MPP.X402.Plug do
   end
 
   defp bind_route(payload, conn, x402) do
-    binding = route_extensions(conn, x402)
-
     with {:ok, accepted} <- match_accepted(payload["accepted"], x402.accepts),
+         {:ok, binding, conn} <- request_binding(conn, x402),
          :ok <- match_resource(payload, conn, x402, binding),
          :ok <- match_digest(conn, x402),
          :ok <- match_extensions(payload, binding),
          :ok <- match_extension_nonce(payload, accepted, conn, x402) do
-      {:ok, accepted}
+      {:ok, accepted, conn}
     end
   end
+
+  defp request_binding(conn, %__MODULE__{digest: true} = x402) do
+    case BodyReader.fetch_digest(conn) do
+      {:ok, digest, conn} -> {:ok, route_extensions(conn, %{x402 | digest: digest}), conn}
+      {:error, _conn} -> {:error, :body_digest_unavailable}
+    end
+  end
+
+  defp request_binding(conn, x402), do: {:ok, route_extensions(conn, x402), conn}
 
   defp match_accepted(accepted, accepts) do
     case Enum.find(accepts, &same_requirements?(&1, accepted)) do
@@ -232,6 +247,9 @@ defmodule MPP.X402.Plug do
     if actual == expected, do: :ok, else: {:error, :resource_mismatch}
   end
 
+  defp compare_resource(_actual, _expected, false, _x402, %{"mppx" => %{"info" => %{"digest" => _digest}}}),
+    do: {:error, :route_binding_required}
+
   defp compare_resource(actual, expected, false, x402, binding) do
     case {scoped?(binding), x402.route_binding, actual} do
       {true, :required, _actual} -> {:error, :route_binding_required}
@@ -261,12 +279,8 @@ defmodule MPP.X402.Plug do
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
 
-  # Skips only a request without a body (mppx `input.body === null`); a body
-  # that was not cached in `conn.private.raw_body` cannot be bound and fails
-  # closed (`EvmCharge.ts:456-469`).
   defp match_digest(%Conn{} = conn, %__MODULE__{digest: digest}) when is_binary(digest) do
     case request_body(conn) do
-      :none -> :ok
       :unavailable -> {:error, :body_digest_unavailable}
       {:ok, body} -> if BodyDigest.verify(digest, body), do: :ok, else: {:error, :body_digest_mismatch}
     end
@@ -368,15 +382,14 @@ defmodule MPP.X402.Plug do
 
   defp maybe_put_payment_response(conn, _settled), do: conn
 
-  defp payment_required_envelope(conn, x402) do
-    envelope = %{
+  defp payment_required_envelope(conn, x402, binding) do
+    %{
       "x402Version" => 2,
       "error" => "PAYMENT-SIGNATURE header is required",
       "resource" => %{"url" => resource_url(conn, x402)},
-      "accepts" => x402.accepts
+      "accepts" => x402.accepts,
+      "extensions" => binding
     }
-
-    Map.put(envelope, "extensions", route_extensions(conn, x402))
   end
 
   defp resource_url(_conn, %__MODULE__{resource: %{"url" => url}}) when is_binary(url) and url != "", do: url
@@ -399,19 +412,13 @@ defmodule MPP.X402.Plug do
     get_in(payload, ["payload", "authorization", "nonce"]) || ""
   end
 
-  # Set by `MPP.Plug` when `MPP.BodyReader.fetch/1` could not get the body complete.
+  # A failed BodyReader fetch takes precedence over partial cached bytes.
   defp request_body(%Conn{private: %{mpp_raw_body_unavailable: true}}), do: :unavailable
 
-  defp request_body(%Conn{private: %{raw_body: body}} = conn) when is_binary(body) do
-    if body == "" and bodyless?(conn), do: :none, else: {:ok, body}
-  end
+  defp request_body(%Conn{private: %{raw_body: body}}) when is_binary(body), do: {:ok, body}
 
   defp request_body(conn) do
-    cond do
-      Conn.get_req_header(conn, "content-length") == ["0"] -> {:ok, ""}
-      bodyless?(conn) -> :none
-      true -> :unavailable
-    end
+    if Conn.get_req_header(conn, "content-length") == ["0"] or bodyless?(conn), do: {:ok, ""}, else: :unavailable
   end
 
   # HTTP/1.x framing: a request without Content-Length or Transfer-Encoding has
