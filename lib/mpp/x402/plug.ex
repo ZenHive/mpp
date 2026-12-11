@@ -4,7 +4,9 @@ defmodule MPP.X402.Plug do
 
   Verifies `PAYMENT-SIGNATURE`, binds route and body, claims the authorization
   nonce, settles, and attaches `PAYMENT-RESPONSE`. Coexists with native
-  Payment-auth on the same `MPP.Plug` endpoint.
+  Payment-auth on the same `MPP.Plug` endpoint. The route's optional
+  `:resource_check` runs after local binding checks and before the nonce
+  claim or either facilitator call.
 
   The facilitator always receives the server-configured requirements that the
   echoed `accepted` matched (including `extra`), never the client's copy —
@@ -141,14 +143,17 @@ defmodule MPP.X402.Plug do
 
   defp configured_extensions(extensions, _digest), do: extensions
 
-  @doc "Settle a `PAYMENT-SIGNATURE` when present; otherwise continue the native handshake."
+  @doc "Settle a presented `PAYMENT-SIGNATURE` if the resource is available."
   @spec maybe_settle(Conn.t(), t() | nil, term()) :: :continue | {:ok, Conn.t()} | {:error, Errors.t()}
-  def maybe_settle(_conn, nil, _store), do: :continue
+  @spec maybe_settle(Conn.t(), t() | nil, term(), MPP.Plug.resource_check() | nil) ::
+          :continue | {:ok, Conn.t()} | {:error, Errors.t()} | {:resource_unavailable, :not_found | :gone}
+  def maybe_settle(conn, x402, store, resource_check \\ nil)
+  def maybe_settle(_conn, nil, _store, _resource_check), do: :continue
 
-  def maybe_settle(%Conn{} = conn, %__MODULE__{} = x402, store) do
+  def maybe_settle(%Conn{} = conn, %__MODULE__{} = x402, store, resource_check) do
     case Conn.get_req_header(conn, "payment-signature") do
       [] -> :continue
-      [header | _rest] -> settle_header(conn, x402, store, header)
+      [header | _rest] -> settle_header(conn, x402, store, header, resource_check)
     end
   end
 
@@ -165,10 +170,11 @@ defmodule MPP.X402.Plug do
     end
   end
 
-  defp settle_header(conn, x402, store, header) do
+  defp settle_header(conn, x402, store, header, resource_check) do
     with {:ok, payload} <- Headers.decode_payment_signature(header),
          {:ok, accepted, conn} <- bind_route(payload, conn, x402),
          :ok <- reject_native_nonce(payload, conn, x402),
+         :ok <- MPP.Plug.check_resource(conn, resource_check),
          :ok <- Replay.claim(store, authorization_nonce(payload)),
          resource = payload["resource"] || %{"url" => resource_url(conn, x402)},
          payload = Map.merge(payload, %{"accepted" => accepted, "resource" => facilitator_resource(resource)}),
@@ -178,6 +184,7 @@ defmodule MPP.X402.Plug do
          :ok <- require_success(settled) do
       {:ok, put_settlement(conn, settled)}
     else
+      {:resource_unavailable, _status} = unavailable -> unavailable
       {:error, %Errors{} = error} -> {:error, error}
       {:error, :already_used} -> {:error, Errors.new(:invalid_challenge, "x402 payment has already been presented")}
       {:error, :store_error} -> {:error, Shared.internal_payment_error()}

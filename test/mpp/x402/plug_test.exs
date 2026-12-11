@@ -7,6 +7,7 @@ defmodule MPP.X402.PlugTest do
   alias MPP.Plug, as: PaymentPlug
   alias MPP.Receipt
   alias MPP.Tempo.ConCacheStore
+  alias MPP.Tempo.Store
   alias MPP.Test.EVMAuthorization
   alias MPP.X402
   alias MPP.X402.Exact
@@ -392,6 +393,48 @@ defmodule MPP.X402.PlugTest do
       assert Jason.decode!(replayed.resp_body)["type"] == "https://paymentauth.org/problems/invalid-challenge"
       assert problem_detail(replayed) =~ "already been presented"
       refute_received {:settle, _payload, _requirements}
+    end
+  end
+
+  describe "resource_check" do
+    test "a missing resource leaves the signed payment usable and never calls the facilitator" do
+      store = start_replay_store!()
+      available = plug_opts(self(), store: store, resource_check: fn _conn -> :ok end)
+
+      for {result, status} <- [not_found: 404, gone: 410] do
+        opts = plug_opts(self(), store: store, resource_check: fn %{request_path: "/resource"} -> result end)
+        payload = signed_payload(opts)
+        replay_key = "mpp:x402:" <> String.downcase(payload["payload"]["authorization"]["nonce"])
+
+        missing = settle(opts, payload)
+        assert missing.halted
+        assert missing.status == status
+
+        for header <- ~w(www-authenticate payment-required payment-response) do
+          assert Plug.Conn.get_resp_header(missing, header) == []
+        end
+
+        refute_received {:verify, _, _}
+        refute_received {:settle, _, _}
+        assert :not_found = Store.get(store, replay_key)
+
+        assert settle(available, payload).status == 200
+        assert {:ok, _timestamp} = Store.get(store, replay_key)
+        assert_received {:verify, _, _}
+        assert_received {:settle, _, _}
+      end
+    end
+
+    test "unpaid requests and signatures bound to a different resource skip the hook" do
+      opts = plug_opts(self(), resource_check: fn _conn -> flunk("unexpected resource check") end)
+      payload = signed_payload(opts)
+      moved = put_in(payload, ["resource", "url"], @url <> "/other")
+      rejected = settle(opts, moved)
+
+      assert rejected.status == 402
+      assert problem_detail(rejected) =~ "resource_mismatch"
+      refute_received {:verify, _, _}
+      refute_received {:settle, _, _}
     end
   end
 
@@ -821,6 +864,7 @@ defmodule MPP.X402.PlugTest do
       digest: Keyword.get(overrides, :route_digest),
       opaque: Keyword.get(overrides, :route_opaque),
       scope: Keyword.get(overrides, :route_scope),
+      resource_check: Keyword.get(overrides, :resource_check),
       store: Keyword.get(overrides, :store, false),
       x402: x402
     )

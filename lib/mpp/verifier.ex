@@ -101,7 +101,12 @@ defmodule MPP.Verifier do
   )
 
   @spec verify(Credential.t(), keyword()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(%Credential{} = credential, opts) when is_list(opts) do
+  def verify(%Credential{} = credential, opts) when is_list(opts), do: verify(credential, opts, fn -> :ok end)
+
+  @doc false
+  @spec verify(Credential.t(), keyword(), (-> :ok | {:resource_unavailable, :not_found | :gone})) ::
+          {:ok, Receipt.t()} | {:error, Errors.t()} | {:resource_unavailable, :not_found | :gone}
+  def verify(%Credential{} = credential, opts, before_payment) when is_list(opts) do
     secret_key = opts |> require_opt!(:secret_key) |> Challenge.validate_secret_key!()
     realm = require_opt!(opts, :realm)
     method = require_opt!(opts, :method)
@@ -127,9 +132,10 @@ defmodule MPP.Verifier do
       with :ok <- verify_tier1(credential.challenge, secret_key, realm),
            :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque),
            :ok <- verify_digest(credential.challenge, digest, Keyword.get(opts, :request_body)),
-           :ok <- check_credential_type(credential, method, charge),
-           {:ok, receipt} <- verify_payment(method, credential.payload, charge_for_verify) do
-        {:ok, receipt}
+           :ok <- check_credential_type(credential, method, charge) do
+        with :ok <- before_payment.() do
+          verify_payment(method, credential.payload, charge_for_verify)
+        end
       else
         {:error, :invalid_challenge} ->
           {:error, Errors.new(:invalid_challenge, "Challenge verification failed")}
@@ -170,6 +176,10 @@ defmodule MPP.Verifier do
       {:error, error} ->
         Telemetry.verify_fail(credential, charge, start_time, error, %{realm: realm})
         {:error, error}
+
+      {:resource_unavailable, reason} ->
+        Telemetry.verify_fail(credential, charge, start_time, reason, %{realm: realm})
+        {:resource_unavailable, reason}
     end
   end
 

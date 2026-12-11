@@ -33,6 +33,11 @@ defmodule MPP.PlugTest do
       {:ok, Receipt.new(method: method_name(), reference: "ref_#{charge.amount}")}
     end
 
+    def verify(%{"proof" => "observed"}, charge) do
+      send(self(), :method_verified)
+      verify(%{"proof" => "valid"}, charge)
+    end
+
     def verify(%{"proof" => "invalid"}, _charge) do
       {:error, Errors.new(:verification_failed, "Invalid proof")}
     end
@@ -978,6 +983,60 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert get_resp_header(conn, "cache-control") == "no-store"
+    end
+  end
+
+  describe ":resource_check" do
+    test "rejects a non-function or wrong arity at init" do
+      for invalid <- [:not_found, fn -> :ok end] do
+        assert_raise ArgumentError, ~r/:resource_check/, fn -> init_config(resource_check: invalid) end
+      end
+    end
+
+    test "404 and 410 halt before method verification and leave the credential unused" do
+      store = start_replay_store!()
+      config = init_config(store: store, resource_check: fn conn -> conn.assigns.availability end)
+      header = build_authorization_header(config, %{"proof" => "observed"})
+      {:ok, credential} = Headers.parse_credential(header)
+      request = :get |> Plug.Test.conn("/premium") |> Plug.Conn.put_req_header("authorization", header)
+
+      for {availability, status} <- [not_found: 404, gone: 410] do
+        response =
+          request
+          |> Plug.Conn.assign(:availability, availability)
+          |> call_plug(config)
+
+        assert response.halted
+        assert response.status == status
+
+        for name <- ~w(www-authenticate payment-required payment-receipt),
+            do: assert(Plug.Conn.get_resp_header(response, name) == [])
+
+        refute_received :method_verified
+        assert :ok = MPP.Replay.check_unused(store, credential)
+      end
+
+      paid = request |> Plug.Conn.assign(:availability, :ok) |> call_plug(config)
+      refute paid.halted
+      assert %Receipt{} = paid.assigns.mpp_receipt
+      assert_received :method_verified
+      assert {:error, %Errors{status: 402}} = MPP.Replay.check_unused(store, credential)
+    end
+
+    test "unpaid requests and credentials failing local validation bypass the hook" do
+      config = init_config(resource_check: fn _conn -> flunk("unexpected resource check") end)
+      request = Plug.Test.conn(:get, "/premium")
+      assert call_plug(request, config).status == 402
+
+      for header <- [
+            build_authorization_header(init_config(secret_key: String.duplicate("x", 32))),
+            build_authorization_header(init_config(amount: "2000")),
+            build_authorization_header(config, %{"type" => "unsupported"})
+          ] do
+        response = request |> Plug.Conn.put_req_header("authorization", header) |> call_plug(config)
+        assert response.status == 402
+        assert [_challenge] = Plug.Conn.get_resp_header(response, "www-authenticate")
+      end
     end
   end
 

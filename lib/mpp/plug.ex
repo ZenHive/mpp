@@ -34,8 +34,9 @@ defmodule MPP.Plug do
   1. Request without a Payment credential in the selected field → 402 with `WWW-Authenticate` challenge(s)
   2. Client pays off-band, retries with `Authorization: Payment <credential>`
      (or `Payment-Authorization` when `:requires_auth` is set)
-  3. Valid credential → request passes through with receipt in assigns; successful responses get `Payment-Receipt`
-  4. Invalid credential → 402 with fresh challenge(s) + RFC 9457 error body
+  3. If `:resource_check` reports a missing resource on retry → 404 or 410 without a challenge
+  4. Valid payment for an available resource → request passes through with receipt in assigns; successful responses get `Payment-Receipt`
+  5. Invalid credential → 402 with fresh challenge(s) + RFC 9457 error body
 
   For JSON-RPC over HTTP (root-level `_meta`, not `Authorization` headers),
   mount `MPP.Transports.JsonRpc.Plug` instead.
@@ -49,6 +50,14 @@ defmodule MPP.Plug do
       verifies. Every listed key must meet the length requirement. Remove a
       previous key once its challenges have expired (`:expires_in`)
     * `:realm` — (required) server protection space
+    * `:resource_check` — optional function such as `&MyApp.Resources.check/1`.
+      It receives the current `Plug.Conn` after the native challenge, request
+      binding and credential type pass validation, before the payment method's
+      `verify/2`. On x402 retries it runs after local route and payload checks,
+      before the nonce claim and facilitator calls. Return `:ok` to proceed,
+      `:not_found` for 404, or `:gone` for 410. Both missing-resource responses
+      halt without a challenge or credential consumption. Unpaid requests
+      receive the usual 402 challenge without running the callback.
     * `:expires_in` — (optional) challenge TTL in seconds (integer, defaults to 300)
     * `:digest` — set to `true` to bind each challenge to the raw request body
       with `MPP.BodyDigest.compute/1`. An empty body gets no digest. A digest
@@ -163,6 +172,9 @@ defmodule MPP.Plug do
 
   @default_expires_in_seconds 300
 
+  @typedoc "Route callback evaluated before payment consumption on a credential retry."
+  @type resource_check :: (Plug.Conn.t() -> :ok | :not_found | :gone)
+
   defmodule MethodEntry do
     @moduledoc """
     Per-offer configuration within a payment endpoint.
@@ -193,6 +205,7 @@ defmodule MPP.Plug do
     @type t :: %__MODULE__{
             secret_key: Challenge.secret_keys(),
             realm: String.t(),
+            resource_check: MPP.Plug.resource_check() | nil,
             method_entries: [MethodEntry.t()],
             expires_in: pos_integer(),
             digest: true | String.t() | nil,
@@ -211,6 +224,7 @@ defmodule MPP.Plug do
     defstruct [
       :secret_key,
       :realm,
+      :resource_check,
       :method_entries,
       :expires_in,
       :digest,
@@ -266,6 +280,7 @@ defmodule MPP.Plug do
     %Config{
       secret_key: opts |> require_opt!(:secret_key) |> Challenge.validate_secret_key!(),
       realm: require_opt!(opts, :realm),
+      resource_check: validate_resource_check!(Keyword.get(opts, :resource_check)),
       method_entries: entries,
       expires_in: expires_in,
       digest: digest,
@@ -314,6 +329,12 @@ defmodule MPP.Plug do
 
   defp validate_challenge_nonce!(_value) do
     raise ArgumentError, "MPP.Plug: :challenge_nonce must be true or false"
+  end
+
+  defp validate_resource_check!(check) when is_nil(check) or is_function(check, 1), do: check
+
+  defp validate_resource_check!(_check) do
+    raise ArgumentError, "MPP.Plug: :resource_check must be a function of arity 1"
   end
 
   defp validate_requires_auth!(value) when is_boolean(value), do: value
@@ -646,9 +667,10 @@ defmodule MPP.Plug do
       credential ->
         conn = keep_x402_body(conn, config)
 
-        case X402Plug.maybe_settle(conn, config.x402, x402_store(conn, config)) do
+        case X402Plug.maybe_settle(conn, config.x402, x402_store(conn, config), config.resource_check) do
           :continue -> native_handshake(conn, config, credential)
           {:ok, conn} -> conn
+          {:resource_unavailable, status} -> resource_unavailable(conn, status)
           {:error, %Errors{} = error} -> respond_error(conn, config, error)
         end
     end
@@ -796,16 +818,42 @@ defmodule MPP.Plug do
         # Read the body only for an unused credential of this server.
         {conn, request_body} = request_body(conn, config, credential.challenge)
 
-        with {:ok, receipt} <- Verifier.verify(credential, [request_body: request_body] ++ opts),
+        before_payment = fn -> check_resource(conn, config.resource_check) end
+
+        with {:ok, receipt} <- Verifier.verify(credential, [request_body: request_body] ++ opts, before_payment),
              :ok <- Replay.mark_used(store, credential) do
           conn
           |> Plug.Conn.assign(:mpp_receipt, receipt)
           |> register_receipt_headers(receipt)
         else
+          {:resource_unavailable, status} ->
+            resource_unavailable(conn, status)
+
           {:error, %Errors{} = error} ->
             respond_error(conn, config, error)
         end
     end
+  end
+
+  @doc false
+  @spec check_resource(Plug.Conn.t(), resource_check() | nil) :: :ok | {:resource_unavailable, :not_found | :gone}
+  def check_resource(_conn, nil), do: :ok
+
+  def check_resource(conn, check) do
+    case check.(conn) do
+      :ok -> :ok
+      status when status in [:not_found, :gone] -> {:resource_unavailable, status}
+      _other -> raise ArgumentError, "MPP.Plug: :resource_check must return :ok, :not_found or :gone"
+    end
+  end
+
+  defp resource_unavailable(conn, status) do
+    conn
+    |> Plug.Conn.delete_resp_header("www-authenticate")
+    |> Plug.Conn.delete_resp_header("payment-required")
+    |> Plug.Conn.put_resp_header("cache-control", "no-store")
+    |> Plug.Conn.send_resp(status, "")
+    |> Plug.Conn.halt()
   end
 
   defp register_receipt_headers(conn, receipt) do

@@ -401,6 +401,21 @@ and preserves an existing Bearer credential in `Authorization`.
 
 Each route can have its own pricing — just mount `MPP.Plug` with different `amount`/`currency` per pipeline or scope.
 
+### Resources that can disappear
+
+Set `resource_check: &MyApp.Resources.check/1` on `MPP.Plug` if a resource can
+disappear between the challenge and the paid retry. The callback receives the
+current `Plug.Conn` and returns `:ok` to continue, `:not_found` for 404, or
+`:gone` for 410. It runs after the local credential and request checks, before
+native method verification or an x402 nonce claim. A 404 or 410 halts the
+request without consuming the credential, settling payment or issuing a
+challenge. Unpaid requests still receive the usual 402.
+
+To check availability on every request, mount a resource lookup plug **before
+`MPP.Plug`** in the pipeline. Have it send 404 or 410 and halt when the lookup
+fails. This also avoids issuing a challenge when the resource is already
+missing on the unpaid request.
+
 ### Rotating the secret key
 
 `:secret_key` also takes a list. Challenges are issued with the first key and accepted under any key in the list, so a challenge issued before the rotation (and possibly already paid) still verifies:
