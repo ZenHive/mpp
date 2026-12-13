@@ -8732,7 +8732,7 @@
       "id": "214",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency",
       "scores": {
         "d": 4,
@@ -8759,9 +8759,15 @@
         "Automatic sponsor fee-token selection by balance: the local sponsor keeps its explicit fee_token config",
         "Access-key fee-token order for machine-token charges unless the provider already picks a fee token there"
       ],
+      "shipped_in": "6fce85e",
       "body": "mppx #1491 (c1ac9c8) changes the default Tempo fee tokens to OUSD, then the chain default currency (USDC.e on mainnet), then pathUSD (refs/mppx/src/tempo/internal/fee-token.ts defaultFeeTokens; defaultAllowedFeeTokens in fee-payer.ts returns the same list), so OUSD is an allowed sponsor fee token by default. Ours still allows only pathUSD plus the chain default (lib/mpp/methods/tempo/fee_payer_policy.ex default_allowed_fee_tokens/1), so a hosted fee payer running current mppx that pays in OUSD is rejected by check_returned_fee_token_allowed (lib/mpp/methods/tempo.ex) unless the operator sets fee_payer_allowed_fee_tokens, and a local sponsor cannot set fee_token to OUSD without that override. Same PR, client side: payerFeeToken switches to another supported fee token when the payer balance does not cover amount plus gas in the payment currency (defaultFeeBudget 50_000 base units); MPP.Client.Providers.Tempo always uses the charge currency when :fee_token is unset. We are stricter than upstream today, so this is interop, not a security gap. Read the reference SDKs at their current head; mpp-rs had not ported this at 8c8ee38. Verify the OUSD address against refs/mppx defaults.ts and the constant already in lib/mpp/methods/tempo.ex. Blast radius: fee sponsorship allowlist (money path), so FeePayerPolicy tests plus the live Moderato check.",
       "created_at": "2026-12-11",
+      "done_at": "2026-12-13",
       "scored_at": "2026-12-11",
+      "implemented": "FeePayerPolicy.default_allowed_fee_tokens/1 returns [OUSD, chain default, pathUSD]; MPP.Client.Providers.Tempo falls back across default fee tokens when payer balance does not cover amount + 50_000 gas budget; live Moderato OUSD sponsor test added; moduledocs and README updated",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
       "cross_repo": []
     }
   ]

@@ -70,8 +70,8 @@
 | Task 176 `[P]` | ✅ | 🎁 **tempo** · Add the reference keychain-V2 proof signature as a cross-implementation vector [D:1/B:3/U:2 → Eff:2.5?] 🎯 |
 | Task 177 | ✅ | 🎁 **tempo** · Simulate sponsored Tempo transactions with the fee payer signature [D:4/B:6/U:5 → Eff:1.38?] 📋 |
 | Task 178 | ✅ | 🎁 **client-sdk** · Report an unknown payment outcome when the paid retry fails without a verdict [D:4/B:6/U:5 → Eff:1.38?] 📋 |
-| Task 179 | ✅ | 🎁 **tempo** · Refuse the default in-node replay store on a multi-instance runtime (mppx #1249) [D:4/B:7/U:6 → Eff:1.62] 🚀 |
-| Task 180 | ✅ | 🎁 **client-sdk** · Carry the MACH funding link in insufficient-balance problems (mppx #1265, mpp-rs #712) [D:4/B:5/U:4 → Eff:1.12] 📋 |
+| Task 179 | ✅ | 🎁 **tempo** · Refuse the default in-node replay store on a multi-instance runtime (mppx #1249) [D:4/B:7/U:6 → Eff:1.62?] 🚀 |
+| Task 180 | ✅ | 🎁 **client-sdk** · Carry the MACH funding link in insufficient-balance problems (mppx #1265, mpp-rs #712) [D:4/B:5/U:4 → Eff:1.12?] 📋 |
 | Task 181 `[P]` | ⬜ | 🎁 **tempo** · Accept Tempo Zone payments on the charge method [D:8/B:5/U:3 → Eff:0.5] ⚠️ |
 | Task 182 `[P]` | ⬜ | 🎁 **session** · Accept TIP-1166 configurable account vouchers on Tempo sessions [D:7/B:4/U:3 → Eff:0.5] ⚠️ |
 | Task 183 `[P]` | ⬜ | 🎁 **evm** · x402 facilitator: read GET /supported and the facilitator-published payTo [D:3/B:3/U:2 → Eff:0.83] ⚠️ |
@@ -95,7 +95,7 @@
 | Task 203 | ✅ | 🎁 **core-protocol** · Answer 404/410 without settling when the resource is gone after a credential [D:3/B:5/U:4 → Eff:1.5] 🚀 |
 | Task 209 | ✅ | 🎁 **core-protocol** · Port the private hardening items from the 2026-12-11 upstream sweep [D:6/B:7/U:6 → Eff:1.08] 📋 |
 | Task 213 | ⬜ | 🎁 **core-protocol** · Port the private hardening item from the 2026-12-12 upstream sweep [D:3/B:6/U:6 → Eff:2.0] 🎯 |
-| Task 214 | ⬜ | 🎁 **core-protocol** · Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency [D:4/B:5/U:5 → Eff:1.25] 📋 |
+| Task 214 | ✅ | 🎁 **core-protocol** · Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency [D:4/B:5/U:5 → Eff:1.25] 📋 |
 <!-- TASKS:END -->
 
 ---

@@ -5439,7 +5439,7 @@ scored_at = "2026-12-11"
 id = "214"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency"
 scores = { d = 4, b = 5, u = 5 }
 acceptance_criteria = ["FeePayerPolicy.default_allowed_fee_tokens/1 returns OUSD, the chain default currency, then pathUSD, matching refs/mppx defaultFeeTokens (and refs/mpp-rs if it has ported it by then; cite refs/...:line for both)", "A hosted fee payer that returns OUSD as feeToken is accepted with default config; a token outside the list is still rejected (tests)", "An explicit fee_payer_allowed_fee_tokens list keeps overriding the default unchanged", "MPP.Client.Providers.Tempo without :fee_token pays gas in the charge currency when the payer balance covers amount plus the default fee budget, otherwise in the first default fee token whose balance covers the budget; a failed balance read keeps the charge currency (tests with stubbed RPC)", "One sponsored charge with fee_token OUSD and default allowlist settles on Moderato as an :integration test; missing credentials flunk with the exact export lines", "Moduledocs and README state the new default order"]
@@ -5447,8 +5447,14 @@ out_of_scope = ["Auto-swap (no auto-swap client here)", "Automatic sponsor fee-t
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mppx #1491 (c1ac9c8) changes the default Tempo fee tokens to OUSD, then the chain default currency (USDC.e on mainnet), then pathUSD (refs/mppx/src/tempo/internal/fee-token.ts defaultFeeTokens; defaultAllowedFeeTokens in fee-payer.ts returns the same list), so OUSD is an allowed sponsor fee token by default. Ours still allows only pathUSD plus the chain default (lib/mpp/methods/tempo/fee_payer_policy.ex default_allowed_fee_tokens/1), so a hosted fee payer running current mppx that pays in OUSD is rejected by check_returned_fee_token_allowed (lib/mpp/methods/tempo.ex) unless the operator sets fee_payer_allowed_fee_tokens, and a local sponsor cannot set fee_token to OUSD without that override. Same PR, client side: payerFeeToken switches to another supported fee token when the payer balance does not cover amount plus gas in the payment currency (defaultFeeBudget 50_000 base units); MPP.Client.Providers.Tempo always uses the charge currency when :fee_token is unset. We are stricter than upstream today, so this is interop, not a security gap. Read the reference SDKs at their current head; mpp-rs had not ported this at 8c8ee38. Verify the OUSD address against refs/mppx defaults.ts and the constant already in lib/mpp/methods/tempo.ex. Blast radius: fee sponsorship allowlist (money path), so FeePayerPolicy tests plus the live Moderato check."
+implemented = "FeePayerPolicy.default_allowed_fee_tokens/1 returns [OUSD, chain default, pathUSD]; MPP.Client.Providers.Tempo falls back across default fee tokens when payer balance does not cover amount + 50_000 gas budget; live Moderato OUSD sponsor test added; moduledocs and README updated"
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-12-11"
 scored_at = "2026-12-11"
+done_at = "2026-12-13"
+shipped_in = "6fce85e"
 
 [bundles.testnet-funding]
 phase = 1
