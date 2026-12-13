@@ -127,9 +127,9 @@ defmodule MPP.Client.Transport.HTTPTest do
     end
   end
 
-  describe "credential?/1" do
-    defp request_with(headers), do: Req.Request.put_headers(Req.Request.new(url: "http://example.com"), headers)
+  defp request_with(headers), do: Req.Request.put_headers(Req.Request.new(url: "http://example.com"), headers)
 
+  describe "credential?/1" do
     test "is true for a Payment credential in any of the three headers" do
       for headers <- [
             [{"authorization", "Payment eyJhIjoiYiJ9"}],
@@ -153,6 +153,18 @@ defmodule MPP.Client.Transport.HTTPTest do
           ] do
         refute HTTP.credential?(request_with(headers)), inspect(headers)
       end
+    end
+  end
+
+  describe "attached_payment/2" do
+    test "distinguishes authorization schemes case-insensitively on large fields" do
+      token = String.duplicate("a", 70_000)
+      response = Req.Response.new(status: 402)
+      bearer = request_with([{"authorization", "Bearer " <> token}])
+      payment = request_with([{"authorization", "payment " <> token}])
+
+      assert is_nil(HTTP.attached_payment(bearer, response))
+      assert :unreadable = HTTP.attached_payment(payment, response)
     end
   end
 

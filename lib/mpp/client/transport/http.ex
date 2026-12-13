@@ -166,7 +166,7 @@ defmodule MPP.Client.Transport.HTTP do
 
   defp attached_mcp_payment(%{body: nil}), do: nil
 
-  defp attached_mcp_payment(%{body: body} = request) when is_binary(body) or is_list(body) do
+  defp attached_mcp_payment(%{body: body}) when is_binary(body) or is_list(body) do
     case decode_body(IO.iodata_to_binary(body)) do
       {:ok, %{"jsonrpc" => "2.0", "params" => %{"_meta" => %{} = meta}}} ->
         case meta[Mcp.credential_meta_key()] do
@@ -174,15 +174,18 @@ defmodule MPP.Client.Transport.HTTP do
           value -> Mcp.decode_attached_credential(value)
         end
 
-      {:ok, _other} ->
+      _other ->
         nil
-
-      {:error, _reason} ->
-        unreadable_mcp_body(request)
     end
   end
 
-  defp attached_mcp_payment(request), do: unreadable_mcp_body(request)
+  defp attached_mcp_payment(request) do
+    accept = request |> Req.Request.get_header("accept") |> Enum.join(",") |> String.downcase(:ascii)
+
+    if Req.Request.get_header(request, "mcp-method") != [] or
+         (String.contains?(accept, "application/json") and String.contains?(accept, "text/event-stream")),
+       do: {:error, :unreadable}
+  end
 
   defp decode_body(body) do
     case Jason.decode(body) do
@@ -194,18 +197,6 @@ defmodule MPP.Client.Transport.HTTP do
       result ->
         result
     end
-  end
-
-  defp unreadable_mcp_body(request) do
-    accept = request |> Req.Request.get_header("accept") |> Enum.join(",") |> String.downcase(:ascii)
-
-    multipart? =
-      Enum.any?(Req.Request.get_header(request, "content-type"), &String.starts_with?(&1, "multipart/form-data"))
-
-    if Req.Request.get_header(request, "mcp-method") != [] or
-         (not multipart? and String.contains?(accept, "application/json") and
-            String.contains?(accept, "text/event-stream")),
-       do: {:error, :unreadable}
   end
 
   defp payment_scheme?(request) do

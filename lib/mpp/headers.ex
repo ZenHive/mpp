@@ -341,7 +341,7 @@ defmodule MPP.Headers do
     returns: %{type: :list, description: "Payment candidates or an unreadable marker"}
   )
 
-  @doc "Lists caller-supplied Payment candidates, preserving an unreadable field as a marker."
+  @doc false
   @spec attached_payment_credentials(String.t()) :: [String.t() | :unreadable]
   def attached_payment_credentials(value) when byte_size(value) > @max_credential_value_len do
     if Enum.any?(credential_members(value), &payment_member?/1), do: [:unreadable], else: []

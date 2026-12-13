@@ -403,14 +403,22 @@ defmodule MPP.Client.ReqTest do
       end
     end
 
-    test "returns the MCP response for an unrecognized credential or unreadable JSON" do
+    test "returns the MCP response for an unrecognized credential" do
       params = %{"_meta" => %{MPP.Mcp.credential_meta_key() => %{"payload" => %{}}}}
       message = %{"jsonrpc" => "2.0", "method" => "tools/call", "params" => params}
 
-      for body <- [[Jason.encode!(message)], <<255>>] do
-        assert {:ok, %Req.Response{status: 402, body: "pay"}} =
-                 post_body([], headers: [{"mcp-method", "tools/call"}], body: body)
+      assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+               post_body([], headers: [{"mcp-method", "tools/call"}], body: [Jason.encode!(message)])
 
+      refute_received {:paid, _}
+    end
+
+    test "pays non-JSON byte bodies with MCP headers" do
+      for headers <- [[{"mcp-method", "tools/call"}], [{"accept", "application/json, text/event-stream"}]],
+          body <- [<<255>>, ["plain", " text"]] do
+        expected = IO.iodata_to_binary(body)
+        assert {:ok, %Req.Response{status: 200, body: ^expected}} = post_body([], headers: headers, body: body)
+        assert_received {:paid, "tempo"}
         refute_received {:paid, _}
       end
     end
