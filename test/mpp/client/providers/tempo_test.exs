@@ -735,6 +735,87 @@ defmodule MPP.Client.Providers.TempoTest do
     end
   end
 
+  # mppx `payerFeeToken` (refs/mppx/src/tempo/internal/fee-token.ts:126-138) over
+  # `defaultFeeTokens` (:81-87) with `defaultFeeBudget` 50_000 (:55).
+  describe "pay/2 fee token without :fee_token" do
+    @path_usd "0x20c0000000000000000000000000000000000000"
+    @ousd "0x20c0000000000000000000006a37DA5C996874BE"
+    @usdc_e "0x20C000000000000000000000b9537d11c60E8b50"
+    @fee_budget 50_000
+    @amount 1250
+
+    test "pays gas in the charge currency when the balance covers amount plus the fee budget" do
+      stub_balances(@chain_id, %{@path_usd => @amount + @fee_budget, @ousd => 10_000_000})
+
+      assert fee_token_paid(currency: @path_usd) == @path_usd
+      assert balance_reads() == [@path_usd]
+    end
+
+    test "pays gas in the first default fee token that covers the budget when the balance is one unit short" do
+      stub_balances(@chain_id, %{@path_usd => @amount + @fee_budget - 1, @ousd => @fee_budget})
+
+      assert fee_token_paid(currency: @path_usd) == @ousd
+      assert balance_reads() == [@path_usd, @ousd]
+    end
+
+    test "tries the default fee tokens in order: chain default currency before pathUSD on mainnet" do
+      stub_balances(4217, %{@ousd => @amount, @usdc_e => @fee_budget, @path_usd => 10_000_000})
+
+      assert fee_token_paid([currency: @ousd, method_details: %{"chainId" => 4217}], %{expected_chain_id: 4217}) ==
+               @usdc_e
+
+      assert balance_reads() == [@ousd, @usdc_e]
+    end
+
+    test "skips a fallback token below the fee budget and one whose balance cannot be read" do
+      stub_balances(4217, %{@ousd => 0, @usdc_e => @fee_budget - 1, @path_usd => :error})
+
+      assert fee_token_paid([currency: @ousd, method_details: %{"chainId" => 4217}], %{expected_chain_id: 4217}) ==
+               @ousd
+
+      assert balance_reads() == [@ousd, @usdc_e, @path_usd]
+    end
+
+    test "keeps the charge currency when its balance cannot be read" do
+      stub_balances(@chain_id, %{@path_usd => :error, @ousd => 10_000_000})
+
+      assert fee_token_paid(currency: @path_usd) == @path_usd
+      assert balance_reads() == [@path_usd]
+    end
+
+    test "keeps a charge currency outside the default fee tokens without reading a balance" do
+      stub_balances(@chain_id, %{})
+
+      assert fee_token_paid(currency: @token) == @token
+      assert balance_reads() == []
+    end
+
+    test "an explicit :fee_token is used without reading a balance" do
+      stub_balances(@chain_id, %{})
+
+      assert fee_token_paid([currency: @path_usd], %{fee_token: @token}) == @token
+      assert balance_reads() == []
+    end
+
+    test "a machine-token charge keeps the charge currency without reading a balance" do
+      stub_balances(@chain_id, %{})
+      details = %{"chainId" => @chain_id, "machineTokenEnabled" => true}
+
+      assert fee_token_paid(currency: @path_usd, method_details: details) == @path_usd
+      assert balance_reads() == []
+    end
+
+    test "a sponsored charge leaves the fee token empty without reading a balance" do
+      stub_balances(@chain_id, %{})
+      details = %{"chainId" => @chain_id, "feePayer" => true}
+
+      assert {:ok, credential} = Tempo.pay(challenge(currency: @path_usd, method_details: details), provider_config())
+      assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
+      assert Transaction.fee_token_empty?(tx)
+      assert balance_reads() == []
+    end
+  end
+
   describe "zero-amount proof realm" do
     test "signs a proof when the realm is the request hostname, ignoring case and port" do
       config = Map.put(provider_config(), :request_url, "https://PAYMENTS.Example.com:8443/resource")
@@ -978,7 +1059,7 @@ defmodule MPP.Client.Providers.TempoTest do
     {:ok, charge} =
       Charge.new(
         amount: amount,
-        currency: @token,
+        currency: Keyword.get(opts, :currency, @token),
         recipient: recipient,
         method_details: details
       )
@@ -1103,6 +1184,59 @@ defmodule MPP.Client.Providers.TempoTest do
 
       Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => result})
     end)
+  end
+
+  # Pays the challenge and returns the fee token of the signed transaction.
+  defp fee_token_paid(challenge_opts, config \\ %{}) do
+    assert {:ok, credential} = Tempo.pay(challenge(challenge_opts), Map.merge(provider_config(), config))
+
+    assert {:ok, %Transaction{fee_token: <<fee_token::binary-size(20)>>}} =
+             Transaction.deserialize(credential.payload["signature"])
+
+    Enum.find(
+      [@path_usd, @ousd, @usdc_e, @token],
+      "0x" <> Base.encode16(fee_token, case: :lower),
+      &Onchain.Address.equal?(&1, "0x" <> Base.encode16(fee_token, case: :lower))
+    )
+  end
+
+  # RPC that serves `chain_id` and answers balanceOf per token: an integer
+  # balance, or `:error` for a JSON-RPC error. A token missing from `balances`
+  # fails the test. Each read is reported to the test process, in order.
+  defp stub_balances(chain_id, balances) do
+    test_pid = self()
+    by_token = Map.new(balances, fn {token, balance} -> {String.downcase(token), {token, balance}} end)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+
+      answer =
+        case request do
+          %{"method" => "eth_call", "params" => [%{"to" => to} | _block]} ->
+            {token, balance} = Map.fetch!(by_token, String.downcase(to))
+            send(test_pid, {:balance_read, token})
+            balance_answer(balance)
+
+          _other ->
+            %{"result" => "0x" <> Integer.to_string(chain_id, 16)}
+        end
+
+      Req.Test.json(conn, Map.merge(%{"jsonrpc" => "2.0", "id" => request["id"]}, answer))
+    end)
+  end
+
+  defp balance_answer(:error), do: %{"error" => %{"code" => -32_000, "message" => "balance read failed"}}
+
+  defp balance_answer(balance),
+    do: %{"result" => "0x" <> (balance |> Integer.to_string(16) |> String.pad_leading(64, "0"))}
+
+  defp balance_reads do
+    receive do
+      {:balance_read, token} -> [token | balance_reads()]
+    after
+      0 -> []
+    end
   end
 
   defp stub_chain_id(chain_id) do

@@ -6098,6 +6098,7 @@ defmodule MPP.Methods.TempoTest do
     @fee_payer_private_key "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
     @hosted_url "https://sponsor.moderato.tempo.xyz"
     @hosted_budget_key "mpp:sponsor-budget:42431:hosted-wallet"
+    @hosted_ousd "0x20c0000000000000000000006a37DA5C996874BE"
     @rogue_token "0x1111111111111111111111111111111111111111"
 
     setup %{charge: charge} do
@@ -6976,6 +6977,30 @@ defmodule MPP.Methods.TempoTest do
       assert {:ok, _} = ConCacheStore.get(expected_key, store_opts)
     end
 
+    # mppx `defaultAllowedFeeTokens` (refs/mppx/src/tempo/internal/fee-payer.ts:108-110)
+    # lists OUSD, so a hosted fee payer that fills OUSD needs no allowlist config.
+    test "accepts a hosted fill that returns OUSD as feeToken with the default allowlist", %{charge: charge} do
+      refute Map.has_key?(charge.method_details, "fee_payer_allowed_fee_tokens")
+      assert {:ok, %Receipt{status: "success"}} = verify_hosted_fill(charge, @hosted_ousd)
+    end
+
+    test "rejects a hosted fill whose feeToken is outside the default allowlist", %{charge: charge} do
+      refute Map.has_key?(charge.method_details, "fee_payer_allowed_fee_tokens")
+      assert {:error, %Errors{} = error} = verify_hosted_fill(charge, @rogue_token)
+      assert error.detail =~ "feeToken is not allowed"
+    end
+
+    test "an explicit allowlist without OUSD rejects a hosted fill that returns OUSD", %{charge: charge} do
+      charge = put_in(charge.method_details["fee_payer_allowed_fee_tokens"], [@token_address])
+      assert {:error, %Errors{} = error} = verify_hosted_fill(charge, @hosted_ousd)
+      assert error.detail =~ "feeToken is not allowed"
+    end
+
+    test "an explicit allowlist accepts the hosted fill token it names", %{charge: charge} do
+      charge = put_in(charge.method_details["fee_payer_allowed_fee_tokens"], [@rogue_token])
+      assert {:ok, %Receipt{status: "success"}} = verify_hosted_fill(charge, @rogue_token)
+    end
+
     test "rejects hosted fill when returned feeToken is outside configured allowlist", %{charge: charge} do
       charge = put_in(charge.method_details["fee_payer_allowed_fee_tokens"], [@rogue_token])
 
@@ -7148,18 +7173,44 @@ defmodule MPP.Methods.TempoTest do
     }
   end
 
+  # Verifies a sponsored credential against a hosted fee payer that fills with
+  # `fee_token` and a node that mines the transaction.
+  defp verify_hosted_fill(charge, fee_token) do
+    {:ok, tx_hex} = build_hosted_client_tx()
+    {:ok, tx} = Transaction.deserialize(tx_hex)
+    fill_tx = hosted_fill_tx_map(tx, fee_token)
+
+    Req.Test.stub(Tempo, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+
+      result =
+        case request["method"] do
+          # Asked before the send: the chain does not hold the transaction yet.
+          "eth_getTransactionReceipt" -> nil
+          "eth_fillTransaction" -> %{"tx" => fill_tx}
+          "eth_call" -> eth_call_success_body()["result"]
+          _send -> success_receipt()
+        end
+
+      Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => result, "id" => request["id"]})
+    end)
+
+    TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => tx_hex}, charge)
+  end
+
   defp build_hosted_client_tx do
     build_sponsored_client_tx(nonce: 0)
   end
 
-  defp hosted_fill_tx_map(tx) do
+  defp hosted_fill_tx_map(tx, fee_token_address \\ @token_address) do
     fee_payer_key = Base.decode16!(@fee_payer_private_key, case: :mixed)
-    fee_token = Base.decode16!(String.replace_prefix(@token_address, "0x", ""), case: :mixed)
+    fee_token = Base.decode16!(String.replace_prefix(fee_token_address, "0x", ""), case: :mixed)
     {:ok, cosigned} = Transaction.cosign_fee_payer(tx, fee_payer_key, fee_token)
     %{r: r, s: s, y_parity: y_parity} = cosigned.fee_payer_signature
 
     %{
-      "feeToken" => @token_address,
+      "feeToken" => fee_token_address,
       "feePayerSignature" => %{
         "yParity" => y_parity,
         "r" => "0x" <> Integer.to_string(r, 16),

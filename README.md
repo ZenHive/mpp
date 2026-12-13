@@ -84,6 +84,9 @@ pipeline :paid_tempo do
       # ...or delegate co-signing to a hosted eth_fillTransaction endpoint.
       # "fee_payer_url" => "https://sponsor.example.com",
       # "sponsor_budget_id" => "0x...hosted-sponsor-wallet",
+      # Must be on the sponsor allowlist. Default: OUSD, then the chain's default
+      # currency (USDC.e on mainnet, pathUSD on Moderato), then pathUSD; override
+      # with "fee_payer_allowed_fee_tokens".
       "fee_token" => "0x...(fee token address)",
       "fee_payer_policy" => %{
         "max_in_flight_total_fee" => 500_000_000_000_000_000,
@@ -514,7 +517,7 @@ The server can offer multiple payment methods in a single 402 response. The agen
 
 **Tempo capabilities:** Local or hosted fee-payer co-signing (server sponsors gas), fee-token allowlists, optimistic broadcast (respond before block inclusion), challenge-bound attribution memos, zero-amount proof credentials, delegated access-key proof authorization, opt-in presenter-identity binding for hash/transaction credentials, first-party machine-token (MACH and machineUSD) charge payments via `"machine_token_enabled"`, and pluggable dedup stores with a built-in ETS+TTL option via ConCache, including per-store key prefixes for shared-cache tenancy.
 
-**Tempo security note:** Challenges expire by default. A `type="hash"` payment must carry the challenge-bound attribution memo; a `type="transaction"` payment may be a plain transfer, and one whose attribution memo names another realm or challenge is rejected. A transaction that is already included when the server would send it is rejected as a used hash. A static `"memo"` in `method_config` is rejected at startup. Sponsored transactions are bounded by fee-payer gas policy and returned hosted fee tokens are checked against the sponsor allowlist before broadcast. Setting `"require_presenter_binding" => true` in the Tempo `method_config` additionally requires hash/transaction credential presenters to prove control of the transfer sender's wallet with a `"presenterSignature"` (the proof path's EIP-712 envelope, signed by the sender wallet or an authorized access key; the client signs `MPP.Methods.Tempo.Proof.hash/1` typed data) — closing the front-running residual documented in GHSA-34g7-vx6g-82mq. The requirement is advertised as `"presenterBinding": true` in the 402 method details. Opt-in because neither reference SDK binds the presenter on the hash path.
+**Tempo security note:** Challenges expire by default. A `type="hash"` payment must carry the challenge-bound attribution memo; a `type="transaction"` payment may be a plain transfer, and one whose attribution memo names another realm or challenge is rejected. A transaction that is already included when the server would send it is rejected as a used hash. A static `"memo"` in `method_config` is rejected at startup. Sponsored transactions are bounded by fee-payer gas policy and returned hosted fee tokens are checked against the sponsor allowlist before broadcast (default: OUSD, the chain's default currency, pathUSD — a hosted fee payer that fills OUSD is accepted without configuration; `"fee_payer_allowed_fee_tokens"` replaces the list). Setting `"require_presenter_binding" => true` in the Tempo `method_config` additionally requires hash/transaction credential presenters to prove control of the transfer sender's wallet with a `"presenterSignature"` (the proof path's EIP-712 envelope, signed by the sender wallet or an authorized access key; the client signs `MPP.Methods.Tempo.Proof.hash/1` typed data) — closing the front-running residual documented in GHSA-34g7-vx6g-82mq. The requirement is advertised as `"presenterBinding": true` in the 402 method details. Opt-in because neither reference SDK binds the presenter on the hash path.
 
 **Tempo networks:** [Mainnet](https://docs.tempo.xyz/quickstart/connection-details#mainnet) (chain ID `4217`, `rpc.tempo.xyz`) | [Testnet (Moderato)](https://docs.tempo.xyz/quickstart/connection-details#testnet) (chain ID `42431`, `rpc.moderato.tempo.xyz`)
 
@@ -633,6 +636,11 @@ when the challenge sets none.
 Machine-token payments use MACH by default; set `machine_token_deployment: :machine_usd`
 for a server that accepts only machineUSD. The advertised `machineTokenEnabled`
 flag does not distinguish deployments.
+Without `:fee_token`, an unsponsored Tempo charge pays gas in the charge currency. When
+the payer's balance of a default fee token (OUSD, then the chain's default currency, then
+pathUSD) does not cover the amount plus a 0.05 USD gas budget, gas is paid in the first
+other default fee token whose balance covers that budget; an unreadable balance keeps the
+charge currency.
 When `:expected_recipients` is set, the provider refuses a challenge whose primary
 `recipient` or any `splits` recipient is outside that allowlist — before signing a
 transaction or a zero-amount proof. Address comparison is checksum-agnostic. Omit

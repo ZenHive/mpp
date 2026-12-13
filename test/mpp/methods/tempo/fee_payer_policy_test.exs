@@ -12,6 +12,10 @@ defmodule MPP.Methods.Tempo.FeePayerPolicyTest do
   @moderato_chain_id 42_431
   @mainnet_chain_id 4217
   @token "0x20c0000000000000000000000000000000000000"
+  @path_usd "0x20c0000000000000000000000000000000000000"
+  @usdc_e "0x20C000000000000000000000b9537d11c60E8b50"
+  # refs/mppx/src/cli/utils.ts:214; refs/mpp-rs/src/protocol/methods/tempo/mod.rs:186.
+  @ousd "0x20c0000000000000000000006a37DA5C996874BE"
   @recipient "0x1111111111111111111111111111111111111111"
   # Fixed reference time so validity-window comparisons are deterministic.
   @now 1_700_000_000
@@ -109,14 +113,29 @@ defmodule MPP.Methods.Tempo.FeePayerPolicyTest do
   end
 
   describe "default_allowed_fee_tokens/1 and fee_token_allowed?/3" do
-    test "includes pathUSD and chain default on Moderato" do
-      tokens = FeePayerPolicy.default_allowed_fee_tokens(@moderato_chain_id)
-      assert "0x20c0000000000000000000000000000000000000" in Enum.map(tokens, &String.downcase/1)
+    # refs/mppx/src/tempo/internal/fee-token.ts:81-87 (defaultFeeTokens) and
+    # refs/mppx/src/tempo/internal/fee-payer.ts:108-110 (defaultAllowedFeeTokens).
+    # mpp-rs still allows pathUSD plus the chain default only
+    # (refs/mpp-rs/src/protocol/methods/tempo/method/fee_payer.rs:123-137).
+    test "is OUSD then pathUSD on Moderato, without duplicates" do
+      assert FeePayerPolicy.default_allowed_fee_tokens(@moderato_chain_id) == [@ousd, @path_usd]
     end
 
-    test "includes USDC on mainnet" do
-      tokens = FeePayerPolicy.default_allowed_fee_tokens(@mainnet_chain_id)
-      assert Enum.any?(tokens, &String.contains?(String.downcase(&1), "b9537d"))
+    test "is OUSD, USDC.e, then pathUSD on mainnet" do
+      assert FeePayerPolicy.default_allowed_fee_tokens(@mainnet_chain_id) == [@ousd, @usdc_e, @path_usd]
+    end
+
+    test "is OUSD then pathUSD on an unknown chain" do
+      assert FeePayerPolicy.default_allowed_fee_tokens(1) == [@ousd, @path_usd]
+    end
+
+    test "allows OUSD by default on both chains, in any address case" do
+      assert FeePayerPolicy.fee_token_allowed?(@moderato_chain_id, String.downcase(@ousd))
+      assert FeePayerPolicy.fee_token_allowed?(@mainnet_chain_id, @ousd)
+    end
+
+    test "an explicit list replaces the default, so OUSD is refused when it is not named" do
+      refute FeePayerPolicy.fee_token_allowed?(@moderato_chain_id, @ousd, [@path_usd])
     end
 
     test "rejects token outside default allowlist" do

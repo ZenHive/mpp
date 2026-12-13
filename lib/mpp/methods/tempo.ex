@@ -55,11 +55,12 @@ defmodule MPP.Methods.Tempo do
       secp256k1 private key for the fee payer account
     * `"fee_token"` — (required for local co-sign when `fee_payer: true` and no
       `fee_payer_url`) hex address of a USD-denominated
-      TIP-20 token to use for fee payment (e.g., pathUSD). Must be on the sponsor
+      TIP-20 token to use for fee payment (e.g., pathUSD or OUSD). Must be on the sponsor
       allowlist (`fee_payer_allowed_fee_tokens` or per-chain defaults).
     * `"fee_payer_allowed_fee_tokens"` — (optional, `fee_payer: true` only) list of
       hex addresses overriding the default sponsor fee-token allowlist
-      (pathUSD plus the chain's default currency). A hosted fee payer chooses
+      (OUSD, then the chain's default currency — USDC.e on mainnet, pathUSD on
+      Moderato — then pathUSD). A hosted fee payer chooses
       the fee token it charges; name that token here when it is outside the
       default, or the filled transaction is rejected.
     * `"fee_payer_policy"` — (optional, `fee_payer: true` only) map of sponsor

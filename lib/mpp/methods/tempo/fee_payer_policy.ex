@@ -81,6 +81,10 @@ defmodule MPP.Methods.Tempo.FeePayerPolicy do
   @mainnet_chain_id 4217
   @path_usd "0x20c0000000000000000000000000000000000000"
   @usdc "0x20C000000000000000000000b9537d11c60E8b50"
+  # OpenUSD, same address on mainnet and Moderato: mppx `tokens.ousd`
+  # (refs/mppx/src/tempo/internal/defaults.ts:15, literal in src/cli/utils.ts:214),
+  # mpp-rs `OUSD` (refs/mpp-rs/src/protocol/methods/tempo/mod.rs:186).
+  @ousd "0x20c0000000000000000000006a37DA5C996874BE"
 
   # Expiring nonce key (U256::MAX) — sentinel both reference SDKs require for sponsored txs.
   @expiring_nonce_key Bitwise.bsl(1, 256) - 1
@@ -156,10 +160,17 @@ defmodule MPP.Methods.Tempo.FeePayerPolicy do
   end
 
   @doc """
-  Return the default sponsor fee-token allowlist for `chain_id`.
+  Return the default sponsor fee-token allowlist for `chain_id`, in priority order.
 
-  Matches mppx `defaultAllowedFeeTokens` / mpp-rs `default_allowed_fee_tokens`:
-  pathUSD plus the chain's default currency (USDC on mainnet, pathUSD on Moderato).
+  OUSD, then the chain's default currency (USDC.e on mainnet, pathUSD on
+  Moderato and unknown chains), then pathUSD, without duplicates. Matches mppx
+  `defaultFeeTokens` (`src/tempo/internal/fee-token.ts`), which
+  `defaultAllowedFeeTokens` (`src/tempo/internal/fee-payer.ts`) returns as the
+  sponsor allowlist. mpp-rs `default_allowed_fee_tokens` allows pathUSD plus
+  the chain default and leaves OUSD out.
+
+  `MPP.Client.Providers.Tempo` tries the same list, in this order, when the
+  payer cannot cover gas in the charge currency.
   """
   @spec default_allowed_fee_tokens(non_neg_integer()) :: [String.t()]
   def default_allowed_fee_tokens(chain_id) do
@@ -168,7 +179,7 @@ defmodule MPP.Methods.Tempo.FeePayerPolicy do
         do: @usdc,
         else: @path_usd
 
-    Enum.uniq_by([@path_usd, chain_default], &String.downcase/1)
+    Enum.uniq_by([@ousd, chain_default, @path_usd], &String.downcase/1)
   end
 
   @doc """

@@ -1102,6 +1102,63 @@ defmodule MPP.Methods.TempoIntegrationTest do
       assert String.starts_with?(receipt.reference, "0x")
     end
 
+    # mppx `defaultAllowedFeeTokens` lists OUSD first
+    # (refs/mppx/src/tempo/internal/fee-token.ts:81-87, fee-payer.ts:108-110).
+    test "local sponsor paying gas in OUSD settles with the default fee-token allowlist", %{
+      recipient: recipient_address,
+      rpc_url: rpc_url
+    } do
+      sender = FaucetWallet.tempo!(rpc_url)
+      sponsor = FaucetWallet.tempo!(rpc_url)
+      ousd_before = token_balance!(@open_usd, sponsor.address_hex, rpc_url)
+
+      # No credentials: the public Moderato faucet funds the sponsor. The test
+      # needs that grant to include OUSD.
+      if ousd_before == 0 do
+        flunk("""
+        The Moderato faucet (tempo_fundAddress) granted no OUSD (#{@open_usd}) to the
+        sponsor wallet #{sponsor.address_hex}, so it cannot pay gas in OUSD.
+
+        Point the test at a Moderato RPC whose faucet grants OUSD:
+          export TEMPO_RPC_URL=https://rpc.moderato.tempo.xyz
+        """)
+      end
+
+      path_usd_before = token_balance!(@path_usd, sponsor.address_hex, rpc_url)
+
+      config =
+        MPP.Plug.init(
+          secret_key: @hmac_secret,
+          realm: @realm,
+          method: Tempo,
+          amount: Integer.to_string(@transfer_amount),
+          currency: @path_usd,
+          recipient: recipient_address,
+          method_config: %{
+            "rpc_url" => rpc_url,
+            "chain_id" => @chain_id,
+            "fee_payer" => true,
+            "fee_payer_private_key" => Base.encode16(sponsor.private_key, case: :lower),
+            "fee_token" => @open_usd,
+            "store" => ConCacheStore
+          }
+        )
+
+      [entry] = config.method_entries
+      refute Map.has_key?(entry.method_config, "fee_payer_allowed_fee_tokens")
+
+      challenge = request_challenge!(config)
+
+      {:ok, signed_tx} =
+        build_bound_fee_payer_tx(sender, recipient_address, @transfer_amount, rpc_url, challenge, [])
+
+      assert_sponsored_settles!(config, challenge, signed_tx, rpc_url)
+
+      # The sponsor paid the gas, in OUSD and nothing else.
+      assert token_balance!(@open_usd, sponsor.address_hex, rpc_url) < ousd_before
+      assert token_balance!(@path_usd, sponsor.address_hex, rpc_url) == path_usd_before
+    end
+
     test "rogue call rejected before broadcast", %{
       recipient: recipient_address,
       rpc_url: rpc_url
@@ -2255,9 +2312,8 @@ defmodule MPP.Methods.TempoIntegrationTest do
             "fee_payer_url" => @default_hosted_fee_payer_url,
             "sponsor_budget_id" => "moderato-hosted-fee-payer",
             # The hosted service picks the fee token it charges; observed on
-            # Moderato 2026-11-16 it fills OpenUSD, which the per-chain default
-            # allowlist (pathUSD) rejects, so the route names both.
-            "fee_payer_allowed_fee_tokens" => [@path_usd, @open_usd],
+            # Moderato 2026-11-16 it fills OpenUSD, which the default sponsor
+            # allowlist (OUSD, chain default currency, pathUSD) accepts.
             "store" => ConCacheStore
           }
         )

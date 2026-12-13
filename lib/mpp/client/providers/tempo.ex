@@ -24,7 +24,8 @@ defmodule MPP.Client.Providers.Tempo do
     * `:machine_token_deployment` — `:mach` (default) or `:machine_usd` for
       servers that only accept the legacy route. `machineTokenEnabled` alone
       does not advertise which deployment a server accepts.
-    * `:fee_token` — optional fee token; defaults to the charge currency
+    * `:fee_token` — optional fee token for a transaction the payer pays gas
+      for. Unset, the provider picks one (see "Fee token" below).
     * `:req_options` — optional Req options for the chain-ID check
 
   Transaction tuning options accepted by `onchain_tempo` (`:gas_limit`,
@@ -81,6 +82,23 @@ defmodule MPP.Client.Providers.Tempo do
   `chainId` is refused as `{:error, :chain_id_required}`: the limit counts an
   asset on the chain the challenge names.
 
+  ## Fee token
+
+  A sponsored charge (`methodDetails.feePayer`) leaves the fee token to the
+  fee payer. Otherwise the payer pays gas, and `:fee_token` names the token.
+  Without `:fee_token`, gas is paid in the charge currency. When that currency
+  is one of the default fee tokens
+  (`MPP.Methods.Tempo.FeePayerPolicy.default_allowed_fee_tokens/1`: OUSD, the
+  chain's default currency, pathUSD) and the charge is a plain transfer, the
+  provider reads the payer's balance of it: a balance below the charge amount
+  plus a gas budget of 50,000 base units (0.05 USD) switches gas to the first
+  other default fee token whose balance covers that budget. A balance that
+  cannot be read, or no other token with enough balance, keeps the charge
+  currency. This follows mppx `payerFeeToken`
+  (`src/tempo/internal/fee-token.ts`); the provider does not read the payer's
+  on-chain fee-token preference, and a machine-token charge pays gas in the
+  charge currency unless `:fee_token` is set.
+
   ## MACH shortfall
 
   On Tempo mainnet, a charge that advertises `machineTokenEnabled` and is paid
@@ -108,6 +126,7 @@ defmodule MPP.Client.Providers.Tempo do
   alias MPP.Methods.Tempo.MachineToken
   alias MPP.Methods.Tempo.Proof
   alias Onchain.Address
+  alias Onchain.ERC20
   alias Onchain.Recover
   alias Onchain.RPC
   alias Onchain.Signer
@@ -130,6 +149,10 @@ defmodule MPP.Client.Providers.Tempo do
   @expiring_nonce_key :binary.decode_unsigned(:binary.copy(<<0xFF>>, @memo_bytes))
   @expiring_validity_seconds 25
   @transaction_option_keys ~w(gas_limit nonce nonce_key valid_before valid_after)a
+  # mppx `defaultFeeBudget` (refs/mppx/src/tempo/internal/fee-token.ts:55): gas
+  # budget, in base units of a 6-decimal stablecoin, assumed for a transaction
+  # that is not built yet. Equals the default fee-payer policy's total fee cap.
+  @default_fee_budget 50_000
 
   @doc "Returns true for Tempo charge and subscription challenges."
   @impl PaymentProvider
@@ -342,7 +365,7 @@ defmodule MPP.Client.Providers.Tempo do
 
   defp create_credential(challenge, %{chain_id: chain_id, details: details} = payment, address, provider) do
     with :ok <- ensure_machine_token_funded(details, payment.amount, chain_id, address, provider),
-         {:ok, signature} <- build_transaction(payment.calls, challenge, payment.charge, details, chain_id, provider),
+         {:ok, signature} <- build_transaction(payment, challenge, address, provider),
          {:ok, payload} <-
            transaction_payload(signature, challenge, details, chain_id, address, provider.private_key) do
       {:ok,
@@ -396,7 +419,7 @@ defmodule MPP.Client.Providers.Tempo do
     end
   end
 
-  defp build_transaction(calls, challenge, charge, details, chain_id, provider) do
+  defp build_transaction(%{calls: calls, details: details, chain_id: chain_id} = payment, challenge, address, provider) do
     valid_before = valid_before(challenge, provider.transaction_options[:valid_before])
 
     opts =
@@ -420,8 +443,40 @@ defmodule MPP.Client.Providers.Tempo do
         built
       end
     else
-      fee_token = provider.fee_token || charge.currency
+      fee_token = provider.fee_token || payer_fee_token(payment, address, provider)
       Builder.build_signed_multicall(Keyword.put(opts, :fee_token, fee_token))
+    end
+  end
+
+  # mppx `payerFeeToken` (refs/mppx/src/tempo/internal/fee-token.ts:126-138):
+  # gas in the payment currency needs the amount plus gas, so a payer short of
+  # both pays gas in the first other default fee token that covers the budget.
+  # A machine-token charge debits MACH, not the currency, and keeps it.
+  defp payer_fee_token(%{details: %{"machineTokenEnabled" => true}, charge: charge}, _address, _provider),
+    do: charge.currency
+
+  defp payer_fee_token(%{charge: %Charge{currency: currency}, amount: amount, chain_id: chain_id}, address, provider) do
+    fee_tokens = FeePayerPolicy.default_allowed_fee_tokens(chain_id)
+    rpc_opts = [rpc_url: provider.rpc_url, req_options: provider.req_options]
+
+    with true <- Enum.any?(fee_tokens, &Address.equal?(&1, currency)),
+         {:ok, balance} when balance < amount + @default_fee_budget <- fee_token_balance(currency, address, rpc_opts) do
+      fee_tokens
+      |> Enum.reject(&Address.equal?(&1, currency))
+      |> Enum.find(currency, &covers_fee_budget?(&1, address, rpc_opts))
+    else
+      _not_a_fee_token_or_enough_or_unreadable -> currency
+    end
+  end
+
+  defp covers_fee_budget?(token, address, rpc_opts) do
+    match?({:ok, balance} when balance >= @default_fee_budget, fee_token_balance(token, address, rpc_opts))
+  end
+
+  defp fee_token_balance(token, address, rpc_opts) do
+    case ERC20.balance_of(token, address, rpc_opts) do
+      {:ok, balance} when is_integer(balance) -> {:ok, balance}
+      _unreadable -> :error
     end
   end
 
