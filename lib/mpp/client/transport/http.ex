@@ -136,39 +136,80 @@ defmodule MPP.Client.Transport.HTTP do
   end
 
   @doc false
-  @spec attached_payment(Req.Request.t(), Req.Response.t()) :: PaymentOutcomeUnknownError.t() | :present | nil
+  @spec attached_payment(Req.Request.t(), Req.Response.t()) ::
+          PaymentOutcomeUnknownError.t() | :unreadable | :present | nil
   def attached_payment(request, response) do
-    attached_broadcast_error(request, response) || attached_mcp_payment(request.body, response) ||
-      if(credential?(request), do: :present)
+    headers = Req.Request.get_header(request, "payment-authorization") ++ Req.Request.get_header(request, "authorization")
+
+    headers
+    |> Stream.flat_map(&Headers.attached_payment_credentials/1)
+    |> Stream.concat([request])
+    |> Stream.map(&decode_candidate/1)
+    |> Enum.reduce_while(nil, fn
+      {:ok, credential}, status ->
+        case PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) do
+          nil -> {:cont, status || :present}
+          error -> {:halt, error}
+        end
+
+      {:error, _reason}, _status ->
+        {:cont, :unreadable}
+
+      nil, status ->
+        {:cont, status}
+    end) || if(credential?(request), do: :present)
   end
 
-  defp attached_broadcast_error(request, response) do
-    (Req.Request.get_header(request, "payment-authorization") ++ Req.Request.get_header(request, "authorization"))
-    |> Stream.flat_map(&Headers.payment_credentials/1)
-    |> Enum.find_value(fn candidate ->
-      case Headers.parse_attached_credential(candidate) do
-        {:ok, credential} -> PaymentOutcomeUnknownError.from_broadcast_credential(credential, response)
-        {:error, _reason} -> nil
-      end
-    end)
-  end
+  defp decode_candidate(%Req.Request{} = request), do: attached_mcp_payment(request)
+  defp decode_candidate(:unreadable), do: {:error, :unreadable}
+  defp decode_candidate(candidate), do: Headers.parse_attached_credential(candidate)
 
-  defp attached_mcp_payment(body, response) when is_binary(body) or is_list(body) do
-    with {:ok, %{"jsonrpc" => "2.0", "params" => %{"_meta" => %{} = meta}}} <- Jason.decode(body),
-         value when not is_nil(value) <- meta[Mcp.credential_meta_key()] do
-      case Mcp.decode_attached_credential(value) do
-        {:ok, credential} -> PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) || :present
-        {:error, _reason} -> :present
-      end
-    else
-      _other -> nil
+  defp attached_mcp_payment(%{body: nil}), do: nil
+
+  defp attached_mcp_payment(%{body: body} = request) when is_binary(body) or is_list(body) do
+    case decode_body(IO.iodata_to_binary(body)) do
+      {:ok, %{"jsonrpc" => "2.0", "params" => %{"_meta" => %{} = meta}}} ->
+        case meta[Mcp.credential_meta_key()] do
+          nil -> nil
+          value -> Mcp.decode_attached_credential(value)
+        end
+
+      {:ok, _other} ->
+        nil
+
+      {:error, _reason} ->
+        unreadable_mcp_body(request)
     end
   end
 
-  defp attached_mcp_payment(_body, _response), do: nil
+  defp attached_mcp_payment(request), do: unreadable_mcp_body(request)
+
+  defp decode_body(body) do
+    case Jason.decode(body) do
+      {:error, _reason} = error ->
+        if String.starts_with?(String.trim_leading(body), "{") and not String.valid?(body),
+          do: Jason.decode(String.replace_invalid(body)),
+          else: error
+
+      result ->
+        result
+    end
+  end
+
+  defp unreadable_mcp_body(request) do
+    accept = request |> Req.Request.get_header("accept") |> Enum.join(",") |> String.downcase(:ascii)
+
+    multipart? =
+      Enum.any?(Req.Request.get_header(request, "content-type"), &String.starts_with?(&1, "multipart/form-data"))
+
+    if Req.Request.get_header(request, "mcp-method") != [] or
+         (not multipart? and String.contains?(accept, "application/json") and
+            String.contains?(accept, "text/event-stream")),
+       do: {:error, :unreadable}
+  end
 
   defp payment_scheme?(request) do
-    request |> Req.Request.get_header("authorization") |> Enum.any?(&(Headers.payment_credentials(&1) != []))
+    request |> Req.Request.get_header("authorization") |> Enum.any?(&(Headers.attached_payment_credentials(&1) != []))
   end
 
   defp header_set?(request, name) do

@@ -394,6 +394,44 @@ defmodule MPP.Client.ReqTest do
       refute resendable?.(fn request -> {:done, request} end)
     end
 
+    test "returns the MCP response when a replayable stream cannot be inspected" do
+      for headers <- [[{"mcp-method", "tools/call"}], [{"accept", "application/json, text/event-stream"}]] do
+        assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+                 post_body([replayable_body: true], headers: headers, body: Stream.map(["{}"], & &1))
+
+        refute_received {:paid, _}
+      end
+    end
+
+    test "returns the MCP response for an unrecognized credential or unreadable JSON" do
+      params = %{"_meta" => %{MPP.Mcp.credential_meta_key() => %{"payload" => %{}}}}
+      message = %{"jsonrpc" => "2.0", "method" => "tools/call", "params" => params}
+
+      for body <- [[Jason.encode!(message)], <<255>>] do
+        assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+                 post_body([], headers: [{"mcp-method", "tools/call"}], body: body)
+
+        refute_received {:paid, _}
+      end
+    end
+
+    test "pays a binary form upload with JSON and event-stream response formats" do
+      assert {:ok, %Req.Response{status: 200}} =
+               post_body([],
+                 headers: [{"accept", "application/json, text/event-stream"}],
+                 form_multipart: [file: {<<255>>, filename: "data.bin"}]
+               )
+
+      assert_received {:paid, "tempo"}
+    end
+
+    test "keeps payment selection for other schemes" do
+      for header <- [{"payment-signature", "signed"}, {"payment-authorization", "Bearer token"}] do
+        assert {:ok, %Req.Response{status: 200}} = post_body([], headers: [header], body: "order")
+        assert_received {:paid, "tempo"}
+      end
+    end
+
     test "pays a stream body the caller declared replayable and sends it again" do
       test_pid = self()
 
@@ -967,6 +1005,34 @@ defmodule MPP.Client.ReqTest do
       refute_received {:paid, _}
     end
 
+    test "returns the original response for unreadable caller credentials" do
+      plug = fn conn ->
+        send(self(), :request_sent)
+
+        conn
+        |> Plug.Conn.put_resp_header("www-authenticate", challenge_header("tempo"))
+        |> Plug.Conn.send_resp(402, "pay")
+      end
+
+      req = client(plug, provider: {ProbedProvider, %{test_pid: self()}})
+
+      for field <- ["authorization", "payment-authorization"],
+          token <- [
+            String.duplicate("a", 65_536),
+            "!",
+            Base.url_encode64("{", padding: false),
+            Base.url_encode64("{}", padding: false)
+          ] do
+        assert {:ok, %Req.Response{status: 402, body: "pay"}} =
+                 Req.get(req, url: "http://example.com/resource", headers: [{field, "Bearer token, Payment " <> token}])
+
+        assert_received :request_sent
+        refute_received :request_sent
+        refute_received {:supports?, _}
+        refute_received {:paid, _}
+      end
+    end
+
     test "reports caller-attached Tempo broadcast credentials on a payment-required response" do
       challenge = make_challenge("tempo")
       offered = challenge_header("stripe")
@@ -1038,6 +1104,11 @@ defmodule MPP.Client.ReqTest do
 
       assert {:error, %PaymentOutcomeUnknownError{transaction_hash: "tx-ref", credential: ^credential}} =
                Req.post(req, url: "http://example.com/resource", json: message)
+
+      body = :binary.replace(Jason.encode!(message), "resource", <<255>>)
+
+      assert {:error, %PaymentOutcomeUnknownError{transaction_hash: "tx-ref", credential: ^credential}} =
+               Req.post(req, url: "http://example.com/resource", body: body, headers: [{"mcp-method", "tools/call"}])
 
       refute_received {:paid, _}
     end

@@ -205,7 +205,7 @@ defmodule MPP.Client.MCP do
     provider = Spend.selection_provider(client.spend, client.provider)
 
     with :ok <- check_https(client),
-         :ok <- check_broadcast_credential(request, response),
+         :ok <- check_broadcast_credential(request, response, payments_made),
          {:ok, challenges} <- MCPTransport.get_challenges(response),
          {:ok, challenge} <- Transport.select_challenge(challenges, provider, selection: client.selection),
          {:ok, _requirement} <- Spend.check(client.spend, challenge),
@@ -245,13 +245,17 @@ defmodule MPP.Client.MCP do
     end
   end
 
-  defp check_broadcast_credential(request, response) do
+  defp check_broadcast_credential(request, response, payments_made) do
     with {:ok, credential} <- MCPTransport.get_credential(request),
          %PaymentOutcomeUnknownError{} = error <-
            PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) do
       {:error, error}
     else
-      _other -> :ok
+      {:error, _reason} when payments_made == 0 ->
+        if MCPTransport.credential?(request), do: {:ok, response}, else: :ok
+
+      _other ->
+        :ok
     end
   end
 

@@ -110,9 +110,7 @@ defmodule MPP.Client.Req.RecordSend do
 
     attached =
       if match?(%Req.Response{status: 402}, result) and is_nil(Req.Request.get_private(request, :mpp_paid_send)) do
-        # A body that is not bytes holds no credential that can be read: a
-        # stream is not enumerated here, and a list that is not iodata is not JSON.
-        HTTP.attached_payment(if(single_use_body, do: %{request | body: nil}, else: request), result)
+        HTTP.attached_payment(if(single_use_body, do: %{request | body: :unreadable}, else: request), result)
       end
 
     returned =
@@ -567,7 +565,7 @@ defmodule MPP.Client.Req do
   defp handle_payment(result), do: result
 
   defp final_402?(request, config, retries, problem, attached) do
-    invalid_challenge_final?(problem, retries, attached) or retries >= config.max_retries or
+    attached == :unreadable or invalid_challenge_final?(problem, retries, attached) or retries >= config.max_retries or
       (attached == :present and head?(request))
   end
 

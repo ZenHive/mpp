@@ -336,6 +336,19 @@ defmodule MPP.Headers do
 
   def payment_credentials(_value), do: []
 
+  api(:attached_payment_credentials, "Read Payment candidates from a caller-supplied header.",
+    params: [value: [kind: :value, description: "Raw authorization field value"]],
+    returns: %{type: :list, description: "Payment candidates or an unreadable marker"}
+  )
+
+  @doc "Lists caller-supplied Payment candidates, preserving an unreadable field as a marker."
+  @spec attached_payment_credentials(String.t()) :: [String.t() | :unreadable]
+  def attached_payment_credentials(value) when byte_size(value) > @max_credential_value_len do
+    if Enum.any?(credential_members(value), &payment_member?/1), do: [:unreadable], else: []
+  end
+
+  def attached_payment_credentials(value), do: payment_credentials(value)
+
   api(:without_payment_credentials, "Strip `Payment` credentials from a header value, returning nil when none remain.",
     params: [value: [kind: :value, description: "Raw Authorization or Payment-Authorization header value"]],
     returns: %{type: :string, description: "Header value without Payment credentials, or nil if empty"}
@@ -344,9 +357,7 @@ defmodule MPP.Headers do
   @doc false
   @spec without_payment_credentials(String.t()) :: String.t() | nil
   def without_payment_credentials(value) do
-    members = value |> Stream.unfold(&next_credential_member/1) |> Stream.with_index()
-
-    case Enum.split_with(members, &payment_member?/1) do
+    case Enum.split_with(credential_members(value), &payment_member?/1) do
       {[], _kept} ->
         value
 
@@ -355,6 +366,8 @@ defmodule MPP.Headers do
         if members == [], do: nil, else: Enum.join(members, ", ")
     end
   end
+
+  defp credential_members(value), do: value |> Stream.unfold(&next_credential_member/1) |> Stream.with_index()
 
   defp next_credential_member(""), do: nil
 

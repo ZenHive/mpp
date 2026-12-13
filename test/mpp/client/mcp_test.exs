@@ -642,6 +642,17 @@ defmodule MPP.Client.MCPTest do
       end
     end
 
+    test "returns the original response for unreadable caller credentials" do
+      response = %{"error" => Mcp.payment_required_error(make_challenge("demo"))}
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+
+      for value <- ["invalid", %{}, %{"challenge" => %{"request" => %{}}}] do
+        request = put_in(json_rpc_request(), ["params", "_meta"], %{Mcp.credential_meta_key() => value})
+        assert {:ok, ^response} = ClientMCP.call(client, request, fn ^request -> response end)
+        refute_received {:paid, _, _}
+      end
+    end
+
     test "classifies only decoded credentials with valid source and opaque fields" do
       credential = %Credential{
         challenge: make_challenge("tempo"),
@@ -657,7 +668,7 @@ defmodule MPP.Client.MCPTest do
             put_in(request, ["_meta", key, "source"], 42),
             put_in(request, ["_meta", key, "challenge", "opaque"], %{"order" => 42})
           ] do
-        assert {:error, :payment_declined} = ClientMCP.call(client, attached, fn ^attached -> response end)
+        assert {:ok, ^response} = ClientMCP.call(client, attached, fn ^attached -> response end)
       end
     end
 
