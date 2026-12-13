@@ -251,13 +251,16 @@ defmodule MPP.Client.MCP do
            PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) do
       {:error, error}
     else
-      {:error, _reason} when payments_made == 0 ->
-        if MCPTransport.credential?(request), do: {:ok, response}, else: :ok
-
-      _other ->
-        :ok
+      {:error, _reason} -> attached_credential_fallback(request, response, payments_made)
+      _other -> :ok
     end
   end
+
+  defp attached_credential_fallback(request, response, 0) do
+    if MCPTransport.credential?(request), do: {:ok, response}, else: :ok
+  end
+
+  defp attached_credential_fallback(_request, _response, _payments_made), do: :ok
 
   # A struct is a transport's own response or error, never a JSON-RPC response.
   defp sent(paid, send_fun) do
