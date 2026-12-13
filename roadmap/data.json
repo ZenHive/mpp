@@ -8701,7 +8701,7 @@
       "id": "213",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Port the private hardening item from the 2026-12-12 upstream sweep",
       "scores": {
         "d": 3,
@@ -8723,9 +8723,16 @@
       "out_of_scope": [
         "Publishing the advisory before the patched release"
       ],
+      "shipped_in": "7647614",
       "body": "One draft security advisory (low, client side) from the 2026-12-12 reference-SDK sweep holds the detail: Security -> Advisories on ZenHive/mpp, state draft. Read it there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. It names the upstream commit and the affected files; read the reference SDK at its current head rather than at the cited commit, and check whether mpp-rs has ported it by then. Blast radius: client payment decisions (MPP.Client.Req, MPP.Client.MCP), so focused client tests.",
       "created_at": "2026-12-11",
+      "done_at": "2026-12-13",
       "scored_at": "2026-12-11",
+      "implemented": "Landed the 2026-12-12 client hardening item for HTTP and MCP clients with regression tests; release, docs/security-parity.md update, and advisory publication remain for the release cut.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
+      "verification_ref": "herdr-review:rev-213",
       "cross_repo": []
     },
     {

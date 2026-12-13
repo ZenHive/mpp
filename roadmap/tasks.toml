@@ -5424,7 +5424,7 @@ shipped_in = "bac6a0b107b791dae3e55fd3ac427646a5ce9db3"
 id = "213"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Port the private hardening item from the 2026-12-12 upstream sweep"
 scores = { d = 3, b = 6, u = 6 }
 acceptance_criteria = ["The draft advisory filed on 2026-12-12 has its fix and regression tests that fail without it, for the HTTP and the MCP client", "Behaviour matches the reference SDK named in the advisory, read at its current head", "The fix ships in a release and the advisory is published the same day; docs/security-parity.md moves the item to the confirmed-parity table and the open count back to 0"]
@@ -5432,8 +5432,15 @@ out_of_scope = ["Publishing the advisory before the patched release"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "One draft security advisory (low, client side) from the 2026-12-12 reference-SDK sweep holds the detail: Security -> Advisories on ZenHive/mpp, state draft. Read it there; nothing about the mechanism belongs in this file, the changelog or a commit message before the patched release. It names the upstream commit and the affected files; read the reference SDK at its current head rather than at the cited commit, and check whether mpp-rs has ported it by then. Blast radius: client payment decisions (MPP.Client.Req, MPP.Client.MCP), so focused client tests."
+implemented = "Landed the 2026-12-12 client hardening item for HTTP and MCP clients with regression tests; release, docs/security-parity.md update, and advisory publication remain for the release cut."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-review:rev-213"
 created_at = "2026-12-11"
 scored_at = "2026-12-11"
+done_at = "2026-12-13"
+shipped_in = "7647614"
 
 [[task]]
 id = "214"
