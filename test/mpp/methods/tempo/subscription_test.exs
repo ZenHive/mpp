@@ -4,6 +4,7 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
   alias MPP.Credential
   alias MPP.Errors
   alias MPP.Headers
+  alias MPP.Methods.Tempo
   alias MPP.Methods.Tempo.Subscription
   alias MPP.Receipt
   alias MPP.Subscription.ETSStore
@@ -195,8 +196,10 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
       subscription = subscription(config)
       {signature, authorization, _rpc} = SubscriptionHelpers.signed_authorization(subscription)
 
-      assert {:ok, %Receipt{} = receipt} =
-               Subscription.verify(%{"type" => "keyAuthorization", "signature" => signature}, subscription)
+      assert {:ok, %Receipt{} = receipt, payer} =
+               Tempo.verify_with_payer(%{"type" => "keyAuthorization", "signature" => signature}, subscription)
+
+      assert payer == authorization.source
 
       assert receipt.method == "tempo"
       assert receipt.reference == @tx_hash
@@ -413,7 +416,7 @@ defmodule MPP.Methods.Tempo.SubscriptionTest do
         MPP.Plug.init(
           secret_key: "subscription-retry-after-test-key",
           realm: "api.test",
-          method: MPP.Methods.Tempo,
+          method: Tempo,
           intent: "subscription",
           amount: subscription.amount,
           currency: subscription.currency,

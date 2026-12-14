@@ -11,6 +11,11 @@ defmodule MPP.Transports.WebSocket do
   `credential` frame (`Payment <base64url>`). A successful verify yields a
   `receipt` frame; JSON-RPC then travels in `message` frames.
 
+  A successful handshake sets `session.payer` to the payer verified by the
+  method, or `nil` when unavailable. A two-argument `:handler` receives the
+  JSON-RPC request and a server-side context with `:payer` only when verified.
+  One-argument handlers still receive only the request.
+
   The handshake carries exactly one challenge: the endpoint's first payment
   offer. A `challenge` frame holds a single challenge, and both the mpp-rs
   client (`alloy-transport-mpp/src/ws.rs`) and `MPP.Client.Transport.WebSocket`
@@ -76,7 +81,8 @@ defmodule MPP.Transports.WebSocket do
 
   @type t :: %__MODULE__{
           config: Config.t(),
-          handler: (map() -> term()),
+          handler: Adapter.handler(),
+          payer: String.t() | nil,
           status: status(),
           challenge: Challenge.t() | nil,
           meter: Session.Meter.t() | nil,
@@ -88,6 +94,7 @@ defmodule MPP.Transports.WebSocket do
   defstruct [
     :config,
     :handler,
+    :payer,
     status: :open,
     challenge: nil,
     meter: nil,
@@ -110,8 +117,8 @@ defmodule MPP.Transports.WebSocket do
   def init(opts) when is_list(opts) do
     {handler, opts} = Keyword.pop(opts, :handler)
 
-    if !is_function(handler, 1) do
-      raise ArgumentError, "MPP.Transports.WebSocket requires :handler (arity-1 function)"
+    if !(is_function(handler, 1) or is_function(handler, 2)) do
+      raise ArgumentError, "MPP.Transports.WebSocket requires :handler (arity-1 or arity-2 function)"
     end
 
     {max_bytes, opts} = Keyword.pop(opts, :max_incoming_message_bytes, @default_max_incoming_message_bytes)
@@ -138,7 +145,7 @@ defmodule MPP.Transports.WebSocket do
   def open(%__MODULE__{} = session) do
     challenge = handshake_challenge(session)
     frame = Frame.challenge_frame(challenge)
-    {%{session | challenge: challenge, status: :open}, [Frame.encode(frame)]}
+    {%{session | challenge: challenge, status: :open, payer: nil}, [Frame.encode(frame)]}
   end
 
   api(:handle_text, "Handle one inbound WebSocket text frame and return outbound frames to push.",
@@ -341,7 +348,7 @@ defmodule MPP.Transports.WebSocket do
   defp handle_message(frame, %{status: status} = session) when status in [:authorized, :complete] do
     case Frame.unwrap_message_data(frame) do
       {:ok, request} when is_map(request) ->
-        response = dispatch_rpc(session, request)
+        response = Adapter.dispatch(session.handler, request, session.payer)
         {session, [Frame.message_frame(response)]}
 
       {:ok, _other} ->
@@ -369,13 +376,13 @@ defmodule MPP.Transports.WebSocket do
         credential
       )
 
-    case JsonRpc.call(request, session.config, fn _req -> %{"ok" => true} end) do
+    case JsonRpc.call(request, session.config, fn _req, context -> context end) do
       %{"error" => error} ->
         {session, [Frame.error_frame(error["message"] || "payment verification failed")]}
 
-      %{"_meta" => meta} ->
+      %{"_meta" => meta, "result" => context} ->
         receipt = Map.get(meta, JsonRpc.receipt_meta_key(), %{})
-        session = %{session | status: :authorized}
+        session = %{session | status: :authorized, payer: context[:payer]}
         session = Session.bind_channel(session, credential.payload)
         {session, drain_frames} = Session.drain(session)
         {session, [Frame.receipt_frame(receipt) | drain_frames]}
@@ -399,12 +406,6 @@ defmodule MPP.Transports.WebSocket do
   end
 
   defp websocket_config(config, _meter), do: config
-
-  defp dispatch_rpc(%{handler: handler}, request) do
-    request
-    |> handler.()
-    |> Adapter.wrap_handler_response(request)
-  end
 
   defp ensure_challenge(%{challenge: %Challenge{} = challenge} = session), do: {challenge, session}
 

@@ -12,6 +12,7 @@ defmodule MPP.Session.ActionsTest do
   alias MPP.Test.InternalPaymentError
   alias MPP.Test.SessionChainState
   alias MPP.Test.SessionSigning
+  alias MPP.Test.SubscriptionHelpers
   alias Onchain.Address
 
   @channel_id "0x5db832ef1f06a767e0561f2fe53231240f8804895a21d5804ddb15b329c73c5e"
@@ -180,7 +181,10 @@ defmodule MPP.Session.ActionsTest do
         assert :not_found = Store.get(store, @channel_id)
       end
 
-      assert {:ok, _} = verify.(open_payload(50), MPP.DID.evm_did(@payer, 42_431))
+      assert {:error, %Errors{detail: detail}} = verify.(open_payload(50), MPP.DID.evm_did(@payer, 42_431))
+      assert detail =~ "not authenticated"
+      assert :not_found = Store.get(store, @channel_id)
+      assert {:ok, _} = verify.(open_payload(50), nil)
 
       assert {:ok, %Channel{chain_id: 42_431, escrow: @tip1034_escrow, opening_commitment: <<0::256>>} = channel} =
                Store.get(store, @channel_id)
@@ -196,7 +200,133 @@ defmodule MPP.Session.ActionsTest do
       assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
     end
 
+    test "a valid signature from a different account cannot attest a configured payer", %{opts: opts, store: store} do
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction([]))
+
+      sourced =
+        Keyword.merge(opts,
+          credential_source: MPP.DID.evm_did(@payer, 42_431),
+          verify_open: fn _, _ -> flunk("funded before payer authentication") end
+        )
+
+      assert {:error, %Errors{detail: "credential source does not match channel payer and chain"}} =
+               Actions.dispatch(payload, sourced)
+
+      assert :not_found = Store.get(store, @channel_id)
+
+      assert {:ok, receipt} = Actions.dispatch(payload, opts)
+      refute Actions.verified_payer(payer_session(opts), receipt)
+
+      assert {:ok, voucher} =
+               Actions.dispatch(voucher_payload(80), Keyword.put(opts, :credential_source, sourced[:credential_source]))
+
+      refute Actions.verified_payer(payer_session(opts), voucher)
+    end
+
+    test "a descriptor open with a delegated voucher signer authenticates the payer's inline access key", %{opts: opts} do
+      payer = SubscriptionHelpers.root_address()
+      signer = SessionSigning.other_signer_address()
+      {id, descriptor} = bound_descriptor(signer, %{"payer" => payer})
+
+      payload =
+        id
+        |> descriptor_open(descriptor, 50)
+        |> Map.put("signature", SessionSigning.sign_voucher_as_other(id, 50, @tip1034_escrow, 42_431))
+        |> Map.put("transaction", keychain_transaction([]))
+
+      opts =
+        Keyword.merge(opts,
+          payer: payer,
+          authorized_signer: signer,
+          credential_source: MPP.DID.evm_did(payer, 42_431)
+        )
+
+      session = payer_session(opts)
+      assert {:ok, open} = Actions.dispatch(payload, opts)
+      assert Actions.verified_payer(session, open) == payer
+      assert {:ok, voucher} = Actions.dispatch(other_voucher("voucher", id, 80), opts)
+      assert Actions.verified_payer(session, voucher) == payer
+      refute Actions.verified_payer(session, %{voucher | reference: @channel_id})
+      refute Actions.verified_payer(payer_session(Keyword.put(opts, :chain_id, 4217)), voucher)
+    end
+
+    test "a sourceless keychain open without an RPC URL succeeds without attesting a payer", %{opts: opts} do
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction(nil))
+      opts = Keyword.put(opts, :payer, SubscriptionHelpers.root_address())
+
+      assert {:ok, receipt} = Actions.dispatch(payload, opts)
+      assert Actions.verified_payer(payer_session(opts), receipt) == nil
+    end
+
+    test "a sourceless keychain open succeeds without a payer when the RPC lookup fails", %{opts: opts} do
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction(nil))
+
+      opts =
+        Keyword.merge(opts,
+          payer: SubscriptionHelpers.root_address(),
+          rpc_url: "https://moderato.invalid",
+          req_options: [plug: {Req.Test, __MODULE__}]
+        )
+
+      caller = self()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        send(caller, :keychain_lookup)
+        Req.Test.json(conn, %{"jsonrpc" => "2.0", "error" => %{"code" => -32_000, "message" => "unavailable"}, "id" => 1})
+      end)
+
+      assert {:ok, receipt} = Actions.dispatch(payload, opts)
+      assert_received :keychain_lookup
+      assert Actions.verified_payer(payer_session(opts), receipt) == nil
+    end
+
+    test "a different authorization signer requires an active on-chain key before legacy funding", %{
+      opts: opts,
+      store: store
+    } do
+      payer = SubscriptionHelpers.root_address()
+
+      payload =
+        Map.put(
+          open_payload(50),
+          "transaction",
+          keychain_transaction(root_private_key: SubscriptionHelpers.fee_payer_private_key())
+        )
+
+      opts =
+        Keyword.merge(opts,
+          payer: payer,
+          credential_source: MPP.DID.evm_did(payer, 42_431),
+          rpc_url: "https://moderato.invalid",
+          req_options: [plug: {Req.Test, __MODULE__}]
+        )
+
+      preflight = Keyword.put(opts, :verify_open, fn _, _ -> flunk("funded before payer authentication") end)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        Req.Test.json(conn, %{"jsonrpc" => "2.0", "error" => %{"code" => -32_000, "message" => "unavailable"}, "id" => 1})
+      end)
+
+      assert {:error, %Errors{status: 503}} = Actions.dispatch(payload, preflight)
+      assert :not_found = Store.get(store, @channel_id)
+      stub_access_key(1)
+      assert {:error, %Errors{detail: detail}} = Actions.dispatch(payload, preflight)
+      assert detail =~ "not authenticated"
+      assert :not_found = Store.get(store, @channel_id)
+
+      for authorization <- [nil, [access_key: SubscriptionHelpers.fee_payer_address()]] do
+        other = Map.put(payload, "transaction", keychain_transaction(authorization))
+        assert {:error, %Errors{detail: ^detail}} = Actions.dispatch(other, preflight)
+      end
+
+      stub_access_key(0)
+      assert {:ok, receipt} = Actions.dispatch(payload, opts)
+      assert Actions.verified_payer(payer_session(opts), receipt) == payer
+    end
+
     test "open checks the source against the payer confirmed by the funding verifier", %{opts: opts, store: store} do
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction([]))
+
       opts =
         opts
         |> Keyword.delete(:payer)
@@ -204,7 +334,7 @@ defmodule MPP.Session.ActionsTest do
         |> Keyword.put(:credential_source, MPP.DID.evm_did(@signer, 42_431))
 
       assert {:error, %Errors{detail: "credential source does not match channel payer and chain"}} =
-               Actions.dispatch(open_payload(50), opts)
+               Actions.dispatch(payload, opts)
 
       assert :not_found = Store.get(store, @channel_id)
     end
@@ -1822,6 +1952,55 @@ defmodule MPP.Session.ActionsTest do
     assert log =~ inspect(callback_result)
     assert log =~ @channel_id
     log
+  end
+
+  defp payer_session(opts) do
+    details = %{
+      "session_store" => opts[:store],
+      "verify_open" => opts[:verify_open],
+      "credential_source" => opts[:credential_source],
+      "escrowContract" => opts[:escrow_contract],
+      "chainId" => opts[:chain_id],
+      "challenge_id" => opts[:challenge_id]
+    }
+
+    {:ok, session} = Session.new(amount: "10", currency: @token, recipient: @recipient, method_details: details)
+    session
+  end
+
+  defp keychain_transaction(auth_opts) do
+    sub = SubscriptionHelpers.subscription()
+
+    auth =
+      if auth_opts do
+        {_, auth, _} = SubscriptionHelpers.signed_authorization(sub, auth_opts)
+        auth
+      end
+
+    config = %{
+      "chain_id" => 42_431,
+      "rpc_url" => "https://moderato.invalid",
+      "subscription_access_key_private_key" => SubscriptionHelpers.access_private_key(),
+      "subscription_nonce" => 0,
+      "subscription_gas_limit" => 1_000_000,
+      "fee_token" => SubscriptionHelpers.token()
+    }
+
+    {:ok, tx, _} =
+      MPP.Methods.Tempo.SubscriptionTransaction.build(sub, auth, SubscriptionHelpers.root_address(), config, "session")
+
+    tx.raw
+  end
+
+  defp stub_access_key(revoked) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      %{"method" => "eth_call", "params" => [call, _], "id" => id} = Jason.decode!(body)
+      {:ok, key} = Address.validate(SubscriptionHelpers.access_address())
+      assert String.ends_with?(String.downcase(call["data"] || call["input"]), Base.encode16(key, case: :lower))
+      result = <<0::256, 0::96, key::binary, 4_000_000_000::256, 0::256, revoked::256>>
+      Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => id, "result" => "0x" <> Base.encode16(result)})
+    end)
   end
 
   defp open_payload(amount) do

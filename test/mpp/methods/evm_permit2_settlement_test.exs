@@ -92,7 +92,8 @@ defmodule MPP.Methods.EVMPermit2SettlementTest do
     assert Onchain.Address.equal?(owner, ctx.owner)
     refute Onchain.Address.equal?(owner, sponsor)
     stub("single", ctx.owner)
-    assert {:ok, _} = EVM.verify(payload, charge)
+    assert {:ok, _, payer} = EVM.verify_with_payer(payload, charge)
+    assert payer == owner
     assert_receive {:rpc, "eth_estimateGas", [%{"from" => from}, "latest"]}
     assert Onchain.Address.equal?(from, sponsor)
   end

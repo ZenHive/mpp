@@ -15,6 +15,12 @@ defmodule MPP.Transports.JsonRpc do
 
   ## Server adapter
 
+  A two-argument handler receives the original request and a server-side
+  context. `context.payer` is the payer verified by the payment method.
+  The key is absent when the method cannot attest a payer. Credential
+  `source` is a client claim and is never copied into this context.
+  One-argument handlers still receive only the request.
+
       config = MPP.Transports.JsonRpc.init(
         secret_key: secret,
         realm: "rpc.example.com",
@@ -60,7 +66,8 @@ defmodule MPP.Transports.JsonRpc do
       config: [kind: :value, description: "Transport config from init/1"],
       handler: [
         kind: :value,
-        description: "Function receiving the request after verification and returning a JSON-RPC response or result"
+        description:
+          "Receives the request and optional context with :payer when attested. Returns a JSON-RPC response or result"
       ]
     ],
     returns: %{
@@ -69,8 +76,8 @@ defmodule MPP.Transports.JsonRpc do
     }
   )
 
-  @spec call(map(), Config.t(), (map() -> term())) :: map()
-  def call(%{} = request, %Config{} = config, handler) when is_function(handler, 1) do
+  @spec call(map(), Config.t(), Adapter.handler()) :: map()
+  def call(%{} = request, %Config{} = config, handler) when is_function(handler, 1) or is_function(handler, 2) do
     Adapter.call(request, config, handler, :root)
   end
 

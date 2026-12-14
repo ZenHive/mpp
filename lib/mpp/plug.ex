@@ -38,6 +38,12 @@ defmodule MPP.Plug do
   4. Valid payment for an available resource → request passes through with receipt in assigns; successful responses get `Payment-Receipt`
   5. Invalid credential → 402 with fresh challenge(s) + RFC 9457 error body
 
+  On success, `conn.assigns.mpp_payer` holds the verified paying address
+  (Tempo or EVM), Stripe customer ID, or authenticated session funding address.
+  The assign is absent on failure and when the method cannot attest a payer.
+  A credential's `source` alone never establishes the payer. This value stays
+  server-side and is omitted from `Payment-Receipt`.
+
   A settled Tempo hash or transaction credential can recover its receipt once
   per challenge on the same HTTP method and URL. Recovery requires an issuance
   nonce and a GET, HEAD or digest-bound request. The recovery window ends five
@@ -844,10 +850,12 @@ defmodule MPP.Plug do
 
         before_payment = fn -> check_resource(conn, config.resource_check) end
 
-        with {:ok, receipt} <- Verifier.verify(credential, [request_body: request_body] ++ opts, before_payment),
+        with {:ok, receipt, payer} <-
+               Verifier.verify_with_payer(credential, [request_body: request_body] ++ opts, before_payment),
              :ok <- Replay.mark_used(store, credential) do
           conn
           |> Plug.Conn.assign(:mpp_receipt, receipt)
+          |> assign_payer(payer)
           |> register_receipt_headers(receipt)
         else
           {:resource_unavailable, status} ->
@@ -879,6 +887,9 @@ defmodule MPP.Plug do
     |> Plug.Conn.send_resp(status, "")
     |> Plug.Conn.halt()
   end
+
+  defp assign_payer(conn, nil), do: conn
+  defp assign_payer(conn, payer), do: Plug.Conn.assign(conn, :mpp_payer, payer)
 
   defp register_receipt_headers(conn, receipt) do
     receipt_header = Headers.format_receipt(receipt)

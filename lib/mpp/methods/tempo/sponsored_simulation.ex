@@ -118,8 +118,13 @@ defmodule MPP.Methods.Tempo.SponsoredSimulation do
   # the effective hash, keccak256(0x04 || sig_hash || user_address) for V2 and
   # sig_hash for V1; a P-256 / WebAuthn key is the address of its public key
   # (`derive_p256_address`).
-  defp key_hints(%Transaction{signature: {:keychain, version, user, inner}} = tx) do
-    with {:ok, key_id} <- keychain_key_id(tx, version, user, inner) do
+  @doc false
+  @spec keychain_key_id(Transaction.t()) :: {:ok, binary()} | {:error, term()}
+  def keychain_key_id(%Transaction{signature: {:keychain, version, user, inner}} = tx),
+    do: keychain_key_id(tx, version, user, inner)
+
+  defp key_hints(%Transaction{signature: {:keychain, _, _, inner}} = tx) do
+    with {:ok, key_id} <- keychain_key_id(tx) do
       {:ok, Map.put(primitive_hints(inner), "keyId", hex(key_id))}
     end
   end

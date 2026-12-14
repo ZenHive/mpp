@@ -88,6 +88,7 @@ defmodule MPP.Methods.Stripe do
   alias MPP.Methods.Shared
   alias MPP.Methods.Stripe.Subscription, as: StripeSubscription
   alias MPP.Receipt
+  alias MPP.Subscription.Store
 
   require Logger
 
@@ -165,6 +166,31 @@ defmodule MPP.Methods.Stripe do
   end
 
   def verify(payload, %Charge{} = charge) do
+    with {:ok, receipt, _payer} <- verify_with_payer(payload, charge), do: {:ok, receipt}
+  end
+
+  @impl MPP.Method
+  @spec verify_with_payer(map(), Charge.t() | Subscription.t()) ::
+          {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}
+  def verify_with_payer(payload, %Subscription{} = subscription) do
+    with {:ok, receipt} <- StripeSubscription.verify(payload, subscription) do
+      store = Store.for_method(subscription.method_details["subscription_store"], "stripe")
+      invoice = receipt.reference
+
+      payer =
+        case Store.get(store, receipt.subscription_id) do
+          {:ok, %{method: "stripe", payments: %{0 => %{reference: ^invoice}}, method_state: %{customer_id: id}}} ->
+            customer_id(id)
+
+          _ ->
+            nil
+        end
+
+      {:ok, receipt, payer}
+    end
+  end
+
+  def verify_with_payer(payload, %Charge{} = charge) do
     config = charge.method_details || %{}
 
     with :ok <- check_external_id_binding(payload, charge),
@@ -445,7 +471,7 @@ defmodule MPP.Methods.Stripe do
   end
 
   # Checks the PaymentIntent status and returns a receipt or error.
-  defp check_status(%{"status" => "succeeded", "id" => pi_id}, %Charge{} = charge) do
+  defp check_status(%{"status" => "succeeded", "id" => pi_id} = pi, %Charge{} = charge) do
     receipt =
       Receipt.new(
         method: method_name(),
@@ -453,7 +479,7 @@ defmodule MPP.Methods.Stripe do
         external_id: charge.external_id
       )
 
-    {:ok, receipt}
+    {:ok, receipt, customer_id(pi["customer"])}
   end
 
   defp check_status(%{"status" => "requires_action"}, _charge) do
@@ -468,4 +494,8 @@ defmodule MPP.Methods.Stripe do
     Logger.warning("MPP.Methods.Stripe: PaymentIntent response is missing status")
     {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
   end
+
+  defp customer_id(%{"id" => id}) when is_binary(id), do: customer_id(id)
+  defp customer_id(id) when is_binary(id) and id != "", do: id
+  defp customer_id(_), do: nil
 end

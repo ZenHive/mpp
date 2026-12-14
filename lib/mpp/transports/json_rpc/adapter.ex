@@ -17,6 +17,7 @@ defmodule MPP.Transports.JsonRpc.Adapter do
   alias MPP.Transports.JsonRpc
   alias MPP.Verifier
 
+  @type handler :: (map() -> term()) | (map(), %{optional(:payer) => String.t()} -> term())
   @type receipt_at :: :root | :nested
 
   @doc """
@@ -29,19 +30,26 @@ defmodule MPP.Transports.JsonRpc.Adapter do
   of raising after `Replay.mark_used/2` or turning a successful payment into
   an error.
   """
-  @spec call(map(), Config.t(), (map() -> term()), receipt_at()) :: map()
+  @spec call(map(), Config.t(), handler(), receipt_at()) :: map()
   def call(%{} = request, %Config{} = config, handler, receipt_at)
-      when is_function(handler, 1) and receipt_at in [:root, :nested] do
+      when (is_function(handler, 1) or is_function(handler, 2)) and receipt_at in [:root, :nested] do
     case authorize(request, config) do
-      {:ok, receipt, challenge_id} ->
-        request
-        |> handler.()
-        |> wrap_handler_response(request)
+      {:ok, receipt, challenge_id, payer} ->
+        handler
+        |> dispatch(request, payer)
         |> attach_response_receipt(receipt, challenge_id, receipt_at)
 
       {:error, response} ->
         response
     end
+  end
+
+  @doc false
+  @spec dispatch(handler(), map(), String.t() | nil) :: map()
+  def dispatch(handler, request, payer) do
+    context = if is_nil(payer), do: %{}, else: %{payer: payer}
+    result = if is_function(handler, 2), do: handler.(request, context), else: handler.(request)
+    wrap_handler_response(result, request)
   end
 
   defp authorize(request, config) do
@@ -100,9 +108,9 @@ defmodule MPP.Transports.JsonRpc.Adapter do
         {:error, error_response(request, Mcp.error_code(error), error.title, generate_challenges(config), error)}
 
       :ok ->
-        with {:ok, receipt} <- Verifier.verify(credential, opts),
+        with {:ok, receipt, payer} <- Verifier.verify_with_payer(credential, opts),
              :ok <- Replay.mark_used(store, credential) do
-          {:ok, receipt, credential.challenge.id}
+          {:ok, receipt, credential.challenge.id, payer}
         else
           {:error, %Errors{} = error} ->
             challenges = generate_challenges(config)

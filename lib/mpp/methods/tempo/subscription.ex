@@ -120,7 +120,13 @@ defmodule MPP.Methods.Tempo.Subscription do
 
   @doc "Verify a subscription credential and atomically activate its first charge."
   @spec verify(map(), Subscription.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(%{"type" => "keyAuthorization", "signature" => signature}, %Subscription{} = subscription)
+  def verify(payload, subscription) do
+    with {:ok, receipt, _payer} <- verify_with_payer(payload, subscription), do: {:ok, receipt}
+  end
+
+  @doc false
+  @spec verify_with_payer(map(), Subscription.t()) :: {:ok, Receipt.t(), String.t()} | {:error, Errors.t()}
+  def verify_with_payer(%{"type" => "keyAuthorization", "signature" => signature}, %Subscription{} = subscription)
       when is_binary(signature) do
     config = subscription.method_details || %{}
 
@@ -135,14 +141,15 @@ defmodule MPP.Methods.Tempo.Subscription do
                challenge_expires: config["challenge_expires"],
                challenge_id: config["challenge_id"],
                source: config["credential_source"]
-             ) do
-        activate(subscription, authorization, signature, config)
+             ),
+           {:ok, receipt} <- activate(subscription, authorization, signature, config) do
+        {:ok, receipt, authorization.source}
       end
 
     normalize_result(result)
   end
 
-  def verify(_payload, %Subscription{}) do
+  def verify_with_payer(_payload, %Subscription{}) do
     {:error, Errors.new(:invalid_payload, ~s(expected type="keyAuthorization" with a signature))}
   end
 
@@ -637,7 +644,7 @@ defmodule MPP.Methods.Tempo.Subscription do
   defp hex_quantity(value), do: "0x" <> String.downcase(Integer.to_string(value, 16))
   defp hex(value), do: "0x" <> Base.encode16(value, case: :lower)
 
-  defp normalize_result({:ok, %Receipt{}} = result), do: result
+  defp normalize_result({:ok, %Receipt{}, _payer} = result), do: result
   defp normalize_result({:error, %Errors{}} = error), do: error
   defp normalize_result({:error, reason}), do: {:error, subscription_error(reason)}
 

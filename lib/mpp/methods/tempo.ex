@@ -367,8 +367,15 @@ defmodule MPP.Methods.Tempo do
   )
 
   @impl MPP.Method
-  @spec verify(map(), Charge.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(%{"type" => "hash"} = payload, %Charge{} = charge) do
+  @spec verify(map(), Charge.t() | Subscription.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
+  def verify(payload, charge) do
+    with {:ok, receipt, _payer} <- verify_with_payer(payload, charge), do: {:ok, receipt}
+  end
+
+  @impl MPP.Method
+  @spec verify_with_payer(map(), Charge.t() | Subscription.t()) ::
+          {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}
+  def verify_with_payer(%{"type" => "hash"} = payload, %Charge{} = charge) do
     config = charge.method_details || %{}
 
     with :ok <- require_challenge_nonce(config, "hash"),
@@ -379,9 +386,7 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  @impl MPP.Method
-  @spec verify(map(), Charge.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(%{"type" => "transaction"} = payload, %Charge{} = charge) do
+  def verify_with_payer(%{"type" => "transaction"} = payload, %Charge{} = charge) do
     config = charge.method_details || %{}
 
     with :ok <- reject_non_proof_for_zero_amount(charge, "transaction"),
@@ -390,9 +395,7 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  @impl MPP.Method
-  @spec verify(map(), Charge.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(%{"type" => "proof"} = payload, %Charge{} = charge) do
+  def verify_with_payer(%{"type" => "proof"} = payload, %Charge{} = charge) do
     config = charge.method_details || %{}
     store = Store.for_method(config["store"], "tempo")
     expected_chain_id = config["chain_id"] || @moderato_chain_id
@@ -405,17 +408,14 @@ defmodule MPP.Methods.Tempo do
          :ok <- verify_proof_signature(parsed, config, signature),
          :ok <- commit_proof_used(store, config) do
       reference = config["challenge_id"] || "proof"
-      {:ok, Receipt.new(method: "tempo", reference: reference, external_id: charge.external_id)}
+      {:ok, Receipt.new(method: "tempo", reference: reference, external_id: charge.external_id), parsed.address}
     end
   end
 
-  @impl MPP.Method
-  @spec verify(map(), Subscription.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
-  def verify(payload, %Subscription{} = subscription), do: TempoSubscription.verify(payload, subscription)
+  def verify_with_payer(payload, %Subscription{} = subscription),
+    do: TempoSubscription.verify_with_payer(payload, subscription)
 
-  @impl MPP.Method
-  @spec verify(map(), Charge.t()) :: {:error, Errors.t()}
-  def verify(_payload, %Charge{}) do
+  def verify_with_payer(_payload, %Charge{}) do
     {:error,
      Errors.new(:invalid_payload, ~s(Missing or invalid 'type' field — expected "hash", "transaction", or "proof"))}
   end
@@ -433,7 +433,7 @@ defmodule MPP.Methods.Tempo do
          {:ok, receipt} <- rpc_fetch_receipt(hash, rpc_url, rpc_options(config)),
          :ok <- Shared.check_receipt_status(receipt),
          {:ok, sender_policy} <- hash_sender_policy(hash, rpc_url, config),
-         {:ok, transfer} <- find_matching_transfer(receipt, charge, source, sender_policy, :hash),
+         {:ok, transfer, counted} <- find_matching_transfer(receipt, charge, source, sender_policy, :hash),
          :ok <- CredentialGrace.check_settlement(config, receipt, expiry),
          :ok <- commit_hash_used(store, hash, config) do
       {:ok,
@@ -442,9 +442,24 @@ defmodule MPP.Methods.Tempo do
          reference: hash,
          external_id: charge.external_id,
          funding_currency: hash_funding_currency(hash, transfer, charge, config, sender_policy, source)
-       )}
+       ), hash_payer(counted, sender_policy)}
     end
   end
+
+  # A relayer can submit a transfer for another account. Only canonical
+  # settlement contracts debit the transaction sender on the payer's behalf.
+  defp hash_payer(transfers, policy) do
+    case transfers |> Enum.map(&transfer_payer(&1, policy)) |> Enum.uniq() do
+      [payer] -> payer
+      _ambiguous -> nil
+    end
+  end
+
+  defp transfer_payer(transfer, %{settlement_senders: senders, transaction_sender: sender}) do
+    if settlement_sender?(transfer.from, senders), do: String.downcase(sender), else: String.downcase(transfer.from)
+  end
+
+  defp transfer_payer(transfer, nil), do: String.downcase(transfer.from)
 
   defp hash_funding_currency(hash, transfer, charge, config, %{settlement_senders: senders}, sender) do
     if settlement_sender?(transfer.from, senders) do
@@ -1132,6 +1147,16 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
+  # Sender recovery alone cannot establish a keychain root's authorization.
+  defp transaction_payer(%Transaction{signature: {:keychain, _, _, _}}, false), do: nil
+
+  defp transaction_payer(tx, _confirmed?) do
+    case recover_transaction_sender(tx) do
+      {:ok, sender} -> sender
+      {:error, _} -> nil
+    end
+  end
+
   defp recover_transaction_sender(tx) do
     case Transaction.sender(tx) do
       {:ok, <<_::binary-size(20)>> = addr} ->
@@ -1524,7 +1549,7 @@ defmodule MPP.Methods.Tempo do
     with {:ok, token} <- reserve_hash_atomic(store, hash, config) do
       filled_hash = transaction_hash(filled)
 
-      with {:ok, tx_hash} <-
+      with {:ok, tx_hash, payer} <-
              filled
              |> verify_settled_receipt(filled_hash, receipt, charge, config, transaction_memo_policy(true, config))
              |> close_own_broadcast(store, filled, config),
@@ -1538,7 +1563,7 @@ defmodule MPP.Methods.Tempo do
            reference: tx_hash,
            external_id: charge.external_id,
            funding_currency: funding_currency
-         )}
+         ), payer}
       else
         {:error, {:record_kept, reason}} ->
           {:error, reason}
@@ -1638,7 +1663,7 @@ defmodule MPP.Methods.Tempo do
          {:ok, inclusion} <- check_inclusion(tx, rpc_url, config, store),
          :ok <- record_hosted_fill(store, reserved_hash, tx, config),
          pending = %{budget: budget, store: store},
-         {:ok, tx_hash} <- settle_or_send(inclusion, tx, rpc_url, config, charge, wait?, pending),
+         {:ok, tx_hash, payer} <- settle_or_send(inclusion, tx, rpc_url, config, charge, wait?, pending),
          :ok <- claim_settled_hash(store, tx_hash, reserved_hash, config) do
       drop_hosted_fill(store, reserved_hash, tx, config)
       drop_own_broadcast(store, tx, config)
@@ -1649,7 +1674,7 @@ defmodule MPP.Methods.Tempo do
          reference: tx_hash,
          external_id: charge.external_id,
          funding_currency: funding_currency
-       )}
+       ), payer}
     else
       {:error, :budget_transition_failed} ->
         safe_budget_release(budget)
@@ -1840,7 +1865,7 @@ defmodule MPP.Methods.Tempo do
 
   # A receipt that does not pay this charge is final, so the record ends with
   # it: a retry must not settle the same receipt as this server's own.
-  defp close_own_broadcast({:ok, _tx_hash} = settled, _store, _tx, _config), do: settled
+  defp close_own_broadcast({:ok, _tx_hash, _payer} = settled, _store, _tx, _config), do: settled
 
   defp close_own_broadcast({:error, reason} = failed, store, tx, config) do
     case drop_own_broadcast(store, tx, config) do
@@ -1882,7 +1907,7 @@ defmodule MPP.Methods.Tempo do
     case send.(raw_hex, transaction_hash(tx), rpc_url, broadcast_options(tx, config)) do
       {:ok, tx_hash} ->
         safe_budget_pending(budget, tx_hash)
-        {:ok, tx_hash}
+        {:ok, tx_hash, transaction_payer(tx, false)}
 
       {:ok, tx_hash, receipt} ->
         safe_budget_settle(budget, tx_hash)
@@ -1910,8 +1935,8 @@ defmodule MPP.Methods.Tempo do
     with :ok <- Shared.check_receipt_status(receipt),
          :ok <- check_transaction_memo_context(config, memo_policy),
          {:ok, sender_policy} <- transaction_sender_policy(tx, config),
-         {:ok, _transfer} <- find_matching_transfer(receipt, charge, nil, sender_policy, memo_policy) do
-      {:ok, tx_hash}
+         {:ok, _transfer, _counted} <- find_matching_transfer(receipt, charge, nil, sender_policy, memo_policy) do
+      {:ok, tx_hash, transaction_payer(tx, true)}
     end
   end
 
@@ -2406,7 +2431,7 @@ defmodule MPP.Methods.Tempo do
 
       case select_counted_transfer(counted, charge.method_details || %{}, memo_policy) do
         nil -> {:error, Errors.new(:verification_failed, "No matching Transfer event found in transaction")}
-        transfer -> {:ok, transfer}
+        transfer -> {:ok, transfer, counted}
       end
     end
   end

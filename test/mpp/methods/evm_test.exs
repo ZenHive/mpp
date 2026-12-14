@@ -566,7 +566,8 @@ defmodule MPP.Methods.EVMTest do
       end)
 
       payload = %{"hash" => @tx_hash}
-      assert {:ok, %Receipt{} = receipt} = EVM.verify(payload, charge)
+      assert {:ok, %Receipt{} = receipt, payer} = EVM.verify_with_payer(payload, charge)
+      assert payer == String.downcase(@sender)
       assert receipt.method == "evm"
       assert receipt.reference == @tx_hash
     end
@@ -758,7 +759,8 @@ defmodule MPP.Methods.EVMTest do
         })
       end)
 
-      assert {:ok, %Receipt{} = receipt} = EVM.verify(payload, charge)
+      assert {:ok, %Receipt{} = receipt, payer} = EVM.verify_with_payer(payload, charge)
+      assert payer == String.downcase(EVMAuthorization.signer_address())
       assert receipt.method == "evm"
       assert receipt.reference == @tx_hash
     end
@@ -1035,6 +1037,36 @@ defmodule MPP.Methods.EVMTest do
       assert {:ok, %Receipt{}} = EVM.verify(payload, charge)
       assert {:ok, %Receipt{}} = EVM.verify(payload, charge)
     end
+  end
+
+  test "Plug exposes the debited account, ignoring the transaction relayer and credential source", %{charge: charge} do
+    receipt = Map.put(receipt_with_transfer(), "from", @token_address)
+    Req.Test.stub(EVM, fn conn -> rpc_dispatch(conn, %{"eth_getTransactionReceipt" => receipt}) end)
+
+    config =
+      PaymentPlug.init(
+        secret_key: "hmac-secret-for-evm-payer-test-xxxx",
+        realm: "api.example.com",
+        method: EVM,
+        amount: @amount,
+        currency: @token_address,
+        recipient: @recipient,
+        method_config: charge.method_details
+      )
+
+    unpaid = :get |> Plug.Test.conn("/resource") |> PaymentPlug.call(config)
+    [header] = Plug.Conn.get_resp_header(unpaid, "www-authenticate")
+    {:ok, challenge} = Headers.parse_challenge(header)
+
+    credential = %MPP.Credential{
+      challenge: challenge,
+      payload: %{"hash" => @tx_hash},
+      source: "did:pkh:eip155:1:" <> @recipient
+    }
+
+    paid = paid_request(config, credential)
+    refute paid.halted
+    assert paid.assigns.mpp_payer == String.downcase(@sender)
   end
 
   describe "verify/2 — dedup retention" do

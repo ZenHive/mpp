@@ -416,7 +416,9 @@ defmodule MPP.VerifierTest do
       assert detail =~ "source"
 
       payer_source = "did:pkh:eip155:42431:" <> opts[:method_config]["payer"]
-      assert {:ok, %Receipt{} = receipt} = Verifier.verify(%{credential | source: payer_source}, opts)
+      assert {:error, %Errors{detail: detail}} = Verifier.verify(%{credential | source: payer_source}, opts)
+      assert detail =~ "not authenticated"
+      assert {:ok, %Receipt{} = receipt} = Verifier.verify(credential, opts)
       assert receipt.extensions["action"] == "open"
     end
   end

@@ -212,7 +212,21 @@ defmodule MPP.Methods.EVM do
   @spec verify(map(), Charge.t()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
   def verify(%{"type" => "permit2"} = payload, %Charge{} = charge), do: Permit2.settle(payload, charge)
 
-  def verify(%{"type" => "transaction"} = payload, %Charge{} = charge) do
+  def verify(payload, %Charge{} = charge) do
+    with {:ok, receipt, _payer} <- verify_with_payer(payload, charge), do: {:ok, receipt}
+  end
+
+  @impl MPP.Method
+  @spec verify_with_payer(map(), Charge.t()) :: {:ok, Receipt.t(), String.t()} | {:error, Errors.t()}
+  def verify_with_payer(%{"type" => "permit2"} = payload, %Charge{} = charge) do
+    # settle/2 checks the transfer logs against the recovered owner but only returns the receipt.
+    with {:ok, owner} <- Permit2.verify(payload, charge),
+         {:ok, receipt} <- Permit2.settle(payload, charge) do
+      {:ok, receipt, owner}
+    end
+  end
+
+  def verify_with_payer(%{"type" => "transaction"} = payload, %Charge{} = charge) do
     config = charge.method_details || %{}
     store = Store.for_method(config["store"], "evm")
 
@@ -223,13 +237,13 @@ defmodule MPP.Methods.EVM do
          :ok <- check_hash_unused(store, prepared.hash),
          {:ok, hash} <- Transaction.broadcast(prepared, charge),
          :ok <- match_broadcast_hash(prepared.hash, hash),
-         {:ok, receipt} <- verify_erc20_transfer(hash, charge, rpc_url, config),
+         {:ok, receipt, payer} <- verify_erc20_transfer(hash, charge, rpc_url, config),
          :ok <- commit_hash_used(store, hash, config) do
-      {:ok, receipt}
+      {:ok, receipt, payer}
     end
   end
 
-  def verify(%{"type" => "authorization"} = payload, %Charge{} = charge) do
+  def verify_with_payer(%{"type" => "authorization"} = payload, %Charge{} = charge) do
     config = charge.method_details || %{}
     store = Store.for_method(config["store"], "evm")
 
@@ -239,14 +253,13 @@ defmodule MPP.Methods.EVM do
          {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "EVM"),
          {:ok, hash} <- Authorization.settle(payload, charge),
          :ok <- check_hash_unused(store, hash),
-         {:ok, receipt} <- verify_erc20_transfer(hash, charge, rpc_url, config, payload["from"]),
+         {:ok, receipt, payer} <- verify_erc20_transfer(hash, charge, rpc_url, config, payload["from"]),
          :ok <- commit_hash_used(store, hash, config) do
-      {:ok, receipt}
+      {:ok, receipt, payer}
     end
   end
 
-  @impl MPP.Method
-  def verify(payload, %Charge{} = charge) do
+  def verify_with_payer(payload, %Charge{} = charge) do
     config = charge.method_details || %{}
     store = Store.for_method(config["store"], "evm")
 
@@ -256,9 +269,9 @@ defmodule MPP.Methods.EVM do
          {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "EVM"),
          :ok <- require_recipient(charge),
          :ok <- check_hash_unused(store, hash),
-         {:ok, receipt} <- verify_transfer(hash, charge, rpc_url, config),
+         {:ok, receipt, payer} <- verify_transfer(hash, charge, rpc_url, config),
          :ok <- commit_hash_used(store, hash, config) do
-      {:ok, receipt}
+      {:ok, receipt, payer}
     end
   end
 
@@ -329,8 +342,8 @@ defmodule MPP.Methods.EVM do
   defp verify_erc20_transfer(hash, charge, rpc_url, config, expected_from \\ nil) do
     with {:ok, receipt} <- fetch_receipt(hash, rpc_url, config),
          :ok <- Shared.check_receipt_status(receipt),
-         {:ok, _transfer} <- find_matching_transfer(receipt, charge, expected_from) do
-      {:ok, Receipt.new(method: "evm", reference: hash, external_id: charge.external_id)}
+         {:ok, transfer} <- find_matching_transfer(receipt, charge, expected_from) do
+      {:ok, Receipt.new(method: "evm", reference: hash, external_id: charge.external_id), String.downcase(transfer.from)}
     end
   end
 
@@ -342,7 +355,8 @@ defmodule MPP.Methods.EVM do
          :ok <- Shared.check_receipt_status(receipt),
          {:ok, tx} <- fetch_transaction(hash, rpc_url, config),
          :ok <- check_native_transfer(tx, charge) do
-      {:ok, Receipt.new(method: "evm", reference: hash, external_id: charge.external_id)}
+      {:ok, Receipt.new(method: "evm", reference: hash, external_id: charge.external_id),
+       Onchain.Hex.encode_hex(receipt.from)}
     end
   end
 

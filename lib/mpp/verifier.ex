@@ -110,6 +110,17 @@ defmodule MPP.Verifier do
   @spec verify(Credential.t(), keyword(), (-> :ok | {:resource_unavailable, :not_found | :gone})) ::
           {:ok, Receipt.t()} | {:error, Errors.t()} | {:resource_unavailable, :not_found | :gone}
   def verify(%Credential{} = credential, opts, before_payment) when is_list(opts) do
+    with {:ok, receipt, _payer} <- verify_with_payer(credential, opts, before_payment), do: {:ok, receipt}
+  end
+
+  @doc "Verify a credential and return the method-authenticated payer, or nil when unavailable."
+  @spec verify_with_payer(Credential.t(), keyword()) :: {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}
+  def verify_with_payer(credential, opts), do: verify_with_payer(credential, opts, fn -> :ok end)
+
+  @doc false
+  @spec verify_with_payer(Credential.t(), keyword(), (-> :ok | {:resource_unavailable, :not_found | :gone})) ::
+          {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()} | {:resource_unavailable, :not_found | :gone}
+  def verify_with_payer(%Credential{} = credential, opts, before_payment) when is_list(opts) do
     secret_key = opts |> require_opt!(:secret_key) |> Challenge.validate_secret_key!()
     realm = require_opt!(opts, :realm)
     method = require_opt!(opts, :method)
@@ -178,14 +189,14 @@ defmodule MPP.Verifier do
       end
 
     case result do
-      {:recovered, receipt} ->
+      {:recovered, receipt, payer} ->
         Telemetry.verify_ok(credential, charge, start_time, %{realm: realm, recovered: true})
-        {:ok, receipt}
+        {:ok, receipt, payer}
 
-      {:ok, receipt} ->
+      {:ok, receipt, payer} ->
         Telemetry.verify_ok(credential, charge, start_time, %{realm: realm})
         Telemetry.receipt(credential, receipt, charge, %{realm: realm})
-        {:ok, receipt}
+        {:ok, receipt, payer}
 
       {:error, error} ->
         Telemetry.verify_fail(credential, charge, start_time, error, %{realm: realm})
@@ -227,7 +238,18 @@ defmodule MPP.Verifier do
   end
 
   defp verify_payment(method, payload, charge) do
-    case method.verify(payload, charge) do
+    result =
+      if function_exported?(method, :verify_with_payer, 2),
+        do: method.verify_with_payer(payload, charge),
+        else: method.verify(payload, charge)
+
+    case result do
+      {:ok, receipt} when is_struct(charge, Session) ->
+        {:ok, receipt, MPP.Session.Actions.verified_payer(charge, receipt)}
+
+      {:ok, receipt} ->
+        {:ok, receipt, nil}
+
       {:error, %Errors{}} = error ->
         error
 

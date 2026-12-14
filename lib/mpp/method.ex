@@ -82,6 +82,14 @@ defmodule MPP.Method do
               {:ok, MPP.Receipt.t()} | {:error, MPP.Errors.t()}
 
   @doc """
+  Verify a payment and return its authenticated payer, or `nil` if unavailable.
+  The payer must come from verified payment data. A credential source alone
+  cannot establish identity. Methods without this callback use `verify/2`.
+  """
+  @callback verify_with_payer(map(), intent()) ::
+              {:ok, MPP.Receipt.t(), String.t() | nil} | {:error, MPP.Errors.t()}
+
+  @doc """
   Returns method-specific fields to include in the challenge request.
 
   Called when generating a 402 challenge. The returned map is merged into
@@ -124,6 +132,7 @@ defmodule MPP.Method do
   @callback validate_challenge_ttl!(intent :: intent(), expires_in :: pos_integer()) :: :ok
 
   @optional_callbacks [
+    verify_with_payer: 2,
     challenge_method_details: 1,
     validate_config!: 1,
     credential_types: 0,

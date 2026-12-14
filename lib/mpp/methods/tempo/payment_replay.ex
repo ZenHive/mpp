@@ -57,23 +57,24 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
 
   def check_expiry(_replay, error), do: error
 
-  @typep payment_result :: {:ok, Receipt.t()} | {:error, Errors.t()}
+  @typep payment_result :: {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}
   @doc false
-  @spec settle(t() | nil, :current | :expired, (-> payment_result())) :: payment_result() | {:recovered, Receipt.t()}
+  @spec settle(t() | nil, :current | :expired, (-> payment_result())) ::
+          payment_result() | {:recovered, Receipt.t(), String.t() | nil}
   def settle(nil, :current, verify), do: verify.()
 
   def settle(replay, expiry, verify) do
     case {take(replay), expiry} do
-      {{:ok, receipt}, _expiry} ->
-        {:recovered, receipt}
+      {{:ok, receipt, payer}, _expiry} ->
+        {:recovered, receipt, payer}
 
       {:none, :expired} ->
         {:error, Errors.new(:payment_expired, "Challenge has expired")}
 
       {:none, :current} ->
-        with {:ok, %Receipt{} = receipt} <- verify.() do
-          save(replay, receipt)
-          {:ok, receipt}
+        with {:ok, %Receipt{} = receipt, payer} <- verify.() do
+          save(replay, {receipt, payer})
+          {:ok, receipt, payer}
         end
     end
   end
@@ -116,16 +117,17 @@ defmodule MPP.Methods.Tempo.PaymentReplay do
       end)
 
     case result do
-      {:ok, %Receipt{}} = found -> found
+      {:ok, {%Receipt{} = receipt, payer}} -> {:ok, receipt, payer}
+      {:ok, %Receipt{} = receipt} -> {:ok, receipt, nil}
       _missing -> :none
     end
   end
 
   defp lookup(%{request: request} = replay) do
-    with true <- live?(replay),
-         {:ok, {^request, %Receipt{} = receipt}} <- Store.get(store(replay), replay.receipt_key) do
-      {:ok, receipt}
-    else
+    case live?(replay) && Store.get(store(replay), replay.receipt_key) do
+      {:ok, {^request, {%Receipt{}, payer} = payment}} when is_binary(payer) or is_nil(payer) -> {:ok, payment}
+      # Records saved before payer support can only attest a receipt.
+      {:ok, {^request, %Receipt{} = receipt}} -> {:ok, receipt}
       _missing -> :none
     end
   end

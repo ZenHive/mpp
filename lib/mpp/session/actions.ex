@@ -54,6 +54,12 @@ defmodule MPP.Session.Actions do
 
   At `open` a verified payer must match the configured payer, and a verified
   signer becomes the channel signer (a descriptor must agree with it).
+  For both legacy and descriptor opens, a supplied credential source must
+  identify the payer authenticated by the opening transaction signature.
+  A delegated voucher signer never replaces that payer. A keychain signature
+  requires a valid inline authorization or an active on-chain access key.
+  If the lookup fails, a supplied source triggers a retryable 503 before
+  funding. Without a source, the open proceeds without an attested payer.
 
   The voucher signer is fixed at `open` and stored on the channel. A zero
   signer address, from any source, means the payer signs. The signer is the
@@ -132,6 +138,7 @@ defmodule MPP.Session.Actions do
   alias MPP.Methods.Shared
   alias MPP.Methods.Tempo.AccountConfig
   alias MPP.Methods.Tempo.MachineToken
+  alias MPP.Methods.Tempo.SessionPayer
   alias MPP.Receipt
   alias MPP.Session.Channel
   alias MPP.Session.Payload
@@ -158,6 +165,26 @@ defmodule MPP.Session.Actions do
     dispatch(payload, opts_from_session(session))
   end
 
+  @doc "Return the channel payer authenticated at open for this session receipt, if available."
+  @spec verified_payer(Session.t(), Receipt.t()) :: String.t() | nil
+  def verified_payer(%Session{} = session, %Receipt{
+        reference: id,
+        extensions: %{"intent" => "session", "channelId" => id} = extensions
+      }) do
+    opts = opts_from_session(session)
+
+    with true <- is_function(opts[:verify_open], 2),
+         true <- extensions["challengeId"] == opts[:challenge_id],
+         {:ok, %Channel{channel_id: ^id} = channel} <- Store.get(store(opts), id),
+         :ok <- verify_binding(channel, opts) do
+      verified_payer(channel)
+    else
+      _ -> nil
+    end
+  end
+
+  def verified_payer(%Session{}, %Receipt{}), do: nil
+
   @doc "Return the effective minimum voucher delta for a session intent."
   @spec minimum_voucher_delta(Session.t()) :: non_neg_integer()
   def minimum_voucher_delta(%Session{} = session) do
@@ -176,6 +203,7 @@ defmodule MPP.Session.Actions do
          :ok <- ensure_voucher_covers_request(payload, opts),
          :ok <- verify_source(Keyword.get(opts, :payer) || (payload.descriptor && payload.descriptor.payer), opts),
          :ok <- precheck_local_open(payload, opts),
+         {:ok, sender} <- opening_sender(payload, opts),
          {:ok, verified} <- verify_open(payload, opts),
          :ok <- ensure_open_within_escrow(payload, verified),
          :ok <-
@@ -190,7 +218,9 @@ defmodule MPP.Session.Actions do
          :ok <- reverify_open_signature(payload, identity, opts) do
       update_channel(payload, put_tx_hash(opts, verified), fn
         :not_found ->
-          open_channel(payload, identity, verified, opts)
+          with {:ok, channel} <- open_channel(payload, identity, verified, opts) do
+            {:ok, remember_payer(channel, sender)}
+          end
 
         %Channel{status: :closed} ->
           {:error, Errors.new(:channel_closed, "channel is closed")}
@@ -200,6 +230,34 @@ defmodule MPP.Session.Actions do
       end)
     end
   end
+
+  defp opening_sender(payload, opts) do
+    with {:ok, sender} <- SessionPayer.recover(payload.transaction, opts) do
+      cond do
+        is_nil(opts[:credential_source]) ->
+          {:ok, sender}
+
+        is_nil(sender) ->
+          {:error, Errors.new(:credential_mismatch, "credential source is not authenticated by the opening transaction")}
+
+        true ->
+          with :ok <- verify_source(sender, opts), do: {:ok, sender}
+      end
+    end
+  end
+
+  # Keep the opening attestation with the stored proof across voucher
+  # replacements. Channels created without one cannot attest a payer.
+  defp remember_payer(%Channel{proof: proof} = channel, sender) when is_map(proof) and is_binary(sender) do
+    if Address.equal?(sender, channel.payer),
+      do: %{channel | proof: Map.put(proof, :verified_payer, channel.payer)},
+      else: channel
+  end
+
+  defp remember_payer(channel, _sender), do: channel
+
+  defp verified_payer(%Channel{payer: payer, proof: %{verified_payer: payer}}), do: payer
+  defp verified_payer(_channel), do: nil
 
   defp handle_top_up(payload, opts) do
     with {:ok, current} <- fetch_live_channel(payload, opts),
@@ -642,9 +700,15 @@ defmodule MPP.Session.Actions do
       true ->
         proof = settlement_proof(payload, opts)
 
-        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof) do
+        with {:ok, channel} <- apply_voucher(channel, payload.cumulative_amount, proof) do
           maybe_spend(channel, request_amount(opts))
         end
+    end
+  end
+
+  defp apply_voucher(channel, amount, proof) do
+    with {:ok, updated} <- Channel.apply_voucher(channel, amount, proof) do
+      {:ok, remember_payer(updated, verified_payer(channel))}
     end
   end
 
@@ -663,7 +727,7 @@ defmodule MPP.Session.Actions do
         {:error, Errors.new(:amount_exceeds_deposit, "close voucher amount exceeds deposit")}
 
       payload.cumulative_amount > channel.cumulative_amount ->
-        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof) do
+        with {:ok, channel} <- apply_voucher(channel, payload.cumulative_amount, proof) do
           Channel.close(channel)
         end
 

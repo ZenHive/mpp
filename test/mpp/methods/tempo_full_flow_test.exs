@@ -92,13 +92,14 @@ defmodule MPP.Methods.TempoFullFlowTest do
       }
 
       wrong_token_transfer = transfer_log(token: "0x0000000000000000000000000000000000000099")
-      correct_transfer = transfer_with_memo_log(memo: memo)
+      correct_transfer = transfer_with_memo_log(memo: memo, from: test_sender_address())
 
       receipt = success_receipt(logs: [unrelated_log, wrong_token_transfer, correct_transfer])
       stub_receipt(receipt)
 
       conn = submit_challenge_expect_success!(config, challenge, %{"type" => "hash", "hash" => @tx_hash})
 
+      assert conn.assigns.mpp_payer == test_sender_address()
       assert conn.assigns[:mpp_receipt].reference == @tx_hash
       assert conn.assigns[:mpp_receipt].status == "success"
       assert conn.assigns[:mpp_receipt].method == "tempo"
@@ -110,6 +111,42 @@ defmodule MPP.Methods.TempoFullFlowTest do
   # ============================================================================
 
   describe "transferWithMemo full flow" do
+    test "omits the payer when matching transfers debit different accounts" do
+      config = init_tempo_config_with_store()
+      challenge = request_challenge!(config)
+      memo = bound_memo(challenge)
+      logs = for from <- [test_sender_address(), @recipient], do: transfer_with_memo_log(memo: memo, from: from)
+      stub_receipt(success_receipt(logs: logs))
+
+      conn = submit_challenge_expect_success!(config, challenge, %{"type" => "hash", "hash" => @tx_hash})
+      refute Map.has_key?(conn.assigns, :mpp_payer)
+    end
+
+    test "a forged credential source cannot claim the matching transfer" do
+      config = init_tempo_config_with_store()
+      challenge = request_challenge!(config)
+
+      stub_receipt(
+        success_receipt(logs: [transfer_with_memo_log(memo: bound_memo(challenge), from: test_sender_address())])
+      )
+
+      credential = %Credential{
+        challenge: challenge,
+        payload: %{"type" => "hash", "hash" => @tx_hash},
+        source: "did:pkh:eip155:42431:" <> @recipient
+      }
+
+      conn =
+        :get
+        |> Plug.Test.conn("/api/data")
+        |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+        |> PaymentPlug.call(config)
+
+      assert conn.status == 402
+      assert Jason.decode!(conn.resp_body)["detail"] == "No matching Transfer event found in transaction"
+      refute Map.has_key?(conn.assigns, :mpp_payer)
+    end
+
     test "hash path: rejects when log has wrong memo" do
       config = init_tempo_config_with_store()
 
@@ -273,7 +310,9 @@ defmodule MPP.Methods.TempoFullFlowTest do
 
       assert conn.assigns[:mpp_receipt].status == "success"
 
+      assert conn.assigns.mpp_payer == test_sender_address()
       recovered = submit_challenge_expect_success!(config, challenge, payload)
+      assert recovered.assigns.mpp_payer == test_sender_address()
       assert recovered.assigns.mpp_receipt == conn.assigns.mpp_receipt
 
       body = submit_challenge!(config, challenge, payload)
@@ -498,6 +537,25 @@ defmodule MPP.Methods.TempoFullFlowTest do
       refute_received {:write_with_ttl, _key, _opts}
     end
 
+    test "a legacy recovery record never supplies a payer from the credential source" do
+      config = recovery_config()
+      {_challenge, credential} = hash_payment(config)
+      credential = %{credential | source: "did:pkh:eip155:42431:" <> @recipient}
+      conn = Plug.Test.conn(:get, "/api/data")
+      [entry] = config.method_entries
+      replay = Tempo.PaymentReplay.prepare(entry, credential, conn)
+      receipt = Receipt.new(method: "tempo", reference: @tx_hash)
+      :ok = TempoMemoryStore.put(replay.receipt_key, {replay.request, receipt})
+
+      recovered =
+        conn
+        |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+        |> PaymentPlug.call(config)
+
+      assert recovered.assigns.mpp_receipt == receipt
+      refute Map.has_key?(recovered.assigns, :mpp_payer)
+    end
+
     test "a backend retaining a settled record past expiry plus five minutes cannot recover it" do
       config = recovery_config()
       {challenge, credential} = hash_payment(%{config | expires_in: -301})
@@ -548,7 +606,9 @@ defmodule MPP.Methods.TempoFullFlowTest do
 
       failing = %{replay | store: RaisingStore}
       receipt = Receipt.new(method: "tempo", reference: @tx_hash)
-      assert {:ok, ^receipt} = Tempo.PaymentReplay.settle(failing, :current, fn -> {:ok, receipt} end)
+
+      assert {:ok, ^receipt, @recipient} =
+               Tempo.PaymentReplay.settle(failing, :current, fn -> {:ok, receipt, @recipient} end)
     end
   end
 

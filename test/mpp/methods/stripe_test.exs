@@ -858,8 +858,8 @@ defmodule MPP.Methods.StripeTest do
       stub_subscription_flow()
       subscription = stripe_subscription(external_id: "plan_42")
 
-      assert {:ok, %Receipt{} = receipt} =
-               Stripe.verify(%{"paymentMethod" => "pm_input"}, subscription)
+      assert {:ok, %Receipt{} = receipt, "cus_test"} =
+               Stripe.verify_with_payer(%{"paymentMethod" => "pm_input"}, subscription)
 
       assert receipt.method == "stripe"
       assert receipt.reference == "in_test"
@@ -2963,14 +2963,27 @@ defmodule MPP.Methods.StripeTest do
       assert request_map["methodDetails"]["paymentMethodTypes"] == ["card"]
     end
 
+    test "Plug exposes only the succeeded PaymentIntent customer", %{config: config} do
+      for customer <- ["cus_paid", %{"id" => "cus_paid"}] do
+        Req.Test.stub(Stripe, fn conn ->
+          Req.Test.json(conn, %{"id" => @pi_id, "status" => "succeeded", "customer" => customer})
+        end)
+
+        conn = submit_stripe_credential(config, external_id: "premium-001", source: "cus_forged")
+        refute conn.halted
+        assert conn.assigns.mpp_payer == "cus_paid"
+      end
+    end
+
     test "requires_action PaymentIntent returns 402 through plug", %{config: config} do
       Req.Test.stub(Stripe, fn conn ->
-        Req.Test.json(conn, %{"id" => @pi_id, "status" => "requires_action"})
+        Req.Test.json(conn, %{"id" => @pi_id, "status" => "requires_action", "customer" => "cus_test"})
       end)
 
       conn = submit_stripe_credential(config, external_id: "premium-001")
 
       assert conn.status == 402
+      refute Map.has_key?(conn.assigns, :mpp_payer)
       body = Jason.decode!(conn.resp_body)
       assert body["type"] =~ "payment-action-required"
       assert body["detail"] =~ "requires action"
@@ -3032,9 +3045,10 @@ defmodule MPP.Methods.StripeTest do
         Req.Test.json(conn, %{"id" => @pi_id, "status" => "succeeded"})
       end)
 
-      conn = submit_stripe_credential(config, external_id: "premium-001")
+      conn = submit_stripe_credential(config, external_id: "premium-001", source: "cus_forged")
 
       assert conn.status == nil
+      refute Map.has_key?(conn.assigns, :mpp_payer)
       receipt = conn.assigns[:mpp_receipt]
       assert receipt.external_id == "premium-001"
       assert receipt.reference == @pi_id
@@ -3063,7 +3077,7 @@ defmodule MPP.Methods.StripeTest do
         external_id -> Map.put(payload, "externalId", external_id)
       end
 
-    credential = %Credential{challenge: challenge, payload: payload}
+    credential = %Credential{challenge: challenge, payload: payload, source: opts[:source]}
     auth_header = Headers.format_credential(credential)
 
     :get

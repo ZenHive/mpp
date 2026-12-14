@@ -1169,7 +1169,7 @@ defmodule MPP.Methods.TempoTest do
       assert receipt.funding_currency == charge.currency
     end
 
-    test "omits funding metadata when the transaction sender is not the credential source", %{charge: charge} do
+    test "attributes a relayed transfer to the debited account without direct funding metadata", %{charge: charge} do
       charge = %{
         charge
         | method_details: Map.put(charge.method_details, "credential_source", "did:pkh:eip155:42431:#{@payer}")
@@ -1180,8 +1180,10 @@ defmodule MPP.Methods.TempoTest do
         "calls" => [%{"to" => charge.currency}]
       })
 
-      assert {:ok, %Receipt{funding_currency: nil}} =
-               TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
+      charge = put_in(charge.method_details["challenge_nonce"], true)
+
+      assert {:ok, %Receipt{funding_currency: nil}, @payer} =
+               Tempo.verify_with_payer(%{"type" => "hash", "hash" => @tx_hash}, charge)
     end
 
     test "omits funding metadata when the route has extra calls", %{charge: charge} do
@@ -1216,7 +1218,11 @@ defmodule MPP.Methods.TempoTest do
         @payer
       )
 
-      assert {:ok, %Receipt{} = receipt} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
+      charge = put_in(charge.method_details["challenge_nonce"], true)
+
+      assert {:ok, %Receipt{} = receipt, @payer} =
+               Tempo.verify_with_payer(%{"type" => "hash", "hash" => @tx_hash}, charge)
+
       assert receipt.funding_currency == MachineToken.token(42_431)
     end
 
@@ -1755,10 +1761,21 @@ defmodule MPP.Methods.TempoTest do
       stub_optimistic_flow(@tx_hash)
 
       payload = %{"type" => "transaction", "signature" => tx_hex}
-      assert {:ok, %Receipt{} = receipt} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert {:ok, %Receipt{} = receipt, payer} = Tempo.verify_with_payer(payload, charge)
+      assert payer == test_sender_address()
       assert receipt.method == "tempo"
       assert receipt.status == "success"
       assert receipt.reference == @tx_hash
+    end
+
+    test "a pending keychain transaction cannot attest its root account", %{charge: charge, tx_hex: tx_hex} do
+      stub_optimistic_flow(@tx_hash)
+      {:ok, tx} = Transaction.deserialize(tx_hex)
+      {:ok, root} = Onchain.Address.validate(@payer)
+      {:ok, raw} = Transaction.serialize(%{tx | signature: {:keychain, 1, root, tx.signature}})
+      payload = %{"type" => "transaction", "signature" => raw}
+
+      assert {:ok, %Receipt{reference: @tx_hash}, nil} = Tempo.verify_with_payer(payload, charge)
     end
 
     test "preserves external_id in optimistic receipt", %{charge: charge, tx_hex: tx_hex} do
@@ -5335,8 +5352,10 @@ defmodule MPP.Methods.TempoTest do
     test "accepts a proof for a challenge with an issuance nonce", %{charge: charge} do
       charge = put_in(charge.method_details["challenge_nonce"], true)
 
-      assert {:ok, %Receipt{reference: @proof_challenge_id}} =
-               TempoTestHelpers.verify_nonced(%{"type" => "proof", "signature" => @proof_signature}, charge)
+      assert {:ok, %Receipt{reference: @proof_challenge_id}, payer} =
+               Tempo.verify_with_payer(%{"type" => "proof", "signature" => @proof_signature}, charge)
+
+      assert payer == String.downcase(@proof_account)
     end
 
     test "accepts a valid proof credential for zero-amount charge", %{charge: charge} do

@@ -201,7 +201,7 @@ defmodule MPP.PlugTest do
   @secret_key "test-secret-key-for-plug-xxxxxxx"
   @session_channel_id "0x5db832ef1f06a767e0561f2fe53231240f8804895a21d5804ddb15b329c73c5e"
   @session_escrow "0x4d50500000000000000000000000000000000000"
-  @session_payer "0x1111111111111111111111111111111111111111"
+  @session_payer SubscriptionHelpers.fee_payer_address()
   @session_recipient "0x2222222222222222222222222222222222222222"
   @session_token "0x3333333333333333333333333333333333333333"
   @base_opts [
@@ -1537,7 +1537,10 @@ defmodule MPP.PlugTest do
       assert body["detail"] =~ "digest"
     end
 
-    test "assigns receipt to conn", %{config: config, auth_header: auth_header} do
+    test "a receipt-only method cannot attest a credential source", %{config: config, auth_header: auth_header} do
+      {:ok, credential} = Headers.parse_credential(auth_header)
+      auth_header = Headers.format_credential(%{credential | source: "cus_forged"})
+
       conn =
         :get
         |> Plug.Test.conn("/premium")
@@ -1545,6 +1548,7 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert %Receipt{method: "mock", reference: "ref_1000"} = conn.assigns[:mpp_receipt]
+      refute Map.has_key?(conn.assigns, :mpp_payer)
     end
 
     test "accepts credential whose opaque matches endpoint config" do
@@ -2701,9 +2705,31 @@ defmodule MPP.PlugTest do
       assert challenge.intent == "session"
     end
 
+    test "an unattested opening transaction leaves the channel without a verified payer", %{config: config} do
+      for payload <- [session_open_payload(80), session_voucher_payload(200)] do
+        conn = session_call(config, payload)
+        refute conn.halted
+        refute Map.has_key?(conn.assigns, :mpp_payer)
+      end
+    end
+
     test "open, voucher, topUp, and close succeed through the plug", %{config: config} do
-      open_conn = session_call(config, session_open_payload(80))
+      {:ok, escrow} = Onchain.Address.validate(@session_escrow)
+
+      {:ok, raw} =
+        Onchain.Tempo.Transaction.Builder.build_signed_multicall(
+          private_key: SubscriptionHelpers.fee_payer_private_key(),
+          chain_id: 42_431,
+          calls: [%{to: escrow, value: 0, input: <<>>}],
+          fee_token: @session_token,
+          nonce: 0,
+          gas_limit: 100_000,
+          rpc_url: "https://moderato.invalid"
+        )
+
+      open_conn = session_call(config, Map.put(session_open_payload(80), "transaction", raw))
       refute open_conn.halted
+      assert open_conn.assigns.mpp_payer == @session_payer
       open_conn = send_success(open_conn)
       {:ok, open_receipt} = Headers.parse_receipt(get_resp_header(open_conn, "payment-receipt"))
       assert open_receipt.method == "mocksession"
@@ -2716,6 +2742,7 @@ defmodule MPP.PlugTest do
 
       voucher_conn = session_call(config, session_voucher_payload(200))
       refute voucher_conn.halted
+      assert voucher_conn.assigns.mpp_payer == @session_payer
       voucher_conn = send_success(voucher_conn)
       {:ok, voucher_receipt} = Headers.parse_receipt(get_resp_header(voucher_conn, "payment-receipt"))
       assert voucher_receipt.extensions["action"] == "voucher"
@@ -2726,6 +2753,7 @@ defmodule MPP.PlugTest do
 
       top_up_conn = session_call(config, session_top_up_payload(100))
       refute top_up_conn.halted
+      assert top_up_conn.assigns.mpp_payer == @session_payer
       top_up_conn = send_success(top_up_conn)
       {:ok, top_up_receipt} = Headers.parse_receipt(get_resp_header(top_up_conn, "payment-receipt"))
       assert top_up_receipt.extensions["action"] == "topUp"
@@ -2734,6 +2762,7 @@ defmodule MPP.PlugTest do
 
       close_conn = session_call(config, session_close_payload(200))
       refute close_conn.halted
+      assert close_conn.assigns.mpp_payer == @session_payer
       close_conn = send_success(close_conn)
       {:ok, close_receipt} = Headers.parse_receipt(get_resp_header(close_conn, "payment-receipt"))
       assert close_receipt.extensions["action"] == "close"
