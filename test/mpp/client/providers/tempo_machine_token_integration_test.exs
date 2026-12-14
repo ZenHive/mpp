@@ -2,10 +2,10 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
   @moduledoc """
   Live Moderato pins for built-in Tempo provider machine-token construction.
 
-  The faucet funds pathUSD, not MPP Credits, so these tests pin construction
-  and chain pinning through `MPP.Client.Providers.Tempo` rather than a
-  broadcast settlement. A failed RPC or faucet call flunks with the exact
-  `export` needed to point at another endpoint.
+  The faucet funds pathUSD and AlphaUSD, not MPP Credits, so these tests pin
+  the pre-signing simulation and chain pinning through
+  `MPP.Client.Providers.Tempo` rather than a broadcast settlement. A failed RPC or faucet call flunks with the exact `export`
+  needed to point at another endpoint.
   """
 
   use ExUnit.Case, async: false
@@ -13,20 +13,17 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
   alias MPP.Client.Providers.Tempo, as: TempoProvider
   alias MPP.Headers
   alias MPP.Methods.Tempo
-  alias MPP.Methods.Tempo.MachineToken
   alias MPP.Test.FaucetWallet
-  alias Onchain.Tempo.Transaction
 
   @moduletag :integration
 
   @default_rpc_url "https://rpc.moderato.tempo.xyz"
   @chain_id 42_431
-  @path_usd "0x20c0000000000000000000000000000000000000"
+  @alpha_usd "0x20c0000000000000000000000000000000000001"
   @hmac_secret "test-hmac-secret-for-tempo-machine-token-client"
   @realm "tempo-machine-token-client.example.com"
   @transfer_amount 1_000_000
   @gas_limit 1_000_000
-  @attribution_tag Base.decode16!("EF1ED712")
   @client_id "mpp-elixir-machine-token"
 
   setup_all do
@@ -37,7 +34,10 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
     {:ok, rpc_url: rpc_url, recipient: recipient.address_hex}
   end
 
-  test "pays a machineTokenEnabled challenge as approve + swapTo with bound attribution", %{
+  # The faucet wallet holds no MPP Credits, so neither machine-token route can
+  # settle: the swapper reverts in the pre-signing simulation and the provider
+  # signs nothing rather than a transaction that reverts on chain.
+  test "refuses a machineTokenEnabled charge whose route reverts in the live pre-signing simulation", %{
     rpc_url: rpc_url,
     recipient: recipient
   } do
@@ -48,73 +48,45 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
 
     sender = FaucetWallet.tempo!(rpc_url)
 
-    assert {:ok, credential} =
+    for deployment <- [:mach, :machine_usd] do
+      assert {:error, {:simulation_failed, %{"code" => 3, "data" => "0x" <> selector}}} =
+               TempoProvider.pay(challenge, %{
+                 private_key: sender.private_key,
+                 rpc_url: rpc_url,
+                 expected_chain_id: @chain_id,
+                 client_id: @client_id,
+                 nonce: 0,
+                 gas_limit: @gas_limit,
+                 machine_token_deployment: deployment
+               })
+
+      # Neither typed revert: those are returned as their own errors.
+      refute String.starts_with?(selector, ["8a9e71ea", "832f98b5"])
+    end
+  end
+
+  test "refuses a charge the payer cannot fund in the live pre-signing simulation", %{
+    rpc_url: rpc_url,
+    recipient: recipient
+  } do
+    {:ok, unfunded} = Faucet.EVM.fresh_wallet()
+    challenge = recipient |> charge_config(rpc_url, %{}) |> request_challenge!()
+
+    assert {:error, {:insufficient_balance, shortfall}} =
              TempoProvider.pay(challenge, %{
-               private_key: sender.private_key,
+               private_key: unfunded.private_key,
                rpc_url: rpc_url,
                expected_chain_id: @chain_id,
-               client_id: @client_id,
                nonce: 0,
                gas_limit: @gas_limit
              })
 
-    assert %{"type" => "transaction", "signature" => signature} = credential.payload
-    assert {:ok, tx} = Transaction.deserialize(signature)
-    assert tx.chain_id == @chain_id
+    assert shortfall.available == 0
+    assert shortfall.required == @transfer_amount
+    assert shortfall.token == @alpha_usd
 
-    assert {:ok, route} =
-             MachineToken.match_route(
-               tx.calls,
-               @chain_id,
-               @path_usd,
-               Integer.to_string(@transfer_amount),
-               recipient,
-               nil
-             )
-
-    assert [mach, legacy] = MachineToken.deployments(@chain_id)
-    assert route.settlement_sender == mach.swapper
-
-    assert {:ok, memo} = Base.decode16(String.trim_leading(route.memo, "0x"), case: :mixed)
-    tag = @attribution_tag
-
-    assert <<^tag::binary-size(4), 1, server::binary-size(10), client::binary-size(10), nonce::binary-size(7)>> = memo
-    assert server == fingerprint(@realm, 10)
-    assert client == fingerprint(@client_id, 10)
-    assert nonce == fingerprint(challenge.id, 7)
-
-    assert {:error, reason} =
-             Transaction.find_payment_call(tx, @path_usd,
-               amount: Integer.to_string(@transfer_amount),
-               recipient: recipient
-             )
-
-    assert reason =~ "No matching transfer"
-
-    assert {:ok, legacy_credential} =
-             TempoProvider.pay(challenge, %{
-               private_key: sender.private_key,
-               rpc_url: rpc_url,
-               expected_chain_id: @chain_id,
-               client_id: @client_id,
-               nonce: 0,
-               gas_limit: @gas_limit,
-               machine_token_deployment: :machine_usd
-             })
-
-    assert {:ok, legacy_tx} = Transaction.deserialize(legacy_credential.payload["signature"])
-
-    assert {:ok, legacy_route} =
-             MachineToken.match_route(
-               legacy_tx.calls,
-               @chain_id,
-               @path_usd,
-               Integer.to_string(@transfer_amount),
-               recipient,
-               nil
-             )
-
-    assert legacy_route.settlement_sender == legacy.swapper
+    assert shortfall.reason ==
+             "#{unfunded.address_hex} holds 0 of token #{@alpha_usd}, but the payment requires #{@transfer_amount}"
   end
 
   test "rejects a machineTokenEnabled challenge whose chain disagrees with live Moderato", %{
@@ -135,19 +107,18 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
   end
 
   defp machine_token_config(recipient, rpc_url) do
+    charge_config(recipient, rpc_url, %{"machine_token_enabled" => true})
+  end
+
+  defp charge_config(recipient, rpc_url, method_config) do
     MPP.Plug.init(
       secret_key: @hmac_secret,
       realm: @realm,
       method: Tempo,
       amount: Integer.to_string(@transfer_amount),
-      currency: @path_usd,
+      currency: @alpha_usd,
       recipient: recipient,
-      method_config: %{
-        "rpc_url" => rpc_url,
-        "chain_id" => @chain_id,
-        "machine_token_enabled" => true,
-        "store" => false
-      }
+      method_config: Map.merge(%{"rpc_url" => rpc_url, "chain_id" => @chain_id, "store" => false}, method_config)
     )
   end
 
@@ -172,10 +143,6 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
     request = challenge |> challenge_request() |> put_in(["methodDetails", "chainId"], chain_id)
     encoded = request |> Jason.encode!() |> Base.url_encode64(padding: false)
     %{challenge | request: encoded}
-  end
-
-  defp fingerprint(value, byte_count) do
-    binary_part(Onchain.Hash.keccak(value), 0, byte_count)
   end
 
   defp ping_moderato!(rpc_url) do

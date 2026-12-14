@@ -428,7 +428,7 @@ defmodule MPP.Client.Providers.TempoTest do
                )
     end
 
-    test "caps a caller-supplied valid_before at the challenge expiry" do
+    test "caps a caller-supplied valid_before at the second after the challenge expiry" do
       challenge = challenge(expires: Expires.seconds(5))
       {:ok, expires_dt, _offset} = DateTime.from_iso8601(challenge.expires)
       expires_unix = DateTime.to_unix(expires_dt)
@@ -437,7 +437,30 @@ defmodule MPP.Client.Providers.TempoTest do
 
       assert {:ok, credential} = Tempo.pay(challenge, config)
       assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
-      assert tx_valid_before(tx) == expires_unix
+      assert tx_valid_before(tx) == expires_unix + 1
+    end
+
+    # The offsets of refs/mpp-rs/src/client/tempo/charge/mod.rs
+    # `test_valid_before_caps_at_second_after_challenge_expires` ("expiry
+    # inside the window" 00:10 -> +11, "fractional expiry" 00:10.5 -> +11,
+    # "millisecond expiry" 00:00.999 -> +1), which mppx
+    # `Math.floor(new Date(expires).getTime() / 1000) + 1` yields as well,
+    # on a base instant that stays in the future: 2100-01-01T00:00:00Z.
+    test "validBefore for a fractional expiry is the next whole second, as in the reference SDKs" do
+      base = 4_102_444_800
+
+      for {expires, expected} <- [
+            {"2100-01-01T00:00:10Z", base + 11},
+            {"2100-01-01T00:00:10.5Z", base + 11},
+            {"2100-01-01T00:00:00.999Z", base + 1}
+          ],
+          requested <- [0, base + 600] do
+        config = Map.put(provider_config(), :valid_before, requested)
+
+        assert {:ok, credential} = Tempo.pay(challenge(expires: expires), config)
+        assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
+        assert {expires, requested, tx_valid_before(tx)} == {expires, requested, expected}
+      end
     end
 
     test "keeps a caller-supplied valid_before inside the challenge expiry" do
@@ -449,7 +472,7 @@ defmodule MPP.Client.Providers.TempoTest do
       assert tx_valid_before(tx) == requested
     end
 
-    test "treats valid_before 0 as the challenge expiry" do
+    test "treats valid_before 0 as the second after the challenge expiry" do
       challenge = challenge(expires: Expires.seconds(30))
       {:ok, expires_dt, _offset} = DateTime.from_iso8601(challenge.expires)
       expires_unix = DateTime.to_unix(expires_dt)
@@ -458,7 +481,7 @@ defmodule MPP.Client.Providers.TempoTest do
 
       assert {:ok, credential} = Tempo.pay(challenge, config)
       assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
-      assert tx_valid_before(tx) == expires_unix
+      assert tx_valid_before(tx) == expires_unix + 1
     end
 
     test "declines a non-zero challenge whose supportedModes omit pull" do
@@ -797,12 +820,295 @@ defmodule MPP.Client.Providers.TempoTest do
       assert balance_reads() == []
     end
 
-    test "a machine-token charge keeps the charge currency without reading a balance" do
+    test "the machineUSD route keeps the charge currency without reading a balance" do
       stub_balances(@chain_id, %{})
       details = %{"chainId" => @chain_id, "machineTokenEnabled" => true}
 
-      assert fee_token_paid(currency: @path_usd, method_details: details) == @path_usd
+      assert fee_token_paid([currency: @token, method_details: details], %{machine_token_deployment: :machine_usd}) ==
+               @token
+
       assert balance_reads() == []
+    end
+  end
+
+  # MACH cannot pay fees: refs/mppx/src/tempo/client/Charge.ts (`feeToken`,
+  # machine-token branch) with `resolveFeeToken` / `fallbackFeeToken` in
+  # refs/mppx/src/tempo/internal/fee-token.ts, and mpp-rs `resolve_fee_token`
+  # (refs/mpp-rs/src/client/tempo/charge/mod.rs).
+  describe "pay/2 fee token of a MACH-funded charge" do
+    @mach "0x20c000000000000000000000f37de3740ADec032"
+    @mach_route %{"chainId" => 4217, "machineTokenEnabled" => true}
+    @mainnet %{expected_chain_id: 4217}
+
+    test "pays gas in the first default fee token whose balance covers the gas budget" do
+      stub_balances(4217, %{@mach => 10_000_000, @ousd => @fee_budget - 1, @usdc_e => @fee_budget})
+
+      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @usdc_e
+      assert balance_reads() == [@mach, @ousd, @usdc_e]
+    end
+
+    test "pays gas in the first funded fee token when none covers the gas budget" do
+      stub_balances(4217, %{@mach => 10_000_000, @ousd => 0, @usdc_e => 5, @path_usd => 7})
+
+      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @usdc_e
+    end
+
+    test "falls back to pathUSD when no fee token is funded" do
+      stub_balances(4217, %{@mach => 10_000_000, @ousd => 0, @usdc_e => 0, @path_usd => 0})
+
+      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @path_usd
+    end
+
+    test "prefers pathUSD over a token below the gas budget when another balance cannot be read" do
+      stub_balances(4217, %{@mach => 10_000_000, @ousd => :error, @usdc_e => 5, @path_usd => 0})
+
+      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @path_usd
+    end
+
+    test "a charge whose currency is MACH pays gas in a stablecoin, not in MACH" do
+      stub_balances(4217, %{@ousd => @fee_budget})
+
+      assert fee_token_paid([currency: @mach, method_details: %{"chainId" => 4217}], @mainnet) == @ousd
+      assert balance_reads() == [@ousd]
+    end
+
+    test "the MACH address on a chain without a MACH deployment is an ordinary currency" do
+      stub_balances(1337, %{})
+      config = %{expected_chain_id: 1337}
+
+      assert fee_token_paid([currency: @mach, method_details: %{"chainId" => 1337}], config) == String.downcase(@mach)
+      assert balance_reads() == []
+    end
+
+    test "an explicit :fee_token wins and a sponsored MACH charge leaves the fee token empty" do
+      stub_balances(4217, %{@mach => 10_000_000})
+
+      assert fee_token_paid([currency: @token, method_details: @mach_route], Map.put(@mainnet, :fee_token, @token)) ==
+               @token
+
+      sponsored = challenge(currency: @token, method_details: Map.put(@mach_route, "feePayer", true))
+      assert {:ok, credential} = Tempo.pay(sponsored, Map.merge(provider_config(), @mainnet))
+      assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
+      assert Transaction.fee_token_empty?(tx)
+      assert balance_reads() == [@mach, @mach]
+    end
+  end
+
+  # refs/mppx/src/tempo/client/Charge.ts `assertChallengePolicy` /
+  # `parseMaxAmount`; refs/mpp-rs/src/client/tempo/provider.rs `check_policy`.
+  describe "pay/2 spending caps and currency allowlist" do
+    setup do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("a refused charge contacted the RPC") end)
+      :ok
+    end
+
+    defp capped(caps), do: Map.merge(provider_config(), Map.put_new(caps, :currencies, [String.upcase(@token)]))
+
+    test "refuses a charge above max_atomic_amount before any RPC call or signature" do
+      assert {:error, :amount_exceeds_max_atomic_amount} = Tempo.pay(challenge(), capped(%{max_atomic_amount: 1249}))
+      assert {:error, :amount_exceeds_max_atomic_amount} = Tempo.pay(challenge(), capped(%{max_atomic_amount: "1249"}))
+      refute Tempo.supports_challenge?(challenge(), capped(%{max_atomic_amount: 1249}))
+    end
+
+    test "refuses a charge above max_amount before any RPC call or signature" do
+      config = capped(%{max_amount: "0.001249", decimals: 6})
+
+      assert {:error, :amount_exceeds_max_amount} = Tempo.pay(challenge(), config)
+      refute Tempo.supports_challenge?(challenge(), config)
+    end
+
+    test "refuses a charge in a currency outside the allowlist, and every charge for an empty list" do
+      assert {:error, {:currency_not_allowed, @token}} =
+               Tempo.pay(challenge(), capped(%{currencies: [@path_usd]}))
+
+      assert {:error, {:currency_not_allowed, @token}} = Tempo.pay(challenge(), capped(%{currencies: []}))
+      refute Tempo.supports_challenge?(challenge(), capped(%{currencies: [@path_usd]}))
+    end
+
+    test "pays a charge at the caps in an allowlisted currency" do
+      stub_chain_id(@chain_id)
+      config = capped(%{max_atomic_amount: 1250, max_amount: "0.001250000", decimals: 6})
+
+      assert Tempo.supports_challenge?(challenge(), config)
+      assert {:ok, credential} = Tempo.pay(challenge(), config)
+      assert {:ok, _call} = payment_call(credential)
+    end
+
+    test "rejects caps without a currency allowlist and a max_amount that cannot be parsed exactly" do
+      uncapped = provider_config()
+
+      assert {:error, {:missing_config, :currencies}} = Tempo.pay(challenge(), Map.put(uncapped, :max_atomic_amount, 1))
+
+      assert {:error, {:missing_config, :currencies}} =
+               Tempo.pay(challenge(), Map.merge(uncapped, %{max_amount: "1", decimals: 6}))
+
+      assert {:error, {:missing_config, :decimals}} = Tempo.pay(challenge(), capped(%{max_amount: "1"}))
+      assert {:error, {:invalid_config, :decimals}} = Tempo.pay(challenge(), capped(%{max_amount: "1", decimals: -1}))
+
+      for max_amount <- ["1.0000001", "abc", "-1", 1] do
+        assert {:error, {:invalid_config, :max_amount}} =
+                 Tempo.pay(challenge(), capped(%{max_amount: max_amount, decimals: 6}))
+      end
+
+      for max_atomic_amount <- [-1, "1.5", 1.5] do
+        assert {:error, {:invalid_config, :max_atomic_amount}} =
+                 Tempo.pay(challenge(), capped(%{max_atomic_amount: max_atomic_amount}))
+      end
+
+      for currencies <- ["0x20c0", [:token]] do
+        assert {:error, {:invalid_config, :currencies}} = Tempo.pay(challenge(), capped(%{currencies: currencies}))
+      end
+    end
+  end
+
+  # refs/mppx/src/tempo/internal/simulation.ts `toClientError`; revert data as
+  # in refs/mppx/src/tempo/internal/simulation.test.ts
+  # (`SpendingLimitExceeded()` = 0x8a9e71ea, `InsufficientBalance(487, 20000,
+  # token)` = 0x832f98b5…) and as Moderato returns it (JSON-RPC code 3).
+  describe "pay/2 pre-signing simulation" do
+    @spending_limit_exceeded "0x8a9e71ea"
+    @insufficient_balance "0x832f98b5" <>
+                            String.pad_leading("1e7", 64, "0") <>
+                            String.pad_leading("4e20", 64, "0") <>
+                            String.pad_leading("20c0000000000000000000000000000000000001", 64, "0")
+
+    test "the selectors are the hashes of the Tempo error signatures" do
+      for {data, signature} <- [
+            {@spending_limit_exceeded, "SpendingLimitExceeded()"},
+            {@insufficient_balance, "InsufficientBalance(uint256,uint256,address)"}
+          ] do
+        selector = signature |> Onchain.Hash.keccak() |> binary_part(0, 4) |> Base.encode16(case: :lower)
+        assert String.starts_with?(data, "0x" <> selector)
+      end
+    end
+
+    test "returns spending_limit_exceeded instead of signing when the simulation reverts with SpendingLimitExceeded" do
+      stub_simulation(%{"error" => %{"code" => 3, "message" => "execution reverted", "data" => @spending_limit_exceeded}})
+      {:ok, address} = Onchain.Signer.address_from_key(Base.decode16!(@private_key))
+
+      assert Tempo.pay(challenge(), provider_config()) == {:error, {:spending_limit_exceeded, %{account: address}}}
+
+      sponsored = challenge(method_details: %{"chainId" => @chain_id, "feePayer" => true})
+      assert Tempo.pay(sponsored, provider_config()) == {:error, {:spending_limit_exceeded, %{account: address}}}
+    end
+
+    test "returns insufficient_balance instead of signing when the simulation reverts with InsufficientBalance" do
+      stub_simulation(%{"error" => %{"code" => 3, "message" => "execution reverted", "data" => @insufficient_balance}})
+      {:ok, address} = Onchain.Signer.address_from_key(Base.decode16!(@private_key))
+
+      assert Tempo.pay(challenge(), provider_config()) ==
+               {:error,
+                {:insufficient_balance,
+                 %{
+                   reason: "#{address} holds 487 of token #{@token}, but the payment requires 20000",
+                   available: 487,
+                   required: 20_000,
+                   token: @token
+                 }}}
+
+      route = challenge(method_details: %{"chainId" => @chain_id, "machineTokenEnabled" => true})
+      assert {:error, {:insufficient_balance, %{available: 487}}} = Tempo.pay(route, provider_config())
+    end
+
+    test "simulates the payment calls from the payer with zero fee fields and no fee token" do
+      test_pid = self()
+      stub_simulation(%{"result" => "0x"}, &send(test_pid, {:simulated, &1}))
+      {:ok, address} = Onchain.Signer.address_from_key(Base.decode16!(@private_key))
+
+      assert {:ok, credential} = Tempo.pay(challenge(), provider_config())
+      assert {:ok, tx} = Transaction.deserialize(credential.payload["signature"])
+      assert [%{to: to, input: input}] = tx.calls
+
+      assert_received {:simulated, [request, "latest"]}
+      refute_received {:simulated, _again}
+
+      assert request == %{
+               "from" => address,
+               "calls" => [
+                 %{
+                   "to" => "0x" <> Base.encode16(to, case: :lower),
+                   "value" => "0x0",
+                   "input" => "0x" <> Base.encode16(input, case: :lower)
+                 }
+               ],
+               "maxFeePerGas" => "0x0",
+               "maxPriorityFeePerGas" => "0x0",
+               "nonceKey" => "0x" <> String.duplicate("f", 64),
+               "validBefore" => "0x" <> String.downcase(Integer.to_string(tx_valid_before(tx), 16))
+             }
+    end
+
+    # refs/mppx/src/tempo/internal/simulation.ts `getRevertData` reads
+    # `error.data` and `error.data.data`.
+    test "reads the revert data nested in error.data.data" do
+      {:ok, address} = Onchain.Signer.address_from_key(Base.decode16!(@private_key))
+
+      stub_simulation(%{
+        "error" => %{"code" => 3, "message" => "reverted", "data" => %{"data" => @spending_limit_exceeded}}
+      })
+
+      assert Tempo.pay(challenge(), provider_config()) == {:error, {:spending_limit_exceeded, %{account: address}}}
+
+      stub_simulation(%{"error" => %{"code" => 3, "message" => "reverted", "data" => %{"data" => @insufficient_balance}}})
+
+      assert {:error, {:insufficient_balance, %{available: 487, required: 20_000, token: @token}}} =
+               Tempo.pay(challenge(), provider_config())
+    end
+
+    # refs/mppx/src/tempo/internal/simulation.ts `run` rethrows any error it
+    # cannot type, so nothing is signed.
+    test "any other failed simulation stops the payment with the node's error" do
+      for error <- [
+            %{"code" => 3, "message" => "execution reverted", "data" => "0xfc1faa65" <> String.duplicate("0", 64)},
+            %{"code" => 3, "message" => "execution reverted", "data" => "0x832f98b5"},
+            %{"code" => -32_000, "message" => "node busy"},
+            %{"code" => 3, "message" => "execution reverted", "data" => %{"data" => 1}}
+          ] do
+        stub_simulation(%{"error" => error})
+        assert Tempo.pay(challenge(), provider_config()) == {:error, {:simulation_failed, error}}
+
+        sponsored = challenge(method_details: %{"chainId" => @chain_id, "feePayer" => true})
+        assert Tempo.pay(sponsored, provider_config()) == {:error, {:simulation_failed, error}}
+      end
+    end
+
+    test "a simulation answer without a result stops the payment" do
+      stub_simulation(%{})
+      assert Tempo.pay(challenge(), provider_config()) == {:error, {:simulation_failed, 200}}
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        case Jason.decode!(body) do
+          %{"method" => "eth_call"} ->
+            conn |> Plug.Conn.put_status(503) |> Req.Test.json(%{"result" => "0x"})
+
+          request ->
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => "0xa5bf"})
+        end
+      end)
+
+      config = Map.update!(provider_config(), :req_options, &Keyword.put(&1, :retry, false))
+      assert Tempo.pay(challenge(), config) == {:error, {:simulation_failed, 503}}
+    end
+
+    test "a simulation the node cannot be reached for stops the payment" do
+      Req.Test.stub(__MODULE__, fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        case Jason.decode!(body) do
+          %{"method" => "eth_call"} ->
+            Req.Test.transport_error(conn, :econnrefused)
+
+          request ->
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => request["id"], "result" => "0xa5bf"})
+        end
+      end)
+
+      config = Map.update!(provider_config(), :req_options, &Keyword.put(&1, :retry, false))
+
+      assert {:error, {:simulation_failed, %Req.TransportError{reason: :econnrefused}}} =
+               Tempo.pay(challenge(), config)
     end
 
     test "a sponsored charge leaves the fee token empty without reading a balance" do
@@ -1178,7 +1484,9 @@ defmodule MPP.Client.Providers.TempoTest do
             "0x1079"
 
           "eth_call" ->
-            on_balance_read.()
+            # A balanceOf read names the token in `to`; the pre-signing
+            # simulation sends `calls`.
+            if match?([%{"to" => _token} | _block], request["params"]), do: on_balance_read.()
             "0x" <> (balance |> Integer.to_string(16) |> String.pad_leading(64, "0"))
         end
 
@@ -1237,6 +1545,27 @@ defmodule MPP.Client.Providers.TempoTest do
     after
       0 -> []
     end
+  end
+
+  # RPC that serves the test chain and answers the pre-signing simulation
+  # (`eth_call`) with `answer`, reporting its params to `on_simulation`.
+  defp stub_simulation(answer, on_simulation \\ fn _params -> :ok end) do
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+
+      answer =
+        case request do
+          %{"method" => "eth_call", "params" => params} ->
+            on_simulation.(params)
+            answer
+
+          _other ->
+            %{"result" => "0x" <> Integer.to_string(@chain_id, 16)}
+        end
+
+      Req.Test.json(conn, Map.merge(%{"jsonrpc" => "2.0", "id" => request["id"]}, answer))
+    end)
   end
 
   defp stub_chain_id(chain_id) do

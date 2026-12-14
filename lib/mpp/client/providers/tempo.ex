@@ -20,6 +20,19 @@ defmodule MPP.Client.Providers.Tempo do
       recipient must be in the list (case-insensitive / checksum-agnostic).
       A list that does not include the challenge's primary recipient is
       rejected before any signing.
+    * `:currencies` — optional allowlist of TIP-20 currency addresses the
+      provider pays in (case-insensitive). A charge in another currency is
+      `{:error, {:currency_not_allowed, currency}}`; an empty list refuses
+      every charge. Required with `:max_amount` and `:max_atomic_amount`,
+      which are denominated in the challenge currency.
+    * `:max_atomic_amount` — optional per-charge cap in base units of the
+      challenge currency (a non-negative integer or a string of digits). A
+      larger charge is `{:error, :amount_exceeds_max_atomic_amount}`.
+    * `:max_amount` — optional per-charge cap in display units (`"1.5"`),
+      parsed with `:decimals`, which it requires because a challenge does not
+      carry the currency's decimals. A value with more fractional digits than
+      `:decimals` is a config error, never rounded. A larger charge is
+      `{:error, :amount_exceeds_max_amount}`.
     * `:client_id` — optional attribution client identifier
     * `:machine_token_deployment` — `:mach` (default) or `:machine_usd` for
       servers that only accept the legacy route. `machineTokenEnabled` alone
@@ -31,16 +44,20 @@ defmodule MPP.Client.Providers.Tempo do
   Transaction tuning options accepted by `onchain_tempo` (`:gas_limit`,
   `:nonce`, `:nonce_key`, `:valid_before`, and `:valid_after`) may also be
   supplied. Charge transactions use Tempo's expiring nonce lane by default.
-  A caller-supplied `:valid_before` is still capped at the challenge `expires`
-  (mpp-rs #470): `0` means "unset" and becomes the expiry rather than an
-  uncapped envelope.
+  `validBefore` is an exclusive whole-second bound, so it is capped at the
+  second after the challenge `expires` (an expiry of `08:00:10.5Z` or
+  `08:00:10Z` caps it at `08:00:11`), which keeps the transaction valid as
+  long as the challenge (mppx #1042, mpp-rs #630). A caller-supplied
+  `:valid_before` is capped the same way (mpp-rs #470): `0` means "unset" and
+  becomes that cap rather than an uncapped envelope.
 
   Non-zero charges always produce a `type="transaction"` (pull) credential.
   A challenge whose `methodDetails.supportedModes` is present and does not
   list `"pull"` is declined before any RPC or signing (mpp-rs #455 / #470).
   Offers that request split transfers are declined because this provider builds
   a single-recipient payment. Challenge selection checks these constraints and
-  the configured chain and recipient pins before choosing an offer.
+  the configured chain, recipient, currency and amount limits before choosing
+  an offer, and `pay/2` checks them again before any RPC call or signature.
   Zero-amount charges use `type="proof"` and ignore `supportedModes`.
   The payment memo is `methodDetails.memo` when the challenge sets one (a
   `0x`-prefixed 32-byte hex value; anything else is `{:error, :invalid_memo}`),
@@ -96,8 +113,33 @@ defmodule MPP.Client.Providers.Tempo do
   cannot be read, or no other token with enough balance, keeps the charge
   currency. This follows mppx `payerFeeToken`
   (`src/tempo/internal/fee-token.ts`); the provider does not read the payer's
-  on-chain fee-token preference, and a machine-token charge pays gas in the
-  charge currency unless `:fee_token` is set.
+  on-chain fee-token preference.
+
+  MACH is recipient-restricted and cannot pay fees. A charge the payer funds
+  with MACH (the `:mach` machine-token route, or a charge whose currency is
+  MACH) pays gas in a default fee token instead: the first whose balance
+  covers the gas budget, else the first with any balance, else pathUSD. When
+  a balance cannot be read and none covers the budget, pathUSD is used. This
+  follows mppx `resolveFeeToken` for a machine-token charge
+  (`src/tempo/client/Charge.ts`); mpp-rs `resolve_fee_token` applies the same
+  rule over pathUSD and the chain default currency without the gas budget.
+  The `:machine_usd` route keeps the charge currency.
+
+  ## Pre-signing simulation
+
+  Before signing a non-zero charge the provider simulates the calls from the
+  payer with one `eth_call`. A revert the transaction would also hit on chain
+  stops the payment with nothing signed:
+
+    * `{:error, {:spending_limit_exceeded, %{account: address}}}` — the
+      signing access key has less spending limit left than the payment needs
+    * `{:error, {:insufficient_balance, %{reason: text, available: units, required: units, token: address}}}`
+      — the account holds too little of `token`
+
+  Any other failed simulation (another revert, a node error, a node that
+  cannot be reached) is `{:error, {:simulation_failed, reason}}`, where
+  `reason` is the JSON-RPC error object, the HTTP status, or the transport
+  error. Only a simulation that succeeds is signed.
 
   ## MACH shortfall
 
@@ -116,6 +158,7 @@ defmodule MPP.Client.Providers.Tempo do
   alias MPP.Client.PaymentProvider
   alias MPP.Client.Providers.Shared
   alias MPP.Client.Providers.Tempo.ProofRealm
+  alias MPP.Client.Providers.Tempo.Simulation
   alias MPP.Credential
   alias MPP.DID
   alias MPP.Intents.Charge
@@ -257,8 +300,10 @@ defmodule MPP.Client.Providers.Tempo do
     details = debit_charge_currency(charge.method_details || %{}, config)
 
     with {:ok, amount} <- parse_amount(charge.amount),
+         :ok <- ensure_allowed_currency(charge.currency, provider.currencies),
          :ok <- ensure_pull_supported(amount, details),
          :ok <- pin_recipients(charge, details, provider.expected_recipients),
+         :ok <- ensure_within_caps(amount, provider),
          :ok <- ensure_single_recipient(details),
          :ok <- ensure_counted_chain(details, config),
          {:ok, chain_id} <- resolve_chain_id(details, provider.expected_chain_id),
@@ -266,6 +311,25 @@ defmodule MPP.Client.Providers.Tempo do
       {:ok, %{amount: amount, charge: charge, details: details, chain_id: chain_id, calls: calls}}
     end
   end
+
+  # mppx `assertChallengePolicy` (refs/mppx/src/tempo/client/Charge.ts) and
+  # mpp-rs `check_policy` (refs/mpp-rs/src/client/tempo/provider.rs): the
+  # currency allowlist, then the raw cap, then the display-unit cap.
+  defp ensure_allowed_currency(_currency, nil), do: :ok
+
+  defp ensure_allowed_currency(currency, allowed) do
+    if is_binary(currency) and String.downcase(currency) in allowed,
+      do: :ok,
+      else: {:error, {:currency_not_allowed, currency}}
+  end
+
+  defp ensure_within_caps(amount, %{max_atomic_amount: max}) when is_integer(max) and amount > max,
+    do: {:error, :amount_exceeds_max_atomic_amount}
+
+  defp ensure_within_caps(amount, %{max_amount: max}) when is_integer(max) and amount > max,
+    do: {:error, :amount_exceeds_max_amount}
+
+  defp ensure_within_caps(_amount, _provider), do: :ok
 
   defp ensure_single_recipient(%{"splits" => splits}) when not is_nil(splits), do: {:error, :unsupported_splits}
   defp ensure_single_recipient(_details), do: :ok
@@ -335,6 +399,10 @@ defmodule MPP.Client.Providers.Tempo do
          {:ok, expected_chain_id} <- optional_chain_id(config[:expected_chain_id]),
          {:ok, expected_recipients} <- expected_recipients(config[:expected_recipients]),
          {:ok, client_id} <- optional_string(config[:client_id], :client_id),
+         {:ok, currencies} <- currencies(config[:currencies]),
+         {:ok, max_atomic_amount} <- max_atomic_amount(config[:max_atomic_amount]),
+         {:ok, max_amount} <- max_amount(config[:max_amount], config[:decimals]),
+         :ok <- require_currencies_for_caps(currencies, max_atomic_amount, max_amount),
          {:ok, trusted_proof_realms} <- trusted_proof_realms(config[:trusted_tempo_proof_realms]) do
       {:ok,
        %{
@@ -343,6 +411,9 @@ defmodule MPP.Client.Providers.Tempo do
          expected_chain_id: expected_chain_id,
          expected_recipients: expected_recipients,
          client_id: client_id,
+         currencies: currencies,
+         max_atomic_amount: max_atomic_amount,
+         max_amount: max_amount,
          trusted_proof_realms: trusted_proof_realms,
          fee_token: config[:fee_token],
          machine_token_deployment: config[:machine_token_deployment] || :mach,
@@ -435,29 +506,81 @@ defmodule MPP.Client.Providers.Tempo do
       })
       |> Map.to_list()
 
+    simulation = [
+      rpc_url: provider.rpc_url,
+      req_options: provider.req_options,
+      nonce_key: opts[:nonce_key],
+      valid_before: valid_before
+    ]
+
     if details["feePayer"] == true do
-      # Building fills gas over RPC, so the floor is checked before and after.
+      # Simulating and building go over RPC, so the floor is checked before and after.
       with :ok <- ensure_sponsorable(challenge, valid_before),
+           :ok <- Simulation.check(calls, address, simulation),
            {:ok, _signed} = built <- Builder.build_fee_payer_multicall(opts),
            :ok <- ensure_sponsorable(challenge, valid_before) do
         built
       end
     else
-      fee_token = provider.fee_token || payer_fee_token(payment, address, provider)
-      Builder.build_signed_multicall(Keyword.put(opts, :fee_token, fee_token))
+      with :ok <- Simulation.check(calls, address, simulation) do
+        fee_token = provider.fee_token || payer_fee_token(payment, address, provider)
+        Builder.build_signed_multicall(Keyword.put(opts, :fee_token, fee_token))
+      end
     end
   end
 
   # mppx `payerFeeToken` (refs/mppx/src/tempo/internal/fee-token.ts:126-138):
   # gas in the payment currency needs the amount plus gas, so a payer short of
   # both pays gas in the first other default fee token that covers the budget.
-  # A machine-token charge debits MACH, not the currency, and keeps it.
-  defp payer_fee_token(%{details: %{"machineTokenEnabled" => true}, charge: charge}, _address, _provider),
-    do: charge.currency
-
-  defp payer_fee_token(%{charge: %Charge{currency: currency}, amount: amount, chain_id: chain_id}, address, provider) do
-    fee_tokens = FeePayerPolicy.default_allowed_fee_tokens(chain_id)
+  defp payer_fee_token(
+         %{details: details, charge: %Charge{currency: currency}, chain_id: chain_id} = payment,
+         address,
+         provider
+       ) do
     rpc_opts = [rpc_url: provider.rpc_url, req_options: provider.req_options]
+
+    cond do
+      MachineToken.mach?(chain_id, currency) -> mach_fee_token(chain_id, address, rpc_opts)
+      details["machineTokenEnabled"] != true -> currency_fee_token(payment, address, rpc_opts)
+      provider.machine_token_deployment == :mach -> mach_fee_token(chain_id, address, rpc_opts)
+      # The machineUSD route debits machineUSD, not the currency, and keeps it.
+      true -> currency
+    end
+  end
+
+  # MACH is recipient-restricted and cannot pay fees, so a charge the payer
+  # funds with MACH pays gas in a default fee token: the first whose balance
+  # covers the gas budget, else the first with any balance. With nothing
+  # funded, or a balance that could not be read and none covering the budget,
+  # the fallback is pathUSD, the last default fee token (mppx `resolveFeeToken`
+  # with `prioritizeCandidates` and `fallbackFeeToken`,
+  # refs/mppx/src/tempo/internal/fee-token.ts, called for a machine-token
+  # charge in refs/mppx/src/tempo/client/Charge.ts; mpp-rs `resolve_fee_token`,
+  # refs/mpp-rs/src/client/tempo/charge/mod.rs, falls back to pathUSD as well).
+  defp mach_fee_token(chain_id, address, rpc_opts) do
+    fee_tokens = FeePayerPolicy.default_allowed_fee_tokens(chain_id)
+    path_usd = List.last(fee_tokens)
+
+    scan =
+      Enum.reduce_while(fee_tokens, {nil, false}, fn token, {funded, unread?} ->
+        case fee_token_balance(token, address, rpc_opts) do
+          {:ok, balance} when balance >= @default_fee_budget -> {:halt, token}
+          {:ok, 0} -> {:cont, {funded, unread?}}
+          {:ok, _below_budget} -> {:cont, {funded || token, unread?}}
+          :error -> {:cont, {funded, true}}
+        end
+      end)
+
+    case scan do
+      {nil, _unread?} -> path_usd
+      {_funded, true} -> path_usd
+      {funded, false} -> funded
+      covering -> covering
+    end
+  end
+
+  defp currency_fee_token(%{charge: %Charge{currency: currency}, amount: amount, chain_id: chain_id}, address, rpc_opts) do
+    fee_tokens = FeePayerPolicy.default_allowed_fee_tokens(chain_id)
 
     with true <- Enum.any?(fee_tokens, &Address.equal?(&1, currency)),
          {:ok, balance} when balance < amount + @default_fee_budget <- fee_token_balance(currency, address, rpc_opts) do
@@ -688,6 +811,61 @@ defmodule MPP.Client.Providers.Tempo do
     end
   end
 
+  defp currencies(nil), do: {:ok, nil}
+
+  defp currencies(list) when is_list(list) do
+    if Enum.all?(list, &is_binary/1),
+      do: {:ok, Enum.map(list, &String.downcase/1)},
+      else: {:error, {:invalid_config, :currencies}}
+  end
+
+  defp currencies(_other), do: {:error, {:invalid_config, :currencies}}
+
+  defp max_atomic_amount(nil), do: {:ok, nil}
+  defp max_atomic_amount(value) when is_integer(value) and value >= 0, do: {:ok, value}
+
+  defp max_atomic_amount(value) when is_binary(value) do
+    case parse_amount(value) do
+      {:ok, integer} -> {:ok, integer}
+      {:error, _reason} -> {:error, {:invalid_config, :max_atomic_amount}}
+    end
+  end
+
+  defp max_atomic_amount(_other), do: {:error, {:invalid_config, :max_atomic_amount}}
+
+  defp max_amount(nil, _decimals), do: {:ok, nil}
+
+  defp max_amount(value, decimals) when is_binary(value) and is_integer(decimals) and decimals >= 0 do
+    # Trailing fractional zeros are exact; digits beyond `decimals` would round
+    # the cap, so they are refused.
+    trimmed =
+      case String.split(value, ".", parts: 2) do
+        [integer, fraction] ->
+          case String.trim_trailing(fraction, "0") do
+            "" -> integer
+            fraction -> integer <> "." <> fraction
+          end
+
+        [integer] ->
+          integer
+      end
+
+    case MPP.Amount.parse_units(trimmed, decimals) do
+      {:ok, units} -> {:ok, String.to_integer(units)}
+      {:error, _reason} -> {:error, {:invalid_config, :max_amount}}
+    end
+  end
+
+  defp max_amount(value, nil) when is_binary(value), do: {:error, {:missing_config, :decimals}}
+  defp max_amount(value, _decimals) when is_binary(value), do: {:error, {:invalid_config, :decimals}}
+  defp max_amount(_value, _decimals), do: {:error, {:invalid_config, :max_amount}}
+
+  # Caps are denominated in the challenge currency, so they need a currency pin.
+  defp require_currencies_for_caps(nil, max_atomic_amount, max_amount)
+       when not is_nil(max_atomic_amount) or not is_nil(max_amount), do: {:error, {:missing_config, :currencies}}
+
+  defp require_currencies_for_caps(_currencies, _max_atomic_amount, _max_amount), do: :ok
+
   defp trusted_proof_realms(value) do
     case ProofRealm.normalize_pins(value) do
       {:ok, pins} -> {:ok, pins}
@@ -728,17 +906,19 @@ defmodule MPP.Client.Providers.Tempo do
     end
   end
 
-  # Cap every `validBefore` at challenge `expires`, including a caller-supplied
-  # value. `0` encodes "unset" and would otherwise outlive the challenge
-  # (refs/mpp-rs/src/client/tempo/charge/mod.rs `resolve_valid_before`).
+  # Cap every `validBefore`, including a caller-supplied value. `validBefore`
+  # is an exclusive whole-second bound, so the cap is the second after a
+  # (possibly fractional) challenge `expires`. `0` encodes "unset" and would
+  # otherwise outlive the challenge (refs/mpp-rs/src/client/tempo/charge/mod.rs
+  # `resolve_valid_before_at`; refs/mppx/src/tempo/client/Charge.ts `validBefore`).
   defp valid_before(challenge, requested) do
     default = System.os_time(:second) + @expiring_validity_seconds
     requested = requested || default
 
-    case {challenge_expires_unix(challenge), requested} do
+    case {valid_before_cap(challenge), requested} do
       {nil, requested} -> requested
-      {expires, 0} -> expires
-      {expires, requested} -> min(requested, expires)
+      {cap, 0} -> cap
+      {cap, requested} -> min(requested, cap)
     end
   end
 
@@ -768,11 +948,11 @@ defmodule MPP.Client.Providers.Tempo do
 
   defp challenge_expires_ms(_challenge), do: nil
 
-  defp challenge_expires_unix(%Challenge{expires: nil}), do: nil
+  defp valid_before_cap(%Challenge{expires: nil}), do: nil
 
-  defp challenge_expires_unix(%Challenge{expires: expires}) do
+  defp valid_before_cap(%Challenge{expires: expires}) do
     case DateTime.from_iso8601(expires) do
-      {:ok, datetime, _offset} -> DateTime.to_unix(datetime)
+      {:ok, datetime, _offset} -> DateTime.to_unix(datetime) + 1
       {:error, _reason} -> nil
     end
   end
