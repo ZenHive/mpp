@@ -4335,7 +4335,7 @@ shipped_in = "3ffed99d69237d1c25434863872f1320e939ea20"
 id = "157"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Expose the verified payer on payment success"
 scores = { d = 2, b = 5, u = 3 }
 markers = ["parallel"]
@@ -4343,8 +4343,14 @@ acceptance_criteria = ["After a successful Tempo, EVM and Stripe verification th
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mppx #1038 (b085cae) and mpp-rs #628 (cfa70bb) expose the verified payer (credential source / recovered sender) to the protected handler on success. MPP.Plug assigns only :mpp_receipt. Add a payer assign (and the equivalent in the MCP/JSON-RPC success context) populated only from verified data, never from unverified credential fields. 2026-11-20 sdk-delta-watch: for session credentials mppx #1300 (e2d81d0) and #1326 (b457436) accept a credential source only when it is the channel payer and the opening transaction's signature authenticates that payer (refs/mppx/src/tempo/session/server/CredentialVerification.ts assertCredentialSourceIsPayer / assertCredentialSourceCanSpend). Our session path does not read the credential source today; when this task exposes a payer for sessions, derive it from the channel payer under the same rule, never from the unverified source. 2026-11-25 sdk-delta-watch: mpp-rs #735 (3593ecc) also binds the source on legacy escrow opens and falls back to an on-chain keychain lookup when a key authorization proves nothing, treating a failed lookup as a retryable network error; #740 (4d005b2) names the funding payer from the descriptor as the credential source on the client. Same rule as noted above: derive the payer from verified chain data."
+implemented = "Expose verified payer via optional MPP.Method.verify_with_payer/2, Verifier.verify_with_payer/2-3, conn.assigns.mpp_payer, and 2-arity MCP/JSON-RPC/WS context.payer for Tempo, EVM, Stripe, and Session (179b0a8)"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
+done_at = "2026-12-14"
+shipped_in = "179b0a8"
 
 [[task]]
 id = "158"
