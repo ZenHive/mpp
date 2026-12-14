@@ -6806,7 +6806,7 @@
       "id": "159",
       "phase": 1,
       "bundle": "client-sdk",
-      "status": "pending",
+      "status": "done",
       "title": "Tempo client provider: spending caps, expiry rounding and MACH gas token",
       "scores": {
         "d": 4,
@@ -6828,9 +6828,15 @@
         "MACH-funded charge selects the stablecoin fee token per refs; Moderato :integration test pays one MACH charge",
         "Existing provider tests stay green"
       ],
+      "shipped_in": "acc1236",
       "body": "Client-side parity for MPP.Client.Providers.Tempo: (1) caller-configured max_amount / max_atomic_amount / currency allowlist refused before signing (mppx #1035 61b4c10, mpp-rs #629 8d27fac); (2) derive validBefore from a fractional challenge expires by rounding up to the next second, capped at the second after expiry (mppx #1042 68381a4, mpp-rs #630 eb0f55d); (3) for MACH-funded charges pay gas in a stablecoin rather than the charge currency (mpp-rs #616 09762dd). Verify constants against refs/mppx and refs/mpp-rs. 2026-11-20 sdk-delta-watch: (4) mppx #1293 (5e21a2e) simulates before signing and raises a typed SpendingLimitExceededError or InsufficientBalanceError when the gas estimate reverts with the access key's SpendingLimitExceeded or the token's InsufficientBalance, instead of signing a transaction that reverts on chain (refs/mppx/src/tempo/internal/simulation.ts, src/Errors.ts). Give the provider the same pre-signing check with specific errors.",
       "created_at": "2026-10-31",
+      "done_at": "2026-12-14",
       "scored_at": "2026-10-31",
+      "implemented": "Add spending caps/currency allowlist, fractional expires validBefore rounding, MACH stablecoin fee token selection, and fail-closed pre-signing simulation to MPP.Client.Providers.Tempo (acc1236)",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
       "cross_repo": []
     },
     {
@@ -8783,6 +8789,40 @@
       "delivered_by": "claude",
       "verified": true,
       "verified_by": "codex",
+      "cross_repo": []
+    },
+    {
+      "id": "215",
+      "phase": 1,
+      "bundle": "core-protocol",
+      "status": "pending",
+      "title": "Follow-up hardening from Tasks 157 and 159 reviews (Tempo client edge cases, session payer field, Moderato chain-pin test)",
+      "scores": {
+        "d": 3,
+        "b": 3,
+        "u": 2
+      },
+      "eff": 0.83,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [],
+      "depends_on": [],
+      "assignee": "codex",
+      "model": "gpt-6-astra",
+      "acceptance_criteria": [
+        "MPP.Client.Providers.Tempo.Simulation.check/3 returns a regular {:error, _} tuple instead of raising ArgumentError when given non-integer nonce_key or valid_before (regression test)",
+        "MPP.Client.Providers.Tempo re-checks challenge expiry after simulation for unsponsored charges, bounds integer max_atomic_amount/max_amount consistently to uint256, and checks chain pinning before spending caps/currency allowlist per mppx 61b4c10 (tests for each)",
+        "test/mpp/client/providers/tempo_machine_token_integration_test.exs chain-disagreement test uses a supported chain ID (e.g. 4217 instead of 1) so it exercises :rpc_chain_id_mismatch against live Moderato",
+        "MPP.Session.Channel carries a dedicated verified_payer field instead of stashing :verified_payer inside channel.proof, preserving payer attestation when settlement_proof is nil or a custom store enforces a fixed proof schema",
+        "CHANGELOG notes the MPP.Methods.Tempo.PaymentReplay {receipt, payer} tuple format for rolling deploys, and CLAUDE.md lists MPP.Methods.Tempo.SessionPayer and MPP.Client.Providers.Tempo.Simulation"
+      ],
+      "out_of_scope": [
+        "Task 193 accepted-payment struct",
+        "Live MACH funding on Moderato (faucet does not mint MACH)"
+      ],
+      "body": "Bundled non-blocking review NOTEs from Task 157 (179b0a8, rev-157) and Task 159 (acc1236, rev-159): (1) Simulation.check/3 in lib/mpp/client/providers/tempo/simulation.ex:117-122 raises ArgumentError on non-integer nonce_key/valid_before instead of returning an error tuple; (2) lib/mpp/client/providers/tempo.ex does not re-check expiry after simulation for unsponsored charges, allows integer max_atomic_amount/max_amount above uint256 while rejecting string inputs above uint256, and checks limits before chain pinning (mppx 61b4c10 checks chain first); (3) pre-existing test 'rejects a machineTokenEnabled challenge whose chain disagrees with live Moderato' in test/mpp/client/providers/tempo_machine_token_integration_test.exs fails on HEAD because chainId 1 triggers :unsupported_machine_token_chain before :rpc_chain_id_mismatch (use chainId 4217); (4) lib/mpp/session/actions.ex stashes :verified_payer inside channel.proof rather than a dedicated MPP.Session.Channel field; (5) document the PaymentReplay {receipt, payer} tuple rolling-deploy note in CHANGELOG.md and list SessionPayer + Simulation in CLAUDE.md.",
+      "created_at": "2026-12-14",
+      "scored_at": "2026-12-14",
       "cross_repo": []
     }
   ]

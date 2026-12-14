@@ -50,7 +50,7 @@
 | Task 156 `[P]` | ✅ | 🎁 **core-protocol** · Answer replayed credentials with invalid-challenge and stop the client from paying again [D:3/B:6/U:5 → Eff:1.83?] 🚀 |
 | Task 157 `[P]` | ✅ | 🎁 **core-protocol** · Expose the verified payer on payment success [D:2/B:5/U:3 → Eff:2.0?] 🎯 |
 | Task 158 `[P]` | ⬜ | 🎁 **stripe** · Standardize Stripe PaymentIntent analytics metadata [D:2/B:4/U:3 → Eff:1.75?] 🚀 |
-| Task 159 `[P]` | ⬜ | 🎁 **client-sdk** · Tempo client provider: spending caps, expiry rounding and MACH gas token [D:4/B:6/U:4 → Eff:1.25?] 📋 |
+| Task 159 `[P]` | ✅ | 🎁 **client-sdk** · Tempo client provider: spending caps, expiry rounding and MACH gas token [D:4/B:6/U:4 → Eff:1.25?] 📋 |
 | Task 160 `[P]` | ✅ | 🎁 **core-protocol** · Raise the credential token cap to the reference SDKs' 64 KiB [D:1/B:4/U:4 → Eff:4.0?] 🎯 |
 | Task 161 `[P]` | ⬜ | 🎁 **tempo** · Accept sponsored Tempo swaps that acquire only the shortfall [D:2/B:4/U:3 → Eff:1.75?] 🚀 |
 | Task 162 | ✅ | 🎁 **tempo** · Recover confirmed Tempo charges after ambiguous broadcast errors [D:4/B:6/U:4 → Eff:1.25?] 📋 |
@@ -96,6 +96,7 @@
 | Task 209 | ✅ | 🎁 **core-protocol** · Port the private hardening items from the 2026-12-11 upstream sweep [D:6/B:7/U:6 → Eff:1.08] 📋 |
 | Task 213 | ✅ | 🎁 **core-protocol** · Port the private hardening item from the 2026-12-12 upstream sweep [D:3/B:6/U:6 → Eff:2.0] 🎯 |
 | Task 214 | ✅ | 🎁 **core-protocol** · Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency [D:4/B:5/U:5 → Eff:1.25] 📋 |
+| Task 215 | ⬜ | 🎁 **core-protocol** · Follow-up hardening from Tasks 157 and 159 reviews (Tempo client edge cases, session payer field, Moderato chain-pin test) [D:3/B:3/U:2 → Eff:0.83] ⚠️ |
 <!-- TASKS:END -->
 
 ---
