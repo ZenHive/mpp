@@ -9,10 +9,11 @@ defmodule MPP.Discovery.PaymentInfo do
 
   use Descripex, namespace: "/discovery"
 
+  alias MPP.Challenge
+
   @amount_pattern ~r/^(0|[1-9][0-9]*)$/
   @offer_fields ~w(amount currency description intent method)
   @required_fields ~w(intent method amount)
-  @supported_intents ~w(charge session)
 
   @type offer :: %{
           required(String.t()) => String.t() | nil
@@ -78,7 +79,7 @@ defmodule MPP.Discovery.PaymentInfo do
   defp validate_offer(offer) when is_map(offer) do
     with :ok <- validate_fields(offer),
          :ok <- validate_required_fields(offer),
-         :ok <- validate_intent(offer["intent"]),
+         :ok <- Challenge.validate_intent(offer["intent"]),
          :ok <- validate_string(offer["method"], "method"),
          :ok <- validate_amount(offer["amount"]),
          :ok <- validate_optional_string(offer, "currency") do
@@ -101,9 +102,6 @@ defmodule MPP.Discovery.PaymentInfo do
       fields -> {:error, {:missing_fields, fields}}
     end
   end
-
-  defp validate_intent(intent) when intent in @supported_intents, do: :ok
-  defp validate_intent(_intent), do: {:error, :invalid_intent}
 
   defp validate_amount(nil), do: :ok
 

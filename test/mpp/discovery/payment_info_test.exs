@@ -60,6 +60,18 @@ defmodule MPP.Discovery.PaymentInfoTest do
       assert {:error, :invalid_payment_info} = PaymentInfo.parse("invalid")
     end
 
+    # mppx `intent: z.optional(z.string())` (refs/mppx/src/discovery/Discovery.ts:16)
+    # and mpp-rs `intent: String` (refs/mpp-rs/src/proxy/service.rs:99-100)
+    # accept any intent name; the rule is the challenge-side one.
+    test "keeps a custom intent" do
+      for intent <- ["subscribe", "payment plan"] do
+        offer = %{"intent" => intent, "method" => "tempo", "amount" => "1"}
+
+        assert {:ok, %{"offers" => [^offer]}} = PaymentInfo.parse(offer)
+        assert {:ok, %{"offers" => [^offer]}} = PaymentInfo.parse(%{"offers" => [offer]})
+      end
+    end
+
     test "reports the index and reason for an invalid offer" do
       valid = %{"intent" => "charge", "method" => "tempo", "amount" => "1"}
 
@@ -73,7 +85,11 @@ defmodule MPP.Discovery.PaymentInfoTest do
     test "enforces the discovery offer schema" do
       base = %{"intent" => "charge", "method" => "tempo", "amount" => "1"}
 
-      assert_invalid(base, "intent", "subscribe", :invalid_intent)
+      assert_invalid(base, "intent", "", :invalid_intent)
+      assert_invalid(base, "intent", nil, :invalid_intent)
+      assert_invalid(base, "intent", 42, :invalid_intent)
+      assert_invalid(base, "intent", <<0xFF>>, :invalid_intent)
+      assert_invalid(base, "intent", "charge|session", :invalid_intent)
       assert_invalid(base, "method", nil, {:invalid_string, "method"})
       assert_invalid(base, "amount", "01", :invalid_amount)
       assert_invalid(base, "amount", 1, :invalid_amount)

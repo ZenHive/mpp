@@ -354,6 +354,33 @@ defmodule MPP.Discovery.OpenApiTest do
       assert operation["responses"]["200"] == %{"description" => "Successful response"}
     end
 
+    test "generates a document for routes offering custom intents" do
+      for intent <- ["subscribe", "payment plan"] do
+        offer = %{"intent" => intent, "method" => "tempo", "amount" => "100"}
+
+        document =
+          OpenApi.generate(
+            info: %{title: "test-realm", version: "1.0.0"},
+            routes: [[method: :post, path: "/api/plan", payment: offer]]
+          )
+
+        operation = document["paths"]["/api/plan"]["post"]
+        assert operation["x-payment-info"]["offers"] == [offer]
+        assert Map.has_key?(operation["responses"], "402")
+      end
+    end
+
+    test "rejects an offer whose intent contains the HMAC separator" do
+      assert_raise ArgumentError, ~r/invalid_intent/, fn ->
+        OpenApi.generate(
+          info: %{title: "test-realm", version: "1.0.0"},
+          routes: [
+            [method: :post, path: "/api/plan", payment: %{"intent" => "a|b", "method" => "tempo", "amount" => "100"}]
+          ]
+        )
+      end
+    end
+
     test "rejects malformed parameters and unmatched path placeholders" do
       valid = valid_config()
       path_route = valid[:routes] |> hd() |> Keyword.put(:path, "/items/{id}")
