@@ -85,6 +85,7 @@ OSV carries both the `CVE-` and the `EEF-CVE-` alias.
 | `GHSA-997m-qqc7-78jr` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Tempo charge duplicate-send recovery trusted sponsored and gateway-classified duplicates without challenge attribution |
 | `GHSA-8vp9-4w6x-q253` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Tempo proof and session signature checks accepted a primitive root key after the account moved to a configurable-account configuration |
 | `GHSA-wvfm-h2f7-fmh6` | — (not requested: LOW-severity hardening) | LOW | 0.28.0 | Session credentials were not bound to the channel payer source, chain or escrow on later actions |
+| `GHSA-5jmh-v6c3-fgrj` | — (not requested: LOW-severity hardening) | LOW | 0.28.1 | Payment-aware HTTP and MCP clients paid again when a caller-attached `Payment` credential could not be read (oversized, malformed, or invalid shape) |
 
 The first three were reported by Kian Kai Ang (University of Sydney). CVE assignment for the
 remaining four was requested from the EEF CNA on 2026-08-18. The four 0.16.2 advisories
@@ -249,6 +250,7 @@ open-items note below).
 | mppx #1485 (commit 3a4e938) sponsored session transactions capped per payer | A payer using up a sponsor's fees with opens, top-ups and closes that capture nothing | Not applicable: the session layer sponsors and broadcasts nothing; open verification and close settlement are application callbacks (`verify_open`, `settle_close`) — `session/actions.ex` |
 | mppx #1479 (commit 3351a39) / #1481 (commit 866fcb1) / #1487 (commit 02bffea) / mpp-rs #832 (commit a8a85e4) proxy route matching, proxy body bounds, CLI dependencies | An encoded path priced as another route; an unbounded request body read without a credential | Not applicable: no proxy or CLI. `MPP.Plug` is mounted on a route the host router already matched on the decoded path, and a challenge is sent without reading the body |
 | mppx #1486 (commit 5b39cb7) Zone retries held back while a withdrawal is unresolved | A Zone payment paid twice | Not applicable: no Zone client |
+| mppx #1483 (commit 5636cb3) unreadable caller-attached credential treated as final | A caller-attached `Payment` credential over the size limit or undecodable retried with a fresh payment | An unreadable attached `Payment` credential (HTTP header or MCP `_meta`, including oversized headers and non-byte MCP bodies) returns the initial 402 / `-32042` unpaid (`GHSA-5jmh-v6c3-fgrj`, 0.28.1) — `client/transport/http.ex`, `client/req.ex`, `client/mcp.ex`, `headers.ex`; tested in `test/mpp/client/req_test.exs`, `test/mpp/client/mcp_test.exs`, `test/mpp/client/transport/http_test.exs` |
 
 ## 📋 Tracked as roadmap work (parity pending)
 
@@ -271,16 +273,18 @@ open-items note below).
 | Proofs from pre-authorized access keys (mppx #1465) | ✓ Task 210 (0.28.0): TIP-1165 pre-authorized access-key verification for zero-amount Tempo proofs |
 | Any replayed PaymentIntent reported as a replayed credential (mpp-rs #825) | ✓ Task 211 (0.28.0): `Idempotent-Replayed` checked before PaymentIntent status in `MPP.Methods.Stripe` |
 | No payment for a request whose body cannot be sent again (mppx #1484) | ✓ Task 212 (0.28.0): `MPP.Client.Req` skips paying non-replayable bodies; `MPP.Client.Spend` documents gas exclusion |
-| OUSD first in the default Tempo fee tokens (mppx #1491, commit c1ac9c8) | ✓ Task 214: `FeePayerPolicy.default_allowed_fee_tokens/1` returns `[OUSD, chain default, pathUSD]`; `MPP.Client.Providers.Tempo` falls back across default fee tokens when payer balance does not cover amount plus gas |
+| OUSD first in the default Tempo fee tokens (mppx #1491, commit c1ac9c8) | ✓ Task 214 (0.28.1): `FeePayerPolicy.default_allowed_fee_tokens/1` returns `[OUSD, chain default, pathUSD]`; `MPP.Client.Providers.Tempo` falls back across default fee tokens when payer balance does not cover amount plus gas |
 | Session integrity parity for published upstream advisories | 📋 **Task 50** (done) built the session machinery; residual hardening is tracked as counted open items, never enumerated here |
 
 ---
 
 ## Open hardening items
 
-**1 open item** as of 2026-12-12 (low, client side; private draft advisory, scheduled as Task 213).
+**0 open items** as of 2026-12-14.
 
-Previously resolved items: the five draft advisories from the 2026-12-09 and 2026-12-11 upstream sweeps (Tasks 197 and 209) shipped in 0.28.0 and were published the same day (`GHSA-3jq8-c4v9-8rgc`, `GHSA-m9cm-wcwc-4597`, `GHSA-997m-qqc7-78jr`, `GHSA-8vp9-4w6x-q253`, `GHSA-wvfm-h2f7-fmh6`).
+Previously resolved items: the low draft advisory from the 2026-12-12 upstream sweep (Task 213) shipped in 0.28.1 and was published the same day (`GHSA-5jmh-v6c3-fgrj`).
+
+Earlier: the five draft advisories from the 2026-12-09 and 2026-12-11 upstream sweeps (Tasks 197 and 209) shipped in 0.28.0 and were published the same day (`GHSA-3jq8-c4v9-8rgc`, `GHSA-m9cm-wcwc-4597`, `GHSA-997m-qqc7-78jr`, `GHSA-8vp9-4w6x-q253`, `GHSA-wvfm-h2f7-fmh6`).
 
 Earlier: the low draft advisory from the 2026-11-25 upstream sweep shipped in 0.24.0 and was published the same day (`GHSA-4gjv-hw6c-9pxh`: per-issuance challenge nonce, mppx #1273 / mpp-rs #718 — `MPP.Challenge.Meta`, `require_challenge_nonce/2` in `tempo.ex`).
 
