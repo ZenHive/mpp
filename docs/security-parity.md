@@ -15,7 +15,7 @@ our unpatched weaknesses in a deployed, money-handling library would be an attac
 **Source basis.** The reference clones in `refs/` are shallow (mpp-rs 72 commits, mppx 174,
 mpp-specs 24, truncated ~2026-03). The **four published advisories below (2026-03-26) are the
 authoritative historical security record**; every named fix falls inside the visible window, so
-the parity set is well-bounded. Last full audit: 2026-06-30; last sdk-delta-watch sweep: 2026-11-12.
+the parity set is well-bounded. Last full audit: 2026-06-30; last sdk-delta-watch sweep: 2026-12-14.
 
 ---
 
@@ -251,6 +251,9 @@ open-items note below).
 | mppx #1479 (commit 3351a39) / #1481 (commit 866fcb1) / #1487 (commit 02bffea) / mpp-rs #832 (commit a8a85e4) proxy route matching, proxy body bounds, CLI dependencies | An encoded path priced as another route; an unbounded request body read without a credential | Not applicable: no proxy or CLI. `MPP.Plug` is mounted on a route the host router already matched on the decoded path, and a challenge is sent without reading the body |
 | mppx #1486 (commit 5b39cb7) Zone retries held back while a withdrawal is unresolved | A Zone payment paid twice | Not applicable: no Zone client |
 | mppx #1483 (commit 5636cb3) unreadable caller-attached credential treated as final | A caller-attached `Payment` credential over the size limit or undecodable retried with a fresh payment | An unreadable attached `Payment` credential (HTTP header or MCP `_meta`, including oversized headers and non-byte MCP bodies) returns the initial 402 / `-32042` unpaid (`GHSA-5jmh-v6c3-fgrj`, 0.28.1) — `client/transport/http.ex`, `client/req.ex`, `client/mcp.ex`, `headers.ex`; tested in `test/mpp/client/req_test.exs`, `test/mpp/client/mcp_test.exs`, `test/mpp/client/transport/http_test.exs` |
+| mppx #1494 (commit 984289a) / mpp-rs #838 (commit d7996df) explicit Tempo charge memos and sponsored pull attribution | A route specifying `methodDetails.memo` accepting a transfer with another or missing memo, or substituting attribution | Server-side explicit `"memo"` is not supported: `validate_config!/1` raises on `"memo"`, `challenge_method_details/1` never emits it, and verification ignores a legacy `"memo"` key rather than weakening attribution; `transaction_memo_policy/2` already makes attribution optional for sponsored pulls without a body digest, and zero-amount proofs ignore memos — `methods/tempo.ex:318,633-640,1865-1866` |
+| mpp-rs #840 (commit b64e1a5) refuse Zone credentials on memo challenges | A Zone withdrawal accepted on a challenge carrying a server memo, or `push` advertised alongside a memo | Not applicable: no Tempo `zone` credential path (server-side Zone support is Task 181), and server routes refuse static `"memo"` at init — `methods/tempo.ex:318,633-640` |
+| mpp-rs #842 (commit 9b9bda2) stray quotes in `WWW-Authenticate` vs credential lists | A `Payment` scheme found inside a stray quoted-string in `WWW-Authenticate`, or a stray quote hiding a second credential in `Authorization` | `SchemeSplitter.find_boundaries/5` already tracks quoted-string state on any `"` in `WWW-Authenticate` (and `parse_auth_params/1` rejects quoted param names), while `Headers.skip_element/1` keeps stray quotes as word characters in credential lists so a stray quote cannot hide a second `Payment` credential from `select_payment_credential/3`; no HTTP proxy here — `headers/scheme_splitter.ex:48-59`, `headers.ex:435-463` |
 
 ## 📋 Tracked as roadmap work (parity pending)
 
