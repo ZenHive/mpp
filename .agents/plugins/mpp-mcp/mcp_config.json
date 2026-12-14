@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "tidewave": {
+      "url": "http://127.0.0.1:4008/tidewave/mcp"
+    },
+    "harness": {
+      "url": "http://127.0.0.1:4018/harness/mcp"
+    },
+    "harness_tidewave": {
+      "url": "http://127.0.0.1:4018/tidewave/mcp"
+    }
+  }
+}
