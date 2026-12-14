@@ -6,6 +6,13 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 
 ---
 
+## [0.28.1] — 2026-12-14
+
+### Changed
+
+- **Tempo default fee tokens lead with OUSD** (mppx #1491). `MPP.Methods.Tempo.FeePayerPolicy.default_allowed_fee_tokens/1` now returns `[OUSD, chain default currency, pathUSD]` (deduplicated) so hosted fee payers paying gas in OUSD are accepted by default, while explicit `fee_payer_allowed_fee_tokens` overrides continue unchanged. When `:fee_token` is unset, `MPP.Client.Providers.Tempo` pays gas in the charge currency when the payer balance covers `amount + 50_000` base units, otherwise falls back to the first default fee token whose balance covers `50_000` (keeping the charge currency if a balance read fails).
+- **Hardened HTTP and MCP client payment retry handling** so initial payment-required responses on caller-attached credentials follow the reference client's final-response rules.
+
 ## [0.28.0] — 2026-12-11
 
 ### Added
