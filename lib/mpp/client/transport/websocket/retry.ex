@@ -257,8 +257,7 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   # A receipt settles the sent credential. Provider work still running keeps
   # its in-flight flag, so it cannot be started a second time.
   def transition(%__MODULE__{} = state, :receipt) do
-    {:continue,
-     %{state | awaiting_receipt?: false, receipt_deadline: :off, settled_push_pending?: false, payment_progressed?: false}}
+    {:continue, clear_pending_payment(state)}
   end
 
   def transition(%__MODULE__{receipt_deadline: :progressing} = state, :unacknowledged_receipt) do
@@ -300,8 +299,7 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   end
 
   def transition(%__MODULE__{awaiting_receipt?: true} = state, :challenge) do
-    {:continue,
-     %{state | awaiting_receipt?: false, receipt_deadline: :off, settled_push_pending?: false, payment_progressed?: false}}
+    {:continue, clear_pending_payment(state)}
   end
 
   def transition(%__MODULE__{} = state, :challenge), do: {:continue, state}
@@ -310,16 +308,7 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   def transition(%__MODULE__{} = state, :provider_error), do: latch(state, :provider_error)
   # The server rejected whatever was pending.
   def transition(%__MODULE__{} = state, :server_error) do
-    latch(
-      %{
-        state
-        | awaiting_receipt?: false,
-          receipt_deadline: :off,
-          settled_push_pending?: false,
-          payment_progressed?: false
-      },
-      :server_error
-    )
+    latch(clear_pending_payment(state), :server_error)
   end
 
   def transition(%__MODULE__{} = state, :malformed_frame), do: latch(state, :malformed_frame)
@@ -493,6 +482,16 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
     do: %{state | receipt_deadline: :progressing, payment_progressed?: true}
 
   defp progress(state), do: state
+
+  defp clear_pending_payment(state) do
+    %{
+      state
+      | awaiting_receipt?: false,
+        receipt_deadline: :off,
+        settled_push_pending?: false,
+        payment_progressed?: false
+    }
+  end
 
   defp latch(state, reason) do
     {{:fatal, reason},
