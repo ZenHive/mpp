@@ -725,6 +725,17 @@ defmodule MPP.McpTest do
     end
   end
 
+  test "payment_expired? recognizes the exact problem type in errors and payment-required metadata" do
+    error = Mcp.verification_failed_error(sample_challenge(), Errors.new(:payment_expired, "expired"))
+    assert error["data"]["problem"]["type"] == "https://paymentauth.org/problems/payment-expired"
+    assert Mcp.payment_expired?(error)
+    assert Mcp.payment_expired?(%{"error" => error})
+    assert Mcp.payment_expired?(%{"result" => %{"_meta" => %{Mcp.payment_required_meta_key() => error["data"]}}})
+    refute Mcp.invalid_challenge?(error)
+    refute Mcp.payment_expired?(put_in(error, ["data", "problem", "type"], "payment-expired"))
+    refute Mcp.payment_expired?(Mcp.payment_required_error(sample_challenge()))
+  end
+
   describe "rechallenge?/1" do
     test "returns true for -32043 with a parseable challenge list" do
       error = Mcp.verification_failed_error(sample_challenge(), Errors.new(:verification_failed, "bad"))

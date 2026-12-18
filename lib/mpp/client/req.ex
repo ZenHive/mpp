@@ -336,6 +336,7 @@ defmodule MPP.Client.Req do
       mpp_record_send: &record_send/1
     )
     |> keep_paid_response_on_decode_error()
+    |> Req.Request.prepend_response_steps(mpp_receipt: &check_receipt/1)
     |> Req.Request.append_response_steps(mpp_payment: &handle_payment/1)
   end
 
@@ -543,6 +544,24 @@ defmodule MPP.Client.Req do
 
   defp decode_response(pair), do: Req.Steps.decode_body(pair)
 
+  # A receipt on a charge is reconciliation evidence even when it cannot be decoded.
+  defp check_receipt({request, %Req.Response{status: 402} = response} = pair) do
+    with [_ | _] <- Req.Response.get_header(response, "payment-receipt"),
+         {provider, %{challenge: %{intent: "charge"}} = credential} <-
+           Req.Request.get_private(request, :mpp_paid_send) ||
+             {Req.Request.get_private(request, :mpp_client).provider, attached_payment(request, response)} do
+      error =
+        PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) ||
+          PaymentOutcomeUnknownError.new(provider, credential, response: response)
+
+      Req.Request.halt(request, error)
+    else
+      _ -> pair
+    end
+  end
+
+  defp check_receipt(pair), do: pair
+
   defp handle_payment({request, %Req.Response{status: 402} = response}) do
     config = Req.Request.get_private(request, :mpp_client)
     retries = Req.Request.get_private(request, :mpp_payment_retries, 0)
@@ -582,6 +601,12 @@ defmodule MPP.Client.Req do
   defp pay_and_retry(request, response, config, retries, problem) do
     provider = Spend.selection_provider(config.spend, config.provider)
 
+    resend_only =
+      Req.Request.get_private(request, :mpp_resend_only, false) or
+        (retries > 0 and problem == :payment_expired)
+
+    retry_mode = if resend_only, do: :resend_only, else: problem
+
     with :ok <- ensure_resendable_body(request, config, response),
          :ok <- ensure_https(request),
          :ok <- ensure_same_origin(request),
@@ -589,7 +614,7 @@ defmodule MPP.Client.Req do
          {:ok, selection} <- selection_for(request, config),
          {:ok, challenges} <- fetch_challenges(request, response, retries),
          {:ok, challenge} <- select_or_passthrough(challenges, provider, selection, retries, response),
-         {:ok, credential} <- retry_credential(request, response, config, challenge, problem) do
+         {:ok, credential} <- retry_credential(request, response, config, challenge, retry_mode) do
       paid =
         request
         |> HTTP.set_credential(credential)
@@ -597,6 +622,7 @@ defmodule MPP.Client.Req do
         # A resend could be answered with a fresh challenge and be paid again.
         |> Req.Request.put_option(:retry, false)
         |> Req.Request.put_private(:mpp_payment_retries, retries + 1)
+        |> Req.Request.put_private(:mpp_resend_only, resend_only)
         |> Req.Request.put_private(:mpp_paid_send, {provider, credential})
         |> observe_paid_send_last()
 
@@ -617,22 +643,27 @@ defmodule MPP.Client.Req do
     end
   end
 
-  defp retry_credential(request, response, config, challenge, problem) do
+  defp retry_credential(request, response, config, challenge, retry_mode) do
     case Req.Request.get_private(request, :mpp_paid_send) do
-      {_provider, previous} -> retry_after_paid_send(previous, request, response, config, challenge, problem)
+      {_provider, previous} -> retry_after_paid_send(previous, request, response, config, challenge, retry_mode)
       nil -> pay(request, config, challenge)
     end
   end
 
-  defp retry_after_paid_send(previous, request, response, config, challenge, problem) do
+  defp retry_after_paid_send(previous, request, response, config, challenge, retry_mode) do
+    same_challenge = Map.delete(previous.challenge, :description) == Map.delete(challenge, :description)
+
     cond do
       error = PaymentOutcomeUnknownError.from_broadcast_credential(previous, response) ->
         {:error, error}
 
-      Map.delete(previous.challenge, :description) == Map.delete(challenge, :description) ->
+      retry_mode == :resend_only ->
+        if same_challenge, do: {:ok, previous}, else: {:passthrough, response}
+
+      same_challenge ->
         with {:ok, _requirement} <- Spend.check(config.spend, challenge), do: {:ok, previous}
 
-      problem == :unclassified or head?(request) ->
+      retry_mode == :unclassified or head?(request) ->
         {:passthrough, response}
 
       true ->

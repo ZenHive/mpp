@@ -91,6 +91,7 @@ defmodule MPP.Mcp do
   @invalid_params_types Enum.map([:malformed_credential, :invalid_payload], &Errors.new(&1, "").type)
   @internal_error_type Errors.new(:internal_payment_error, "").type
   @invalid_challenge_type Errors.new(:invalid_challenge, "").type
+  @payment_expired_type Errors.new(:payment_expired, "").type
 
   # Metadata key for credentials in params._meta
   @credential_meta_key "org.paymentauth/credential"
@@ -503,15 +504,21 @@ defmodule MPP.Mcp do
   the challenges it carries (mppx `mcp/client/McpClient.ts` `isInvalidChallenge`).
   """
   @spec invalid_challenge?(map()) :: boolean()
-  def invalid_challenge?(%{"data" => %{"problem" => %{"type" => @invalid_challenge_type}}}), do: true
-  def invalid_challenge?(%{"error" => error}) when is_map(error), do: invalid_challenge?(error)
-  def invalid_challenge?(%{"result" => result}) when is_map(result), do: invalid_challenge?(result)
+  def invalid_challenge?(%{} = response), do: problem?(response, @invalid_challenge_type)
 
-  def invalid_challenge?(%{
-        "_meta" => %{@payment_required_meta_key => %{"problem" => %{"type" => @invalid_challenge_type}}}
-      }), do: true
+  api(:payment_expired?, "Check for a payment-expired problem in an MCP error or tool result.",
+    params: [response: [kind: :value, description: "JSON-RPC response, error object, or tool result"]],
+    returns: %{type: :boolean, description: "Whether the payment problem is payment-expired"}
+  )
 
-  def invalid_challenge?(%{}), do: false
+  @spec payment_expired?(map()) :: boolean()
+  def payment_expired?(%{} = response), do: problem?(response, @payment_expired_type)
+
+  defp problem?(%{"data" => %{"problem" => %{"type" => type}}}, type), do: true
+  defp problem?(%{"error" => error}, type) when is_map(error), do: problem?(error, type)
+  defp problem?(%{"result" => result}, type) when is_map(result), do: problem?(result, type)
+  defp problem?(%{"_meta" => %{@payment_required_meta_key => %{"problem" => %{"type" => type}}}}, type), do: true
+  defp problem?(%{}, _type), do: false
 
   api(
     :extract_challenges,

@@ -531,6 +531,147 @@ defmodule MPP.Client.MCPTest do
       refute_received {:approval, _}
     end
 
+    test "payment-expired answering a caller credential permits a fresh payment" do
+      original = %Credential{challenge: make_challenge("stripe"), payload: %{"spt" => "caller"}}
+      attached = ClientTransportMCP.set_credential(json_rpc_request(), original)
+      offer = make_challenge("demo")
+      expired = Mcp.verification_failed_error(offer, MPP.Errors.new(:payment_expired, "expired"))
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+
+      send_fun = fn
+        ^attached ->
+          %{"error" => expired}
+
+        paid ->
+          assert {:ok, %Credential{challenge: ^offer}} = ClientTransportMCP.get_credential(paid)
+          %{"result" => "paid"}
+      end
+
+      assert {:ok, %{"result" => "paid"}} = ClientMCP.call(client, attached, send_fun)
+      assert_received {:paid, "demo", _}
+      refute_received {:paid, _, _}
+    end
+
+    test "a failed payment-expired resend preserves the credential and cause" do
+      challenge = make_challenge("demo")
+      expired = Mcp.verification_failed_error(challenge, MPP.Errors.new(:payment_expired, "expired"))
+      request = json_rpc_request()
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+
+      for cause <- [RuntimeError.exception("connection lost"), :closed] do
+        send_fun = fn
+          ^request ->
+            Mcp.payment_required_error(challenge)
+
+          paid ->
+            case Process.put({:paid_request, cause}, paid) do
+              nil ->
+                send(self(), ClientTransportMCP.get_credential(paid))
+                %{"error" => expired}
+
+              ^paid ->
+                if is_exception(cause), do: raise(cause), else: cause
+            end
+        end
+
+        assert {:error, %PaymentOutcomeUnknownError{cause: ^cause, challenge: ^challenge, credential: credential}} =
+                 ClientMCP.call(client, request, send_fun)
+
+        assert_received {:ok, ^credential}
+        assert_received {:paid, "demo", _}
+        refute_received {:paid, _, _}
+      end
+    end
+
+    test "payment-expired resends after expiry without another approval or budget debit" do
+      expires = DateTime.utc_now() |> DateTime.add(500, :millisecond) |> DateTime.to_iso8601()
+      challenge = %{make_challenge("demo") | expires: expires}
+      Process.send_after(self(), :expired, 510)
+      required = Mcp.payment_required_error(challenge)
+      expired = Mcp.verification_failed_error(challenge, MPP.Errors.new(:payment_expired, "expired"))
+      terminal = Mcp.verification_failed_error(challenge, MPP.Errors.new(:verification_failed, "failed"))
+      budget = start_supervised!({Budget, total: %{network: "demo", asset: "usd", amount: 1_000}})
+
+      client =
+        ClientMCP.new(
+          provider: {DemoProvider, %{test_pid: self()}},
+          budget: budget,
+          on_payment_required: fn _challenge ->
+            send(self(), :approved)
+            true
+          end
+        )
+
+      request = json_rpc_request()
+
+      send_fun = fn
+        ^request ->
+          required
+
+        paid ->
+          case Process.put(:paid_request, paid) do
+            nil ->
+              assert_receive :expired, 2000
+              assert {:error, :challenge_expired} = MPP.Client.Spend.check(client.spend, challenge)
+              %{"error" => expired}
+
+            ^paid ->
+              terminal
+          end
+      end
+
+      assert {:ok, ^terminal} = ClientMCP.call(client, request, send_fun)
+      assert Budget.spent(budget).amount == 1_000
+      assert_received :approved
+      refute_received :approved
+      assert_received {:paid, "demo", _}
+      refute_received {:paid, _, _}
+    end
+
+    test "payment-expired returns a different offer unchanged, including a changed challenge with the same id" do
+      challenge = make_challenge("demo")
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+      request = json_rpc_request()
+
+      for offer <- [[%{challenge | id: "other"}], [%{challenge | realm: "other.example"}], []] do
+        expired = Mcp.verification_failed_error(offer, MPP.Errors.new(:payment_expired, "expired"))
+        response = %{"error" => expired}
+
+        send_fun = fn
+          ^request ->
+            Mcp.payment_required_error(challenge)
+
+          _paid ->
+            send(self(), :sent)
+            response
+        end
+
+        assert {:ok, ^response} = ClientMCP.call(client, request, send_fun)
+        assert_received :sent
+        refute_received :sent
+        assert_received {:paid, "demo", _}
+        refute_received {:paid, _, _}
+      end
+    end
+
+    test "payment-expired in result metadata permits an unchanged resend" do
+      challenge = make_challenge("demo")
+      expired = Mcp.verification_failed_error(challenge, MPP.Errors.new(:payment_expired, "expired"))
+      response = %{"result" => %{"_meta" => %{Mcp.payment_required_meta_key() => expired["data"]}}}
+      assert ClientTransportMCP.payment_expired?(response)
+      request = json_rpc_request()
+
+      send_fun = fn
+        ^request -> Mcp.payment_required_error(challenge)
+        paid -> if Process.put(:paid_request, paid), do: %{"result" => "done"}, else: response
+      end
+
+      client = ClientMCP.new(provider: {DemoProvider, %{test_pid: self()}})
+      assert {:ok, %{"result" => "done"}} = ClientMCP.call(client, request, send_fun)
+      assert_received {:paid, "demo", _}
+      refute_received {:paid, _, _}
+    end
+
     # refs/mppx/src/mcp/client/McpClient.ts: invalid-challenge answering the
     # credential just sent can mean it was already settled, so the result is final.
     test "pays once when a -32043 with challenges carries an invalid-challenge problem" do

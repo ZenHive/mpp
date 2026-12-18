@@ -52,6 +52,7 @@ defmodule MPP.Client.Transport.HTTP do
   alias MPP.X402
   alias MPP.X402.Headers, as: X402Headers
 
+  @payment_expired_type MPP.Errors.new(:payment_expired, "").type
   @invalid_challenge_type MPP.Errors.new(:invalid_challenge, "").type
 
   api(:payment_required?, "Return true if the HTTP response is a 402 Payment Required.",
@@ -88,9 +89,10 @@ defmodule MPP.Client.Transport.HTTP do
   def invalid_challenge?(response), do: payment_problem(response) == :invalid_challenge
 
   @doc false
-  @spec payment_problem(Req.Response.t()) :: :invalid_challenge | :other | :unclassified
+  @spec payment_problem(Req.Response.t()) :: :invalid_challenge | :payment_expired | :other | :unclassified
   def payment_problem(%Req.Response{body: body} = response) do
     case problem_json?(response) && problem_type(body) do
+      @payment_expired_type -> :payment_expired
       @invalid_challenge_type -> :invalid_challenge
       type when is_binary(type) and type != "" -> :other
       _ -> :unclassified
@@ -137,8 +139,9 @@ defmodule MPP.Client.Transport.HTTP do
 
   @doc false
   @spec attached_payment(Req.Request.t(), Req.Response.t()) ::
-          PaymentOutcomeUnknownError.t() | :unreadable | :present | nil
+          Credential.t() | PaymentOutcomeUnknownError.t() | :unreadable | :present | nil
   def attached_payment(request, response) do
+    receipt = response.status == 402 and Req.Response.get_header(response, "payment-receipt") != []
     headers = Req.Request.get_header(request, "payment-authorization") ++ Req.Request.get_header(request, "authorization")
 
     headers
@@ -146,6 +149,9 @@ defmodule MPP.Client.Transport.HTTP do
     |> Stream.concat([request])
     |> Stream.map(&decode_candidate/1)
     |> Enum.reduce_while(nil, fn
+      {:ok, %{challenge: %{intent: "charge"}} = credential}, _status when receipt ->
+        {:halt, credential}
+
       {:ok, credential}, status ->
         case PaymentOutcomeUnknownError.from_broadcast_credential(credential, response) do
           nil -> {:cont, status || :present}

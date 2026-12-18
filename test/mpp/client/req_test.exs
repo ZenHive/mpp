@@ -9,6 +9,7 @@ defmodule MPP.Client.ReqTest do
   alias MPP.Client.PaymentProvider
   alias MPP.Client.Providers.Tempo
   alias MPP.Client.Req, as: ClientReq
+  alias MPP.Client.Spend
   alias MPP.Client.Transport.HTTP
   alias MPP.Credential
   alias MPP.Demo.Router
@@ -1155,6 +1156,235 @@ defmodule MPP.Client.ReqTest do
 
       assert HTTP.invalid_challenge?(response)
       refute_received {:paid, _}
+    end
+
+    test "a receipt on a 402 preserves the caller's charge and its derived hash" do
+      challenge = make_challenge("tempo")
+      credential = %Credential{challenge: challenge, payload: %{"type" => "transaction", "hash" => "0xdef"}}
+      valid = Headers.format_receipt(MPP.Receipt.new(method: "tempo", reference: "tx"))
+
+      for receipt <- [valid, "malformed!", ""] do
+        plug = fn conn ->
+          conn
+          |> Plug.Conn.put_resp_header("payment-receipt", receipt)
+          |> replay_answer(challenge_header("tempo"))
+        end
+
+        req = client(plug, provider: {HashProvider, %{test_pid: self()}})
+
+        assert {:error,
+                %PaymentOutcomeUnknownError{
+                  credential: ^credential,
+                  challenge: ^challenge,
+                  transaction_hash: "0xdef",
+                  response: %{status: 402} = response
+                }} =
+                 Req.get(req,
+                   url: "https://example.com",
+                   headers: [{"authorization", Headers.format_credential(credential)}]
+                 )
+
+        assert Req.Response.get_header(response, "payment-receipt") == [receipt]
+        refute_received {:paid, _}
+      end
+    end
+
+    test "a receipt on a paid 402 keeps the charge committed even at the retry limit" do
+      for {method, provider, hash, receipt, retries} <- [
+            {"stripe", StripeProvider, nil, "malformed!", 3},
+            {"tempo", HashProvider, "0xabc", Headers.format_receipt(MPP.Receipt.new(method: "tempo", reference: "tx")), 1}
+          ] do
+        challenge = make_challenge(method)
+        budget = start_supervised!({Budget, total: %{network: method, asset: "usd", amount: 2000}}, id: method)
+
+        plug = fn conn ->
+          conn = Plug.Conn.put_resp_header(conn, "www-authenticate", Headers.format_challenge(challenge))
+
+          case Plug.Conn.get_req_header(conn, "authorization") do
+            [] ->
+              Plug.Conn.send_resp(conn, 402, "")
+
+            [sent] ->
+              send(self(), {:sent, sent})
+              conn |> Plug.Conn.put_resp_header("payment-receipt", receipt) |> Plug.Conn.send_resp(402, "pending")
+          end
+        end
+
+        req = client(plug, provider: {provider, %{test_pid: self()}}, budget: budget, max_payment_retries: retries)
+
+        assert {:error,
+                %PaymentOutcomeUnknownError{
+                  credential: credential,
+                  challenge: ^challenge,
+                  transaction_hash: ^hash,
+                  response: %{status: 402, body: "pending"} = response
+                }} =
+                 Req.get(req, url: "https://example.com")
+
+        assert Req.Response.get_header(response, "payment-receipt") == [receipt]
+        assert_received {:sent, sent}
+        assert Headers.format_credential(credential) == sent
+        refute_received {:sent, _}
+        assert_received {:paid, ^method}
+        refute_received {:paid, _}
+        assert Budget.spent(budget).amount == 1000
+      end
+    end
+
+    test "a receipt on a session credential leaves the final 402 intact" do
+      challenge = %{make_challenge("tempo") | intent: "session"}
+      credential = %Credential{challenge: challenge, payload: %{"type" => "voucher"}}
+      receipt = Headers.format_receipt(MPP.Receipt.new(method: "tempo", reference: "session"))
+
+      plug = fn conn ->
+        conn |> Plug.Conn.put_resp_header("payment-receipt", receipt) |> replay_answer(challenge_header("tempo"))
+      end
+
+      req = client(plug, provider: {TempoProvider, %{test_pid: self()}})
+
+      assert {:ok, %Req.Response{status: 402} = response} =
+               Req.get(req,
+                 url: "https://example.com",
+                 headers: [{"authorization", Headers.format_credential(credential)}]
+               )
+
+      assert Req.Response.get_header(response, "payment-receipt") == [receipt]
+      assert HTTP.invalid_challenge?(response)
+      refute_received {:paid, _}
+    end
+
+    test "payment-expired answering a caller credential leaves later payment selection enabled" do
+      original = make_challenge("stripe")
+      attached = Headers.format_credential(%Credential{challenge: original, payload: %{"spt" => "caller"}})
+      first = %{original | id: "first"}
+      second = %{original | id: "second"}
+
+      plug = fn conn ->
+        [sent] = Plug.Conn.get_req_header(conn, "authorization")
+        {:ok, credential} = Headers.parse_credential(sent)
+
+        case credential.challenge do
+          ^second ->
+            Plug.Conn.send_resp(conn, 200, "paid")
+
+          challenge ->
+            {offer, problem} =
+              case challenge do
+                ^original -> {first, :payment_expired}
+                ^first -> {second, :verification_failed}
+              end
+
+            conn
+            |> Plug.Conn.put_resp_header("www-authenticate", Headers.format_challenge(offer))
+            |> Plug.Conn.put_resp_content_type("application/problem+json")
+            |> Plug.Conn.send_resp(402, Jason.encode!(%{"type" => MPP.Errors.new(problem, "").type}))
+        end
+      end
+
+      req = client(plug, provider: {StripeProvider, %{test_pid: self()}})
+
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} =
+               Req.get(req, url: "https://example.com", headers: [{"authorization", attached}])
+
+      assert_received {:paid, "stripe"}
+      assert_received {:paid, "stripe"}
+      refute_received {:paid, _}
+    end
+
+    test "payment-expired resends a budgeted credential after its challenge expires" do
+      budget = start_supervised!({Budget, total: %{network: "stripe", asset: "usd", amount: 1000}})
+      expires = DateTime.utc_now() |> DateTime.add(500, :millisecond) |> DateTime.to_iso8601()
+      challenge = %{make_challenge("stripe") | expires: expires}
+      Process.send_after(self(), :expired, 510)
+
+      plug = fn conn ->
+        conn = Plug.Conn.put_resp_header(conn, "www-authenticate", Headers.format_challenge(challenge))
+
+        case Plug.Conn.get_req_header(conn, "authorization") do
+          [] ->
+            Plug.Conn.send_resp(conn, 402, "")
+
+          [sent] ->
+            case Process.put(:paid_header, sent) do
+              nil ->
+                assert_receive :expired, 2000
+                assert {:error, :challenge_expired} = Spend.check(Spend.new(budget: budget), challenge)
+
+                conn
+                |> Plug.Conn.put_resp_content_type("application/problem+json")
+                |> Plug.Conn.send_resp(
+                  402,
+                  Jason.encode!(%{"type" => "https://paymentauth.org/problems/payment-expired"})
+                )
+
+              ^sent ->
+                Plug.Conn.send_resp(conn, 200, "paid")
+            end
+        end
+      end
+
+      req = client(plug, provider: {StripeProvider, %{test_pid: self()}}, budget: budget)
+      assert {:ok, %Req.Response{status: 200, body: "paid"}} = Req.get(req, url: "https://example.com")
+      assert Budget.spent(budget).amount == 1000
+      assert_received {:paid, "stripe"}
+      refute_received {:paid, _}
+    end
+
+    test "payment-expired permits only the original credential for the rest of the request" do
+      challenge = make_challenge("stripe")
+      changed = %{challenge | realm: "changed.example"}
+      expired = "https://paymentauth.org/problems/payment-expired"
+      other = "https://paymentauth.org/problems/verification-failed"
+
+      for resends <- [0, 1] do
+        budget = start_supervised!({Budget, total: %{network: "stripe", asset: "usd", amount: 2000}}, id: resends)
+
+        plug = fn conn ->
+          auth = Plug.Conn.get_req_header(conn, "authorization")
+
+          {offer, type} =
+            cond do
+              auth == [] ->
+                {challenge, other}
+
+              resends == 0 ->
+                {changed, expired}
+
+              Process.get(:resent) ->
+                {changed, other}
+
+              true ->
+                Process.put(:resent, true)
+                {challenge, expired}
+            end
+
+          send(self(), {:auth, auth})
+
+          conn
+          |> Plug.Conn.put_resp_header("www-authenticate", Headers.format_challenge(offer))
+          |> Plug.Conn.put_resp_content_type("application/problem+json")
+          |> Plug.Conn.send_resp(402, Jason.encode!(%{"type" => type}))
+        end
+
+        hook = fn _ ->
+          send(self(), :approved)
+          true
+        end
+
+        req = client(plug, provider: {StripeProvider, %{test_pid: self()}}, budget: budget, on_payment_required: hook)
+        assert {:ok, %Req.Response{status: 402} = response} = Req.get(req, url: "https://example.com")
+        assert HTTP.get_challenges(response) == {:ok, [changed]}
+        assert HTTP.payment_problem(response) == if(resends == 0, do: :payment_expired, else: :other)
+        assert_received {:auth, []}
+        assert_received {:auth, [sent]}
+        if resends == 1, do: assert_received({:auth, [^sent]})
+        refute_received {:auth, _}
+        assert_received :approved
+        refute_received :approved
+        assert_received {:paid, "stripe"}
+        refute_received {:paid, _}
+        assert Budget.spent(budget).amount == 1000
+      end
     end
 
     test "a paid retry reuses its credential for the same challenge" do

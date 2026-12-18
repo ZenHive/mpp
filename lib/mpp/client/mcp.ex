@@ -154,6 +154,8 @@ defmodule MPP.Client.MCP do
   on a `-32043` that carries challenges. An `invalid-challenge` answer to a
   credential that was sent, by this client or attached to `request` by the
   caller, is returned as final: the payment may already be settled.
+  After `payment-expired`, the remaining attempt can only resend the same
+  client-created credential for the same challenge, without another approval.
 
   `send_fun` receives the JSON-RPC request map and must return a JSON-RPC
   response map. Per-call `:on_payment_required` overrides the client hook;
@@ -187,11 +189,33 @@ defmodule MPP.Client.MCP do
       MCPTransport.credential?(request) and MCPTransport.invalid_challenge?(response) ->
         {:ok, response}
 
+      payments_made > 0 and payments_made < @max_payment_attempts and MCPTransport.payment_expired?(response) ->
+        resend_only(client, request, response, send_fun)
+
       payments_made < @max_payment_attempts and payable?(response, payments_made) ->
         pay_and_continue(client, request, response, send_fun, hook, payments_made)
 
       true ->
         {:ok, response}
+    end
+  end
+
+  defp resend_only(client, request, response, send_fun) do
+    provider = Spend.selection_provider(client.spend, client.provider)
+
+    with true <- MCPTransport.payment_required?(response) or MCPTransport.rechallenge?(response),
+         {:ok, credential} <- MCPTransport.get_credential(request),
+         nil <- PaymentOutcomeUnknownError.from_broadcast_credential(credential, response),
+         {:ok, challenges} <- MCPTransport.get_challenges(response),
+         {:ok, challenge} <- Transport.select_challenge(challenges, provider, selection: client.selection),
+         true <- Map.delete(credential.challenge, :description) == Map.delete(challenge, :description) do
+      case sent(request, send_fun) do
+        {:ok, next} -> {:ok, next}
+        {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(provider, credential, cause: cause)}
+      end
+    else
+      %PaymentOutcomeUnknownError{} = error -> {:error, error}
+      _other -> {:ok, response}
     end
   end
 

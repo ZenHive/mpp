@@ -71,6 +71,15 @@ defmodule MPP.Client.Transport.MCP do
   def invalid_challenge?(response) when is_map(response), do: Mcp.invalid_challenge?(response)
   def invalid_challenge?(_response), do: false
 
+  api(:payment_expired?, "Return true if the JSON-RPC message carries a payment-expired problem.",
+    params: [response: [kind: :value, description: "JSON-RPC response, error object, or tool result"]],
+    returns: %{type: :boolean, description: "Whether the payment problem is payment-expired"}
+  )
+
+  @spec payment_expired?(term()) :: boolean()
+  def payment_expired?(response) when is_map(response), do: Mcp.payment_expired?(response)
+  def payment_expired?(_response), do: false
+
   api(:get_challenges, "Parse Payment challenges from a JSON-RPC payment-required message.",
     params: [
       response: [kind: :value, description: "JSON-RPC response envelope, error object, or result fragment"]
