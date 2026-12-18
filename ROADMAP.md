@@ -97,6 +97,8 @@
 | Task 213 | ✅ | 🎁 **core-protocol** · Port the private hardening item from the 2026-12-12 upstream sweep [D:3/B:6/U:6 → Eff:2.0] 🎯 |
 | Task 214 | ✅ | 🎁 **core-protocol** · Tempo fee tokens: allow OUSD by default for sponsors and fall back when the payer cannot cover gas in the charge currency [D:4/B:5/U:5 → Eff:1.25] 📋 |
 | Task 215 | ⬜ | 🎁 **core-protocol** · Follow-up hardening from Tasks 157 and 159 reviews (Tempo client edge cases, session payer field, Moderato chain-pin test) [D:3/B:3/U:2 → Eff:0.83] ⚠️ |
+| Task 216 `[P]` | ⬜ | 🎁 **core-protocol** · Explain payment offers and recovery in HTTP 402 Problem Details (hint) [D:3/B:4/U:4 → Eff:1.33] 📋 |
+| Task 217 `[P]` | ⬜ | 🎁 **core-protocol** · Report per-challenge decline reasons when no offered challenge is payable [D:3/B:4/U:3 → Eff:1.17] 📋 |
 <!-- TASKS:END -->
 
 ---

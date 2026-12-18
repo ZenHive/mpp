@@ -7623,10 +7623,11 @@
       "acceptance_criteria": [
         "A Tempo session route that opts in advertises `configurableVouchers` and accepts a voucher signed under a TIP-1166 configurable account, verified against the channel's opening commitment (layout and checks match refs/mpp-rs src/protocol/methods/tempo/configurable_account.rs, precompile_voucher.rs and session_method/)",
         "The channel record stores the opening commitment and a voucher that does not match it is rejected with the session's existing verification error (test)",
+        "MPP.Methods.Tempo.SessionPayer.recover/2 authenticates configurable-account-signed inline keyAuthorization on keychain opens (exact chain_id, account nil or equal to payer, secp256k1/P-256/WebAuthn owner approvals verified against pending config commitment, retryable 503 on read failure per mpp-rs #884)",
         "Routes that do not opt in accept and reject exactly what they do today",
         "One live success and one relevant live rejection are pinned as `:integration` tests on Moderato; missing credentials flunk with the exact `export` lines"
       ],
-      "body": "mpp-rs #731 (8cc8280) adds TIP-1166 configurable account vouchers for TIP-1034 sessions: servers opt in (`SessionMethod::with_configurable_vouchers`, advertised as `configurableVouchers`), track each channel's `opening_commitment`, and check a configurable voucher against it; defaults are unchanged. Our Tempo session path verifies only the existing voucher forms. Port the server side behind an explicit opt-in. As of 2026-11-20 only mpp-rs implements this (no counterpart in refs/mppx/src), so there is a single reference: check mppx again at pickup and verify the signature and commitment layout against the TIP-1166 specification and a live Moderato call, not against mpp-rs alone. 2026-11-25 sdk-delta-watch: mppx now implements this too (#1307 98d110b), so it is no longer mpp-rs only. Beyond mpp-rs, mppx authenticates an open transaction signed by a configurable account against the on-chain config commitment (refs/mppx/src/tempo/session CredentialVerification.ts verifyConfigurableTransactionPayer, SponsorshipLimit.ts), accepts the first voucher under either a zero commitment or the descriptor salt before the open lands, passes the voucher signer and opening commitment to close authorization, and enforces low-s on owner approvals (#1345 db173d9). mpp-rs also accepts P-256 and WebAuthn primitive vouchers on a zero snapshot; MPP.Session.Voucher accepts 65-byte secp256k1 only. Cover the configurable-account open payer in the acceptance tests.",
+      "body": "mpp-rs #731 (8cc8280) adds TIP-1166 configurable account vouchers for TIP-1034 sessions: servers opt in (`SessionMethod::with_configurable_vouchers`, advertised as `configurableVouchers`), track each channel's `opening_commitment`, and check a configurable voucher against it; defaults are unchanged. Our Tempo session path verifies only the existing voucher forms. Port the server side behind an explicit opt-in. As of 2026-11-20 only mpp-rs implements this (no counterpart in refs/mppx/src), so there is a single reference: check mppx again at pickup and verify the signature and commitment layout against the TIP-1166 specification and a live Moderato call, not against mpp-rs alone. 2026-11-25 sdk-delta-watch: mppx now implements this too (#1307 98d110b), so it is no longer mpp-rs only. Beyond mpp-rs, mppx authenticates an open transaction signed by a configurable account against the on-chain config commitment (refs/mppx/src/tempo/session CredentialVerification.ts verifyConfigurableTransactionPayer, SponsorshipLimit.ts), accepts the first voucher under either a zero commitment or the descriptor salt before the open lands, passes the voucher signer and opening commitment to close authorization, and enforces low-s on owner approvals (#1345 db173d9). mpp-rs also accepts P-256 and WebAuthn primitive vouchers on a zero snapshot; MPP.Session.Voucher accepts 65-byte secp256k1 only. Cover the configurable-account open payer in the acceptance tests. 2026-12-19 sdk-delta-watch: mpp-rs #884 (a4e923a, refs/mpp-rs/src/protocol/methods/tempo/session_method/precompile.rs:707-814) also authenticates configurable-account-signed inline keyAuthorization on keychain opens (rejecting PQ types and wildcard chain_id 0); include this in MPP.Methods.Tempo.SessionPayer.recover/2 alongside direct configurable-account open txs (note direct tx sigs also need onchain_tempo or raw 0x76 signature decoding).",
       "created_at": "2026-11-20",
       "scored_at": "2026-11-20",
       "cross_repo": []
@@ -7655,13 +7656,14 @@
         "MPP.X402.Facilitator exposes a `supported` call (`GET /supported`) on the HTTP client and as an optional function on an in-process facilitator map; the response shape matches refs/mppx src/x402/server/Facilitator.ts and src/x402/Types.ts",
         "A helper returns the `payTo` a facilitator publishes there for a given scheme and network, so a route can use it as the charge recipient; an absent or ambiguous entry is an error, never a guess (test)",
         "Facilitator requests can carry different auth headers per endpoint (verify, settle, supported), as mppx #1323 does; a flat set for all endpoints keeps working through `:req_options`",
+        "MPP.X402.Plug performs a cached, bounded-timeout (5s, fail-open on error) pre-offer check against GET /supported and withholds only PAYMENT-REQUIRED (preserving native WWW-Authenticate offers) when the facilitator explicitly omits {scheme: \"exact\", x402Version: 2, network} (mppx #1534)",
         "One real `GET /supported` success against a public x402 facilitator is pinned as an `:integration` test; the fast tests use that captured response"
       ],
       "out_of_scope": [
         "Sign-in-with-x (mppx #1303)",
         "The tempoX402 helper (mppx c5bbb31)"
       ],
-      "body": "mppx #1318 (c5c01a7) adds an optional `supported()` to x402 facilitator clients (`GET /supported`) and `evm.facilitatorPayTo()` to read the `payTo` a facilitator publishes there as the charge recipient; #1323 (6826a97) adds per-endpoint auth headers. MPP.X402.Facilitator has only `verify` and `settle`; static auth headers already work through `:req_options`, settle `extensions` are already kept, and `extra` is already caller-supplied in `accepts`. Add the `supported` call, the payTo helper and per-endpoint headers.",
+      "body": "mppx #1318 (c5c01a7) adds an optional `supported()` to x402 facilitator clients (`GET /supported`) and `evm.facilitatorPayTo()` to read the `payTo` a facilitator publishes there as the charge recipient; #1323 (6826a97) adds per-endpoint auth headers. MPP.X402.Facilitator has only `verify` and `settle`; static auth headers already work through `:req_options`, settle `extensions` are already kept, and `extra` is already caller-supplied in `accepts`. Add the `supported` call, the payTo helper and per-endpoint headers. 2026-12-19 sdk-delta-watch: mppx #1534 (ceb99bc4, refs/mppx/src/x402/server/EvmCharge.ts:134-220,327-490) also uses GET /supported as a cached 5s fail-open pre-offer check that withholds only PAYMENT-REQUIRED when the facilitator explicitly omits the offered {scheme: \"exact\", x402Version: 2, network}; fold that check into MPP.X402.Plug here.",
       "created_at": "2026-11-20",
       "scored_at": "2026-11-20",
       "cross_repo": []
@@ -8812,17 +8814,88 @@
       "acceptance_criteria": [
         "MPP.Client.Providers.Tempo.Simulation.check/3 returns a regular {:error, _} tuple instead of raising ArgumentError when given non-integer nonce_key or valid_before (regression test)",
         "MPP.Client.Providers.Tempo re-checks challenge expiry after simulation for unsponsored charges, bounds integer max_atomic_amount/max_amount consistently to uint256, and checks chain pinning before spending caps/currency allowlist per mppx 61b4c10 (tests for each)",
+        "MPP.Client.Providers.Tempo MACH fee-token fallback picks the largest funded balance under the estimated gas budget and skips a fallback token read as zero when another token failed to read (mppx #1549/#1551, mpp-rs #857/#858; tests with stubbed RPC)",
         "test/mpp/client/providers/tempo_machine_token_integration_test.exs chain-disagreement test uses a supported chain ID (e.g. 4217 instead of 1) so it exercises :rpc_chain_id_mismatch against live Moderato",
-        "MPP.Session.Channel carries a dedicated verified_payer field instead of stashing :verified_payer inside channel.proof, preserving payer attestation when settlement_proof is nil or a custom store enforces a fixed proof schema",
+        "MPP.Session.Channel carries a dedicated verified_payer field instead of stashing :verified_payer inside channel.proof, preserving payer attestation when settlement_proof is nil or a custom store enforces a fixed proof schema (plus regression test for inline keyAuthorization auth.account != payer)",
         "CHANGELOG notes the MPP.Methods.Tempo.PaymentReplay {receipt, payer} tuple format for rolling deploys, and CLAUDE.md lists MPP.Methods.Tempo.SessionPayer and MPP.Client.Providers.Tempo.Simulation"
       ],
       "out_of_scope": [
         "Task 193 accepted-payment struct",
         "Live MACH funding on Moderato (faucet does not mint MACH)"
       ],
-      "body": "Bundled non-blocking review NOTEs from Task 157 (179b0a8, rev-157) and Task 159 (acc1236, rev-159): (1) Simulation.check/3 in lib/mpp/client/providers/tempo/simulation.ex:117-122 raises ArgumentError on non-integer nonce_key/valid_before instead of returning an error tuple; (2) lib/mpp/client/providers/tempo.ex does not re-check expiry after simulation for unsponsored charges, allows integer max_atomic_amount/max_amount above uint256 while rejecting string inputs above uint256, and checks limits before chain pinning (mppx 61b4c10 checks chain first); (3) pre-existing test 'rejects a machineTokenEnabled challenge whose chain disagrees with live Moderato' in test/mpp/client/providers/tempo_machine_token_integration_test.exs fails on HEAD because chainId 1 triggers :unsupported_machine_token_chain before :rpc_chain_id_mismatch (use chainId 4217); (4) lib/mpp/session/actions.ex stashes :verified_payer inside channel.proof rather than a dedicated MPP.Session.Channel field; (5) document the PaymentReplay {receipt, payer} tuple rolling-deploy note in CHANGELOG.md and list SessionPayer + Simulation in CLAUDE.md.",
+      "body": "Bundled non-blocking review NOTEs from Task 157 (179b0a8, rev-157) and Task 159 (acc1236, rev-159): (1) Simulation.check/3 in lib/mpp/client/providers/tempo/simulation.ex:117-122 raises ArgumentError on non-integer nonce_key/valid_before instead of returning an error tuple; (2) lib/mpp/client/providers/tempo.ex does not re-check expiry after simulation for unsponsored charges, allows integer max_atomic_amount/max_amount above uint256 while rejecting string inputs above uint256, and checks limits before chain pinning (mppx 61b4c10 checks chain first); (3) pre-existing test 'rejects a machineTokenEnabled challenge whose chain disagrees with live Moderato' in test/mpp/client/providers/tempo_machine_token_integration_test.exs fails on HEAD because chainId 1 triggers :unsupported_machine_token_chain before :rpc_chain_id_mismatch (use chainId 4217); (4) lib/mpp/session/actions.ex stashes :verified_payer inside channel.proof rather than a dedicated MPP.Session.Channel field; (5) document the PaymentReplay {receipt, payer} tuple rolling-deploy note in CHANGELOG.md and list SessionPayer + Simulation in CLAUDE.md. 2026-12-19 sdk-delta-watch: also update mach_fee_token/3 in lib/mpp/client/providers/tempo.ex:560-580 per mppx #1549/#1551 (2724c652, a93c76fe) and mpp-rs #857/#858 (5251e17, a52bf66) so it picks the largest funded balance under the estimated gas budget and does not fall back to a zero-balance pathUSD when another token read failed (plus a regression test for inline keyAuthorization auth.account != payer in test/mpp/session/actions_test.exs).",
       "created_at": "2026-12-14",
       "scored_at": "2026-12-14",
+      "cross_repo": []
+    },
+    {
+      "id": "216",
+      "phase": 1,
+      "bundle": "core-protocol",
+      "status": "pending",
+      "title": "Explain payment offers and recovery in HTTP 402 Problem Details (hint)",
+      "scores": {
+        "d": 3,
+        "b": 4,
+        "u": 4
+      },
+      "eff": 1.33,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [
+        "parallel"
+      ],
+      "depends_on": [],
+      "assignee": "codex",
+      "model": "gpt-6-astra",
+      "acceptance_criteria": [
+        "HTTP 402 Problem Details emitted by MPP.Plug include a human-readable `hint` summarizing the offered payment methods/amounts and the credential header to use (`Authorization` vs `Payment-Authorization`), matching refs/mppx (#1505, 34b21c39) and refs/mpp-rs (#872, 776a1e6)",
+        "MPP.Errors supports setting and serializing the `hint` (and optional `challengeId` when applicable) extension member without exposing internal server state or secrets",
+        "Existing RFC 9457 fields (`type`, `title`, `status`, `detail`, `fundingUrl`) and `cache-control: no-store` remain intact",
+        "Focused unit tests in test/mpp/errors_test.exs and test/mpp/plug_test.exs verify single-offer, multi-offer, custom credential header, and verification-failure 402 hints"
+      ],
+      "out_of_scope": [
+        "Changing 402 HTTP status codes or challenge header grammar",
+        "Stripe-specific error classification"
+      ],
+      "body": "Both reference SDKs (mppx #1505 commit 34b21c39, mpp-rs #872 commit 776a1e6) now include a `hint` member in HTTP 402 RFC 9457 Problem Details explaining the offered payment options and how clients recover/retry. Read refs/mppx and refs/mpp-rs at current HEAD to align the exact field names and formatting. Before starting, check `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (e.g. `code-style`, `ex-unit-json`, `testing`), and report which skills were applied. Blast radius: HTTP 402 response body formatting in `lib/mpp/errors.ex` and `lib/mpp/plug.ex`.",
+      "created_at": "2026-12-18",
+      "scored_at": "2026-12-18",
+      "cross_repo": []
+    },
+    {
+      "id": "217",
+      "phase": 1,
+      "bundle": "core-protocol",
+      "status": "pending",
+      "title": "Report per-challenge decline reasons when no offered challenge is payable",
+      "scores": {
+        "d": 3,
+        "b": 4,
+        "u": 3
+      },
+      "eff": 1.17,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [
+        "parallel"
+      ],
+      "depends_on": [],
+      "assignee": "codex",
+      "model": "gpt-6-astra",
+      "acceptance_criteria": [
+        "MPP.Client.PaymentProvider defines an optional `rejection_reason/2` callback (or equivalent) so providers can report why an offered challenge was declined without breaking existing providers",
+        "MPP.Client.SelectionPolicy / MPP.Client.Req / MPP.Client.MCP include sanitized per-challenge decline reasons (stripping/escaping control and bidi characters, bounded to 512 chars) when no offered challenge is payable, matching refs/mppx (#1584, 7b53a2d7) and refs/mpp-rs (#878, 26f240e)",
+        "Built-in providers (Tempo, Stripe, X402Exact) report clear decline reasons for chain, currency, split, and method mismatches",
+        "Focused client tests verify sanitized decline reasons and backward compatibility with providers that do not implement the optional callback"
+      ],
+      "out_of_scope": [
+        "Changing challenge selection priority or payment retry/double-pay semantics",
+        "CLI inspect formatting"
+      ],
+      "body": "Both reference SDKs (mppx #1584 commit 7b53a2d7, mpp-rs #878 commit 26f240e) now report why each offered challenge was declined when no challenge is payable, while sanitizing server-supplied strings against control/bidi characters and bounding length. Currently `MPP.Client.SelectionPolicy.select/3` returns a bare `{:error, :no_supported_challenge}` and `MPP.Client.Req` prints a generic message. Read refs/mppx and refs/mpp-rs at current HEAD for the exact sanitization and formatting rules. Before starting, check `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (e.g. `code-style`, `ex-unit-json`, `testing`), and report which skills were applied. Blast radius: client challenge-selection error diagnostics in `lib/mpp/client/`.",
+      "created_at": "2026-12-18",
+      "scored_at": "2026-12-18",
       "cross_repo": []
     }
   ]
