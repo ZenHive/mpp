@@ -338,10 +338,20 @@ defmodule MPP.Client.Transport.HTTPTest do
 
       "Payment " <> token = Headers.format_credential(credential)
 
-      for prefix <- ["Payment ", "payment ", "PAYMENT\t", "pAyMeNt  ", " \tpayment\t ", "payment\n"],
-          payload <- [token, "stale", "=stale", ""] do
+      valid = ["Payment ", "payment ", "pAyMeNt  "]
+      malformed = ["PAYMENT\t", " \tpayment\t ", "payment\n", "Payment\u00A0"]
+
+      for prefix <- valid do
+        assert {:ok, parsed} = Headers.parse_credential(prefix <> token)
+        assert parsed.challenge.id == challenge.id
+      end
+
+      for prefix <- malformed do
+        assert {:error, :invalid_scheme} = Headers.parse_credential(prefix <> token)
+      end
+
+      for prefix <- valid ++ malformed, payload <- [token, "stale", "=stale", ""] do
         stale = prefix <> payload
-        refute Headers.parse_credential(stale) == {:error, :invalid_scheme}
 
         request =
           %Req.Request{}

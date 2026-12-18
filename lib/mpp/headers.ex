@@ -88,7 +88,8 @@ defmodule MPP.Headers do
   @doc """
   Format a challenge as a `WWW-Authenticate: Payment` header value.
 
-  Raises `ArgumentError` when the method is not lowercase letters a-z, when a
+  Raises `ArgumentError` when the method is not lowercase letters a-z,
+  when the request is not an unpadded base64url JSON object within 16 KiB, when a
   value holds a control character other than HTAB, when a value other than
   `description` holds a character outside HTAB and printable ASCII, or when the
   challenge was parsed from a header that carried a legacy backslash-u escape
@@ -102,6 +103,16 @@ defmodule MPP.Headers do
     if !Challenge.valid_method_name?(challenge.method) do
       raise ArgumentError,
             "MPP challenge method must be lowercase letters a-z: #{inspect(challenge.method)}"
+    end
+
+    request = challenge.request
+
+    with true <- is_binary(request),
+         :ok <- check_request(request),
+         {:ok, %{}} <- Codec.decode_base64_json(request) do
+      :ok
+    else
+      _ -> raise ArgumentError, "MPP challenge request must be an unpadded base64url JSON object within 16 KiB"
     end
 
     params =
@@ -164,7 +175,7 @@ defmodule MPP.Headers do
          # Unknown auth-params are ignored (core draft: "implementations MUST
          # ignore unknown parameters"; both SDKs keep the known fields).
          params = Map.take(all_params, @all_params),
-         :ok <- check_request_size(params),
+         :ok <- check_request(params["request"]),
          :ok <- validate_required_params(params),
          :ok <- validate_explicit_header(params),
          challenge = %{params_to_challenge(params) | legacy_unicode_escape: legacy?},
@@ -362,7 +373,12 @@ defmodule MPP.Headers do
         value
 
       {_removed, kept} ->
-        members = for {member, _index} <- kept, trimmed = String.trim(member), trimmed != "", do: trimmed
+        members =
+          for {member, _index} <- kept,
+              trimmed = member |> skip_whitespace() |> SchemeSplitter.trim_trailing_ows(),
+              trimmed != "",
+              do: trimmed
+
         if members == [], do: nil, else: Enum.join(members, ", ")
     end
   end
@@ -383,40 +399,52 @@ defmodule MPP.Headers do
   end
 
   defp payment_member?({member, index}) do
-    case strip_scheme(member) do
-      {:ok, rest} -> index == 0 or not String.starts_with?(rest, "=")
-      {:error, :invalid_scheme} -> false
+    match?({:ok, _}, payment_candidate(member, index == 0))
+  end
+
+  # Count and remove candidates using broad whitespace, but keep the original
+  # bytes for strict parsing. A later Payment = value is another scheme's param.
+  @spec payment_candidate(binary(), boolean()) :: {:ok, binary()} | :not_payment
+  defp payment_candidate(element, first?) do
+    with <<scheme::binary-size(7), rest::binary>> <- skip_candidate_whitespace(element),
+         true <- String.downcase(scheme, :ascii) == "payment",
+         token = skip_candidate_whitespace(rest),
+         true <- token != rest and (first? or not String.starts_with?(token, "=")) do
+      {:ok, token}
+    else
+      _ -> :not_payment
+    end
+  end
+
+  # ECMAScript trim also treats U+FEFF as whitespace.
+  @spec skip_candidate_whitespace(binary()) :: binary()
+  defp skip_candidate_whitespace(value) do
+    case String.trim_leading(value) do
+      "\uFEFF" <> rest -> skip_candidate_whitespace(rest)
+      rest -> rest
     end
   end
 
   defp payment_credentials(value, first?, acc) do
     case skip_list_separators(value) do
       <<>> -> Enum.reverse(acc)
-      element -> list_element(element, split_word(element, <<>>), first?, acc)
+      element -> list_element(element, first?, acc)
     end
   end
 
-  defp list_element(element, {word, rest}, first?, acc) do
-    if payment_scheme?(word, rest, first?) do
-      {text, tail} = split_at_comma(rest, <<>>)
-      credential = String.replace(word <> text, ~r/[ \t]+\z/, "")
-      acc = if byte_size(credential) > byte_size(word), do: [credential | acc], else: acc
-      payment_credentials(tail, false, acc)
-    else
-      case skip_element(element) do
-        {:ok, tail} -> payment_credentials(tail, false, acc)
-        :error -> Enum.reverse(acc)
-      end
+  defp list_element(element, first?, acc) do
+    case payment_candidate(element, first?) do
+      {:ok, token} when byte_size(token) > 0 and binary_part(token, 0, 1) != "," ->
+        {text, tail} = split_at_comma(element, <<>>)
+        payment_credentials(tail, false, [SchemeSplitter.trim_trailing_ows(text) | acc])
+
+      _ ->
+        case skip_element(element) do
+          {:ok, tail} -> payment_credentials(tail, false, acc)
+          :error -> Enum.reverse(acc)
+        end
     end
   end
-
-  defp payment_scheme?(word, rest, first?) do
-    String.downcase(word, :ascii) == "payment" and separator_next?(rest) and
-      (first? or not String.starts_with?(skip_whitespace(rest), "="))
-  end
-
-  defp separator_next?(<<>>), do: true
-  defp separator_next?(<<c, _rest::binary>>), do: c in [?\s, ?\t, ?,]
 
   defp skip_list_separators(<<c, rest::binary>>) when c in [?\s, ?\t, ?,], do: skip_list_separators(rest)
   defp skip_list_separators(rest), do: rest
@@ -490,7 +518,9 @@ defmodule MPP.Headers do
   defp parse_credential_with(header, from_map) do
     with :ok <- check_credential_size(header),
          {:ok, rest} <- strip_scheme(header),
-         {:ok, map} <- Codec.decode_base64_json(String.trim(rest)) do
+         token = SchemeSplitter.trim_trailing_ows(rest),
+         :ok <- check_encoding(token),
+         {:ok, map} <- Codec.decode_base64_json(token) do
       from_map.(map)
     end
   end
@@ -519,15 +549,22 @@ defmodule MPP.Headers do
       header: [kind: :value, description: "Raw Payment-Receipt header value (bare base64url JSON)"]
     ],
     returns: %{type: :tagged_tuple, description: "`{:ok, receipt}` on success, `{:error, reason}` on failure"},
-    errors: [:invalid_base64, :invalid_json, :missing_required_fields, :invalid_field_type, :token_too_large],
+    errors: [
+      :invalid_base64,
+      :invalid_json,
+      :missing_required_fields,
+      :invalid_field_type,
+      :invalid_method,
+      :token_too_large
+    ],
     composes_with: [:format_receipt]
   )
 
   @spec parse_receipt(String.t()) :: {:ok, Receipt.t()} | {:error, atom()}
   def parse_receipt(header) when is_binary(header) do
-    token = String.trim(header)
+    token = header |> skip_whitespace() |> SchemeSplitter.trim_trailing_ows()
 
-    with :ok <- check_token_size(token) do
+    with :ok <- check_token_size(token), :ok <- check_encoding(token) do
       Receipt.decode(token)
     end
   end
@@ -558,21 +595,26 @@ defmodule MPP.Headers do
   # it to `>` so quoted and unquoted values share this boundary. Our guard was
   # already `>`; that is the behavior all three share: accept exactly 16 KiB,
   # reject 16 KiB + 1.
-  @spec check_request_size(%{optional(String.t()) => String.t()}) :: :ok | {:error, :request_too_large}
-  defp check_request_size(%{"request" => request}) when byte_size(request) > @max_token_len,
-    do: {:error, :request_too_large}
+  @spec check_request(binary() | nil) :: :ok | {:error, :request_too_large | :invalid_request}
+  defp check_request(nil), do: :ok
+  defp check_request(request) when byte_size(request) > @max_token_len, do: {:error, :request_too_large}
 
-  defp check_request_size(_params), do: :ok
+  defp check_request(request) do
+    if check_encoding(request) == :ok, do: :ok, else: {:error, :invalid_request}
+  end
 
   # --- Private: Scheme handling ---
 
   # Strips the "Payment" scheme prefix (case-insensitive), returning the rest.
+  @spec strip_scheme(binary()) :: {:ok, binary()} | {:error, :invalid_scheme}
   defp strip_scheme(header) do
-    trimmed = String.trim_leading(header)
+    case skip_whitespace(header) do
+      <<scheme::binary-size(7), " ", tail::binary>> ->
+        rest = String.trim_leading(tail, " ")
 
-    case String.split(trimmed, ~r/\s+/, parts: 2) do
-      [scheme, rest] ->
-        if String.downcase(scheme) == "payment" do
+        # HTAB after 1*SP is OWS only before an empty list member's comma.
+        if String.downcase(scheme, :ascii) == "payment" and
+             (not String.starts_with?(rest, "\t") or String.starts_with?(skip_whitespace(rest), ",")) do
           {:ok, rest}
         else
           {:error, :invalid_scheme}
@@ -581,6 +623,11 @@ defmodule MPP.Headers do
       _ ->
         {:error, :invalid_scheme}
     end
+  end
+
+  @spec check_encoding(binary()) :: :ok | {:error, :invalid_base64}
+  defp check_encoding(token) do
+    if Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, token), do: :ok, else: {:error, :invalid_base64}
   end
 
   # --- Private: Auth-param formatting ---
@@ -641,7 +688,8 @@ defmodule MPP.Headers do
 
   # --- Private: Auth-param parsing ---
 
-  defguardp whitespace?(c) when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v]
+  defguardp whitespace?(c) when c in [?\s, ?\t]
+  defguardp quoted_char?(c) when c == ?\t or (c >= 0x20 and c != 0x7F)
   defguardp hex_digit?(c) when c in ?0..?9 or c in ?a..?f or c in ?A..?F
 
   # RFC 9110 §5.6.2 tchar.
@@ -691,7 +739,7 @@ defmodule MPP.Headers do
   defp parse_key(input) do
     case String.split(input, "=", parts: 2) do
       [key, rest] ->
-        key = key |> String.trim() |> String.downcase(:ascii)
+        key = key |> SchemeSplitter.trim_trailing_ows() |> String.downcase(:ascii)
 
         # A parameter name is a token, known or not (mppx `parseAuthParams`,
         # mpp-rs `read_challenge_flagged`).
@@ -743,11 +791,11 @@ defmodule MPP.Headers do
     parse_quoted_string(rest, acc, true)
   end
 
-  defp parse_quoted_string(<<"\\", char, rest::binary>>, acc, escaped?) when char not in [?\r, ?\n] do
+  defp parse_quoted_string(<<"\\", char, rest::binary>>, acc, escaped?) when quoted_char?(char) do
     parse_quoted_string(rest, [char | acc], escaped?)
   end
 
-  defp parse_quoted_string(<<char, rest::binary>>, acc, escaped?) when char not in [?\\, ?\r, ?\n] do
+  defp parse_quoted_string(<<char, rest::binary>>, acc, escaped?) when char != ?\\ and quoted_char?(char) do
     parse_quoted_string(rest, [char | acc], escaped?)
   end
 

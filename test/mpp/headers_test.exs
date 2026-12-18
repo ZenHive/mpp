@@ -32,6 +32,16 @@ defmodule MPP.HeadersTest do
   end
 
   describe "format_challenge/1" do
+    test "requires an unpadded base64url JSON object for the request" do
+      challenge = make_challenge()
+
+      for request <- [nil, 123, "", "e30=", "eyJhbW91bnQiOiI5IiwibWVtbyI6Ij8/PiJ9", "W10", "YQ", "A"] do
+        assert_raise ArgumentError, ~r/challenge request/, fn ->
+          Headers.format_challenge(%{challenge | request: request})
+        end
+      end
+    end
+
     test "formats required fields only" do
       challenge = make_challenge()
       header = Headers.format_challenge(challenge)
@@ -263,6 +273,42 @@ defmodule MPP.HeadersTest do
       for scheme <- ["payment", "PAYMENT", "pAyMeNt"] do
         modified = String.replace(header, "Payment", scheme, global: false)
         assert {:ok, _} = Headers.parse_challenge(modified)
+      end
+    end
+
+    test "requires SP after Payment and permits OWS before an empty list member's comma" do
+      "Payment " <> params = raw_header([])
+
+      for separator <- [" ", "   ", " \t, ", "  \t \t,,\t"] do
+        assert {:ok, %{id: "abc"}} = Headers.parse_challenge("\tPayment#{separator}#{params} \t")
+      end
+
+      for separator <- ["\t", "\t,", ",", " \t", "  \t ", "\n", "\r", "\u00A0", "\u2003"] do
+        assert {:error, :invalid_scheme} = Headers.parse_challenge("Payment#{separator}#{params}")
+      end
+    end
+
+    test "accepts only OWS around auth-params and field boundaries" do
+      header = raw_header([])
+      assert {:ok, %{id: "abc"}} = Headers.parse_challenge(header <> ",\tx\t =\tvalue\t")
+
+      for ws <- ["\r", "\n", "\v", "\f", "\u00A0", "\u2003"] do
+        assert {:error, :invalid_scheme} = Headers.parse_challenge("Basic x, " <> ws <> header)
+
+        for suffix <- [ws, "#{ws}, x=y", ", #{ws}x=y", ", x#{ws}=y", ", x \t#{ws}=y", ", x=#{ws}y", ", x=y#{ws}"] do
+          assert {:error, :invalid_auth_params} = Headers.parse_challenge(header <> suffix)
+        end
+      end
+    end
+
+    test "quoted strings and quoted pairs allow HTAB but reject other C0 bytes and DEL" do
+      for prefix <- ["", "\\"] do
+        assert {:ok, %{description: "a\tb"}} = Headers.parse_challenge(raw_header(description: "a#{prefix}\tb"))
+
+        for c <- [127 | Enum.to_list(0..31)], c != ?\t do
+          header = raw_header(description: "a#{prefix}#{<<c>>}b")
+          assert {:error, :invalid_auth_params} = Headers.parse_challenge(header)
+        end
       end
     end
 
@@ -511,6 +557,26 @@ defmodule MPP.HeadersTest do
   end
 
   describe "parse_credential/1" do
+    test "removing Payment candidates also removes those with malformed separators" do
+      assert Headers.without_payment_credentials("Bearer abc, Payment\txyz") == "Bearer abc"
+      assert Headers.without_payment_credentials("Payment \txyz") == nil
+    end
+
+    test "allows surrounding OWS and separates the token with spaces only" do
+      "Payment " <> token = Headers.format_credential(make_credential())
+      assert {:ok, %Credential{}} = Headers.parse_credential("\t Payment   #{token} \t")
+
+      for ws <- ["\t", " \t", "\n", "\r", "\u00A0", "\u2003"] do
+        assert {:error, :invalid_scheme} = Headers.parse_credential("Payment#{ws}#{token}")
+      end
+
+      for ws <- ["\n", "\r", "\u00A0", "\u2003"] do
+        assert {:error, :invalid_scheme} = Headers.parse_credential("#{ws}Payment #{token}")
+        assert {:error, :invalid_base64} = Headers.parse_credential("Payment #{token}#{ws}")
+        assert {:error, :invalid_base64} = Headers.parse_credential("Payment #{ws}#{token}")
+      end
+    end
+
     test "roundtrip format → parse" do
       original = make_credential()
       header = Headers.format_credential(original)
@@ -569,6 +635,28 @@ defmodule MPP.HeadersTest do
   end
 
   describe "parse_receipt/1" do
+    test "requires unpadded base64url for receipt and credential tokens" do
+      for {prefix, parse, header} <- [
+            {"", &Headers.parse_receipt/1, Headers.format_receipt(make_receipt())},
+            {"Payment ", &Headers.parse_credential/1, Headers.format_credential(make_credential())}
+          ] do
+        json = header |> String.replace_prefix(prefix, "") |> Base.url_decode64!(padding: false)
+        padded = Base.url_encode64(json <> String.duplicate(" ", 4 - rem(byte_size(json), 3)))
+        assert String.ends_with?(padded, "==")
+        assert {:error, :invalid_base64} = parse.(prefix <> padded)
+      end
+    end
+
+    test "trims only OWS around the bare token" do
+      token = Headers.format_receipt(make_receipt())
+      assert {:ok, %Receipt{method: "stripe"}} = Headers.parse_receipt(" \t#{token}\t ")
+
+      for ws <- ["\n", "\r", "\v", "\f", "\u00A0", "\u2003"] do
+        assert {:error, :invalid_base64} = Headers.parse_receipt(ws <> token)
+        assert {:error, :invalid_base64} = Headers.parse_receipt(token <> ws)
+      end
+    end
+
     test "roundtrip format → parse" do
       original = make_receipt()
       header = Headers.format_receipt(original)
@@ -843,13 +931,22 @@ defmodule MPP.HeadersTest do
       assert {:error, :invalid_json} = Headers.parse_receipt(token)
     end
 
+    test "rejects an oversized request when formatting a challenge" do
+      request = Base.url_encode64(Jason.encode!(%{"a" => String.duplicate("A", 12_281)}), padding: false)
+      assert byte_size(request) > @max_token_len
+
+      assert_raise ArgumentError, ~r/challenge request/, fn ->
+        Headers.format_challenge(make_challenge(request: request))
+      end
+    end
+
     test "rejects over-limit WWW-Authenticate request param before building challenge" do
-      header = Headers.format_challenge(make_challenge(request: String.duplicate("A", @max_token_len + 1)))
+      header = raw_header(request: String.duplicate("A", @max_token_len + 1))
       assert {:error, :request_too_large} = Headers.parse_challenge(header)
     end
 
     test "parse_challenges rejects over-limit request param" do
-      header = Headers.format_challenge(make_challenge(request: String.duplicate("A", @max_token_len + 1)))
+      header = raw_header(request: String.duplicate("A", @max_token_len + 1))
       assert {:error, :request_too_large} = Headers.parse_challenges(header)
     end
 
@@ -911,14 +1008,20 @@ defmodule MPP.HeadersTest do
       end
     end
 
+    test "rejects padded and standard base64 request encodings" do
+      for request <- ["e30=", "eyJhbW91bnQiOiI5IiwibWVtbyI6Ij8/PiJ9"] do
+        assert {:error, :invalid_request} = Headers.parse_challenge(raw_header(request: request))
+      end
+    end
+
     test "rejects a request that is not base64url-JSON" do
       request = Base.url_encode64("not json", padding: false)
-      assert {:error, :invalid_request} = Headers.parse_challenge(challenge_header(request: request))
+      assert {:error, :invalid_request} = Headers.parse_challenge(raw_header(request: request))
     end
 
     test "rejects a request whose JSON is not an object" do
       request = Base.url_encode64(Jason.encode!([1, 2, 3]), padding: false)
-      assert {:error, :invalid_request} = Headers.parse_challenge(challenge_header(request: request))
+      assert {:error, :invalid_request} = Headers.parse_challenge(raw_header(request: request))
     end
 
     test "rejects a non-sha-256 digest" do
@@ -970,6 +1073,17 @@ defmodule MPP.HeadersTest do
 
       assert {:ok, nil} =
                Headers.select_payment_credential(["Payment", "Payment ", "Paymentx abc", "Bearer x"], [], "Authorization")
+    end
+
+    test "counts Payment candidates across non-OWS whitespace without normalizing them" do
+      for ws <- ["\v", "\f", "\r", "\n", "\u00A0", "\u2003", "\uFEFF"],
+          candidate <- ["#{ws}Payment bbb", "Payment#{ws}bbb"] do
+        value = "Payment aaa, " <> candidate
+        assert Headers.payment_credentials(value) == ["Payment aaa", candidate]
+        assert {:error, :multiple_credentials} = Headers.select_payment_credential([value], [], "Authorization")
+        assert {:error, :invalid_scheme} = Headers.parse_credential(candidate)
+        assert Headers.without_payment_credentials("Bearer keep, " <> candidate) == "Bearer keep"
+      end
     end
 
     test "more than one credential is an error wherever they are" do

@@ -30,10 +30,20 @@ defmodule MPP.Headers.SchemeSplitter do
 
       header
       |> binary_part(start, segment_end - start)
-      |> String.trim_trailing()
+      |> trim_trailing_ows()
       |> String.trim_trailing(",")
-      |> String.trim_trailing()
+      |> trim_trailing_ows()
     end)
+  end
+
+  @doc false
+  @spec trim_trailing_ows(binary()) :: binary()
+  def trim_trailing_ows(<<>>), do: <<>>
+
+  def trim_trailing_ows(value) do
+    if :binary.last(value) in [?\s, ?\t],
+      do: trim_trailing_ows(binary_part(value, 0, byte_size(value) - 1)),
+      else: value
   end
 
   # Walks the header byte-by-byte, tracking quoted-string state to find scheme
@@ -99,7 +109,7 @@ defmodule MPP.Headers.SchemeSplitter do
       # `realm = "x"` is an auth-param with whitespace before the equals sign
       # (BWS), not a scheme (mppx `parseAuthParams`, mpp-rs `Tokenizer::next`).
       len > 0 and c in [?\s, ?\t] ->
-        if equals_follows?(bin, len), do: :not_scheme, else: {:ok, binary_part(bin, 0, len), len + 1}
+        if param_or_invalid_boundary?(bin, len), do: :not_scheme, else: {:ok, binary_part(bin, 0, len), len + 1}
 
       len > 0 and c == ?, ->
         {:ok, binary_part(bin, 0, len), len}
@@ -112,22 +122,23 @@ defmodule MPP.Headers.SchemeSplitter do
   # The header ends inside the token; the caller matched its first character.
   defp extract_scheme_token(bin, len), do: {:ok, bin, len}
 
-  defp equals_follows?(bin, pos) when pos < byte_size(bin) do
+  defp param_or_invalid_boundary?(bin, pos) when pos < byte_size(bin) do
     case :binary.at(bin, pos) do
-      c when c in [?\s, ?\t] -> equals_follows?(bin, pos + 1)
-      c -> c == ?=
+      c when c in [?\s, ?\t] -> param_or_invalid_boundary?(bin, pos + 1)
+      # A scheme's credentials must begin with an ASCII token character.
+      c -> c == ?= or c < 0x20 or c >= 0x7F
     end
   end
 
-  defp equals_follows?(_bin, _pos), do: false
+  defp param_or_invalid_boundary?(_bin, _pos), do: false
 
   # Checks if the scheme token at `pos` is exactly "Payment" (case-insensitive).
-  # Requires that the character after "Payment" is whitespace, preventing prefix
+  # Requires that the character after "Payment" is SP, preventing prefix
   # matches like "Payments" or "PaymentX".
   defp payment_scheme_at?(header, pos) do
     case binary_part(header, pos, min(8, byte_size(header) - pos)) do
-      <<token::binary-size(7), c>> when c in [?\s, ?\t] ->
-        String.downcase(token) == "payment"
+      <<token::binary-size(7), " ">> ->
+        String.downcase(token, :ascii) == "payment"
 
       _ ->
         false

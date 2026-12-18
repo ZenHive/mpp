@@ -193,6 +193,16 @@ defmodule MPP.ReceiptTest do
 
     # mppx `z.string()` (refs/mppx/src/Receipt.ts); mpp-rs `Receipt` deserializes
     # both as strings (refs/mpp-rs/src/protocol/core/receipt.rs).
+    test "method contains one or more lowercase ASCII letters" do
+      for method <- ["", "Tempo", "x402", "a-b", "a_b", "méthod", "a\n"] do
+        receipt = Receipt.new(method: method, reference: "tx")
+        assert {:error, :invalid_method} = Receipt.decode(Receipt.encode(receipt))
+      end
+
+      receipt = Receipt.new(method: "a", reference: "tx")
+      assert {:ok, ^receipt} = Receipt.decode(Receipt.encode(receipt))
+    end
+
     test "returns error for a non-string method or reference" do
       base = %{"method" => "tempo", "reference" => "0xabc", "timestamp" => "2024-01-01T00:00:00Z", "status" => "success"}
 

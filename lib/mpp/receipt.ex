@@ -27,6 +27,7 @@ defmodule MPP.Receipt do
 
   use Descripex, namespace: "/protocol"
 
+  alias MPP.Challenge
   alias MPP.Codec
 
   @core_wire_keys ~w(status method timestamp reference externalId subscriptionId fundingCurrency)
@@ -91,7 +92,7 @@ defmodule MPP.Receipt do
       encoded: [kind: :value, description: "Base64url-encoded JSON receipt string"]
     ],
     returns: %{type: :tagged_tuple, description: "`{:ok, receipt}` on success, `{:error, reason}` on failure"},
-    errors: [:invalid_base64, :invalid_json, :missing_required_fields, :invalid_field_type],
+    errors: [:invalid_base64, :invalid_json, :missing_required_fields, :invalid_field_type, :invalid_method],
     composes_with: [:encode]
   )
 
@@ -124,7 +125,8 @@ defmodule MPP.Receipt do
   # Deserializes a string-keyed map into a receipt struct.
   defp from_map(%{"method" => method, "reference" => reference, "timestamp" => timestamp} = map)
        when is_binary(timestamp) and is_binary(method) and is_binary(reference) do
-    with {:ok, external_id} <- optional_string(map, "externalId"),
+    with true <- Challenge.valid_method_name?(method) || {:error, :invalid_method},
+         {:ok, external_id} <- optional_string(map, "externalId"),
          {:ok, subscription_id} <- optional_string(map, "subscriptionId"),
          {:ok, funding_currency} <- optional_string(map, "fundingCurrency") do
       {:ok,
