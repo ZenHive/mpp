@@ -113,7 +113,34 @@ defmodule MPP.Verifier do
     with {:ok, receipt, _payer} <- verify_with_payer(credential, opts, before_payment), do: {:ok, receipt}
   end
 
-  @doc "Verify a credential and return the method-authenticated payer, or nil when unavailable."
+  api(
+    :verify_with_payer,
+    "Verify a payment credential and return the method-authenticated payer, or nil when unavailable.",
+    params: [
+      credential: [kind: :value, description: "Parsed MPP credential with echoed challenge and payment payload"],
+      opts: [
+        kind: :value,
+        description:
+          "Keyword list: :secret_key (HMAC key, at least 32 bytes, or a non-empty list of such keys for rotation), :realm, :method (module), :charge (Charge.t()), :method_config (optional map), :digest (static digest or true for per-request binding), :request_body (`{:ok, raw_body}`, `:unavailable` or `:none`)"
+      ]
+    ],
+    returns: %{
+      type: :tagged_tuple,
+      description: "`{:ok, receipt, payer}` on success (payer string or nil), `{:error, %Errors{}}` on failure"
+    },
+    errors: [
+      :invalid_challenge,
+      :intent_mismatch,
+      :method_mismatch,
+      :payment_expired,
+      :realm_mismatch,
+      :request_mismatch,
+      :invalid_payload,
+      :internal_payment_error,
+      :verification_failed
+    ]
+  )
+
   @spec verify_with_payer(Credential.t(), keyword()) :: {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}
   def verify_with_payer(credential, opts), do: verify_with_payer(credential, opts, fn -> :ok end)
 

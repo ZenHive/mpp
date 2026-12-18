@@ -99,8 +99,8 @@ defmodule MPP.Test.SecurityMutations do
         "evm-authorization-dispatch-hash-routed",
         "authorization-dispatch",
         "lib/mpp/methods/evm.ex",
-        ~s|  def verify(%{"type" => "authorization"} = payload, %Charge{} = charge) do\n|,
-        ~s|  def verify(%{"type" => "authorization-mutant"} = payload, %Charge{} = charge) do\n|,
+        ~s|  def verify_with_payer(%{"type" => "authorization"} = payload, %Charge{} = charge) do\n|,
+        ~s|  def verify_with_payer(%{"type" => "authorization-mutant"} = payload, %Charge{} = charge) do\n|,
         ["test/mpp/methods/evm_test.exs"],
         true
       ),
@@ -109,7 +109,7 @@ defmodule MPP.Test.SecurityMutations do
         "evm-authorization-signer-binding",
         "lib/mpp/methods/evm.ex",
         "  defp from_matches?(transfer, expected_from), do: Onchain.Address.equal?(transfer.from, expected_from)\n",
-        "  defp from_matches?(_transfer, _expected_from), do: true\n",
+        "  defp from_matches?(transfer, _expected_from), do: is_map(transfer)\n",
         ["test/mpp/methods/evm_test.exs"],
         false
       ),
@@ -169,14 +169,14 @@ defmodule MPP.Test.SecurityMutations do
         "authorization-dispatch",
         "lib/mpp/methods/tempo.ex",
         """
-          def verify(_payload, %Charge{}) do
+          def verify_with_payer(_payload, %Charge{}) do
             {:error,
              Errors.new(:invalid_payload, ~s(Missing or invalid 'type' field — expected "hash", "transaction", or "proof"))}
           end
         """,
         """
-          def verify(_payload, %Charge{} = charge) do
-            {:ok, Receipt.new(method: "tempo", reference: "mutant", external_id: charge.external_id)}
+          def verify_with_payer(_payload, %Charge{} = charge) do
+            {:ok, Receipt.new(method: "tempo", reference: "mutant", external_id: charge.external_id), nil}
           end
         """,
         ["test/mpp/methods/tempo_test.exs"],

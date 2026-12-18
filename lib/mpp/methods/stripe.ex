@@ -185,6 +185,19 @@ defmodule MPP.Methods.Stripe do
     with {:ok, receipt, _payer} <- verify_with_payer(payload, charge), do: {:ok, receipt}
   end
 
+  api(
+    :verify_with_payer,
+    "Verify a Stripe payment credential and return `{:ok, receipt, payer}`.",
+    params: [
+      payload: [kind: :value, description: "Stripe credential payload map"],
+      charge_or_subscription: [kind: :value, description: "`%Charge{}` or `%Subscription{}` intent struct"]
+    ],
+    returns: %{
+      type: :tagged_tuple,
+      description: "`{:ok, receipt, payer}` on success (payer string or nil), `{:error, %Errors{}}` on failure"
+    }
+  )
+
   @impl MPP.Method
   @spec verify_with_payer(map(), Charge.t() | Subscription.t()) ::
           {:ok, Receipt.t(), String.t() | nil} | {:error, Errors.t()}

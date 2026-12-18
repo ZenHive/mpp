@@ -226,6 +226,19 @@ defmodule MPP.Methods.EVM do
     with {:ok, receipt, _payer} <- verify_with_payer(payload, charge), do: {:ok, receipt}
   end
 
+  api(
+    :verify_with_payer,
+    "Verify an EVM payment credential and return `{:ok, receipt, payer}`.",
+    params: [
+      payload: [kind: :value, description: "EVM credential payload map"],
+      charge: [kind: :value, description: "`%Charge{}` intent struct with EVM method_details"]
+    ],
+    returns: %{
+      type: :tagged_tuple,
+      description: "`{:ok, receipt, payer}` on success, `{:error, %Errors{}}` on failure"
+    }
+  )
+
   @impl MPP.Method
   @spec verify_with_payer(map(), Charge.t()) :: {:ok, Receipt.t(), String.t()} | {:error, Errors.t()}
   def verify_with_payer(%{"type" => "permit2"} = payload, %Charge{} = charge) do

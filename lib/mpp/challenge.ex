@@ -366,6 +366,13 @@ defmodule MPP.Challenge do
   # `|` would shift an HMAC slot, and invalid UTF-8 could not be echoed in a
   # JSON credential. A route still pins the intent it expects.
   # `MPP.Discovery.PaymentInfo` applies the same rule to `x-payment-info` offers.
+  api(
+    :validate_intent,
+    "Validate that an intent name is a non-empty valid UTF-8 binary containing no `|` separator.",
+    params: [intent: [kind: :value, description: "Intent identifier string to validate"]],
+    returns: %{type: :tagged_tuple, description: "`:ok` when valid, `{:error, :invalid_intent}` otherwise"}
+  )
+
   @doc false
   @spec validate_intent(term()) :: :ok | {:error, :invalid_intent}
   def validate_intent(intent) when is_binary(intent) and intent != "" do
