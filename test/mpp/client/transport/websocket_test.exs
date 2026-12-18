@@ -387,6 +387,62 @@ defmodule MPP.Client.Transport.WebSocketTest do
       {{:fatal, :receipt_timeout}, _latched} = Retry.transition(voucher, :receipt_timeout)
     end
 
+    test "a challenge for a settled push credential before progress latches payment_outcome_unknown" do
+      challenge = %Challenge{id: "c", realm: "r", method: "tempo", intent: "charge", request: "e30"}
+
+      for payload <- [%{"type" => "hash", "hash" => "0xabc"}, %{"type" => "zone", "hash" => "0xdef"}],
+          credential <- [payload, %Credential{challenge: challenge, payload: payload}] do
+        {:continue, state} = Retry.transition(Retry.new(), :pay_started)
+        {{:arm_receipt_deadline, _ms}, sent} = Retry.transition(state, {:credential_sent, credential})
+
+        {{:fatal, :payment_outcome_unknown}, latched} = Retry.transition(sent, :challenge)
+        refute Retry.should_pay?(latched)
+        refute Retry.reconnect?(latched)
+        {{:fatal, :payment_outcome_unknown}, _} = Retry.transition(latched, :pay_started)
+
+        # An unacknowledged receipt before any progress keeps it unprogressed.
+        {:continue, final} = Retry.transition(sent, :unacknowledged_receipt)
+        {:continue, final} = Retry.transition(final, :data)
+        {{:fatal, :payment_outcome_unknown}, _} = Retry.transition(final, :challenge)
+      end
+    end
+
+    test "a challenge after progress on a settled push credential continues" do
+      push = %{"type" => "hash", "hash" => "0xabc"}
+
+      for progress <- [:data, :need_voucher] do
+        {:continue, state} = Retry.transition(Retry.new(), :pay_started)
+        {{:arm_receipt_deadline, _ms}, sent} = Retry.transition(state, {:credential_sent, push})
+        {:continue, progressed} = Retry.transition(sent, progress)
+        assert {:continue, _} = Retry.transition(progressed, :challenge)
+
+        # Progress carries across an unacknowledged receipt (mpp-rs Final { progressed: true }).
+        {{:arm_receipt_deadline, _ms}, final} = Retry.transition(progressed, :unacknowledged_receipt)
+        assert {:continue, replaced} = Retry.transition(final, :challenge)
+        refute replaced.fatal?
+        refute replaced.settled_push_pending?
+        refute replaced.payment_progressed?
+      end
+    end
+
+    test "a challenge for a pull credential, or after the push receipt, continues and allows re-pay" do
+      for credential <- [%{"type" => "transaction", "signature" => "0x1"}, %{"type" => "proof"}, %{}] do
+        {:continue, state} = Retry.transition(Retry.new(), :pay_started)
+        {{:arm_receipt_deadline, _ms}, sent} = Retry.transition(state, {:credential_sent, credential})
+        {:continue, replaced} = Retry.transition(sent, :challenge)
+        assert Retry.should_pay?(replaced)
+      end
+
+      {:continue, state} = Retry.transition(Retry.new(), :pay_started)
+      {{:arm_receipt_deadline, _ms}, sent} = Retry.transition(state, {:credential_sent, %{"type" => "hash"}})
+      {:continue, progressed} = Retry.transition(sent, :data)
+      {:continue, settled} = Retry.transition(progressed, :receipt)
+      refute settled.settled_push_pending?
+      refute settled.payment_progressed?
+      assert {:continue, next} = Retry.transition(settled, :challenge)
+      assert Retry.should_pay?(next)
+    end
+
     test "a receipt event is checked against the pending challenge" do
       challenge = %Challenge{id: "c", realm: "r", method: "tempo", intent: "charge", request: "e30"}
       {:continue, state} = Retry.transition(Retry.new(), :pay_started)

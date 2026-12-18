@@ -36,6 +36,15 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
       for good: once more from now when it was disarmed, never extending
       one that is running. `:receipt_timeout` while the deadline is armed
       latches `:receipt_timeout`.
+    * A challenge that arrives while a settled push credential (`type`
+      `"hash"` or `"zone"`) awaits its receipt, before any `:data` or
+      `:need_voucher` showed the server serving it, latches
+      `:payment_outcome_unknown` (mpp-rs #873). The funds already moved, so
+      paying the challenge would pay twice; the caller reconciles the
+      credential's transaction hash instead. Report the credential with
+      `{:credential_sent, credential}` so the state knows its kind; a bare
+      `:credential_sent` is treated as a credential that can be rolled back.
+      After progress a challenge asks for the next payment and continues.
 
   ## HTTPS-only mode
 
@@ -91,6 +100,7 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   @type event ::
           :pay_started
           | :credential_sent
+          | {:credential_sent, MPP.Credential.t() | map()}
           | :receipt
           | {:receipt, MPP.Receipt.t() | map(), MPP.Challenge.t()}
           | :unacknowledged_receipt
@@ -131,7 +141,9 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
           payment_in_flight?: boolean(),
           voucher_in_flight?: boolean(),
           awaiting_receipt?: boolean(),
-          receipt_deadline: receipt_deadline()
+          receipt_deadline: receipt_deadline(),
+          settled_push_pending?: boolean(),
+          payment_progressed?: boolean()
         }
 
   defstruct max_retries: @default_max_retries,
@@ -146,7 +158,9 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
             payment_in_flight?: false,
             voucher_in_flight?: false,
             awaiting_receipt?: false,
-            receipt_deadline: :off
+            receipt_deadline: :off,
+            settled_push_pending?: false,
+            payment_progressed?: false
 
   api(:new, "Build a retry state with mpp-rs / alloy-transport-mpp defaults.",
     params: [
@@ -217,22 +231,10 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
     end
   end
 
-  # A payment credential arms the deadline; a voucher leaves it as it stands
-  # (mpp-rs resets it only where the payment becomes pending).
-  def transition(%__MODULE__{payment_in_flight?: true} = state, :credential_sent) do
-    {{:arm_receipt_deadline, state.handshake_timeout_ms},
-     %{
-       state
-       | payment_in_flight?: false,
-         voucher_in_flight?: false,
-         awaiting_receipt?: true,
-         receipt_deadline: :awaiting_progress
-     }}
-  end
+  def transition(%__MODULE__{} = state, :credential_sent), do: send_credential(state, false)
 
-  def transition(%__MODULE__{} = state, :credential_sent) do
-    {:continue, %{state | payment_in_flight?: false, voucher_in_flight?: false, awaiting_receipt?: true}}
-  end
+  def transition(%__MODULE__{} = state, {:credential_sent, credential}),
+    do: send_credential(state, settled_push?(credential))
 
   # A receipt frame whose body is not an object is a protocol error
   # (refs/mpp-rs/crates/alloy-transport-mpp/src/ws.rs handle_text Receipt).
@@ -255,7 +257,8 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   # A receipt settles the sent credential. Provider work still running keeps
   # its in-flight flag, so it cannot be started a second time.
   def transition(%__MODULE__{} = state, :receipt) do
-    {:continue, %{state | awaiting_receipt?: false, receipt_deadline: :off}}
+    {:continue,
+     %{state | awaiting_receipt?: false, receipt_deadline: :off, settled_push_pending?: false, payment_progressed?: false}}
   end
 
   def transition(%__MODULE__{receipt_deadline: :progressing} = state, :unacknowledged_receipt) do
@@ -289,8 +292,16 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
     latch(state, :second_challenge_in_flight)
   end
 
+  # The settled payment cannot be rolled back, and paying the challenge
+  # would pay twice (refs/mpp-rs/crates/alloy-transport-mpp/src/ws.rs
+  # handle_text Challenge, settled_transaction_hash).
+  def transition(%__MODULE__{settled_push_pending?: true, payment_progressed?: false} = state, :challenge) do
+    latch(state, :payment_outcome_unknown)
+  end
+
   def transition(%__MODULE__{awaiting_receipt?: true} = state, :challenge) do
-    {:continue, %{state | awaiting_receipt?: false, receipt_deadline: :off}}
+    {:continue,
+     %{state | awaiting_receipt?: false, receipt_deadline: :off, settled_push_pending?: false, payment_progressed?: false}}
   end
 
   def transition(%__MODULE__{} = state, :challenge), do: {:continue, state}
@@ -299,7 +310,16 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   def transition(%__MODULE__{} = state, :provider_error), do: latch(state, :provider_error)
   # The server rejected whatever was pending.
   def transition(%__MODULE__{} = state, :server_error) do
-    latch(%{state | awaiting_receipt?: false, receipt_deadline: :off}, :server_error)
+    latch(
+      %{
+        state
+        | awaiting_receipt?: false,
+          receipt_deadline: :off,
+          settled_push_pending?: false,
+          payment_progressed?: false
+      },
+      :server_error
+    )
   end
 
   def transition(%__MODULE__{} = state, :malformed_frame), do: latch(state, :malformed_frame)
@@ -442,7 +462,36 @@ defmodule MPP.Client.Transport.WebSocket.Retry do
   def transient_close?(code) when code in @transient_close_codes, do: true
   def transient_close?(_code), do: false
 
-  defp progress(%__MODULE__{receipt_deadline: :awaiting_progress} = state), do: %{state | receipt_deadline: :progressing}
+  # A payment credential arms the deadline; a voucher leaves it as it stands
+  # (mpp-rs resets it only where the payment becomes pending).
+  defp send_credential(%__MODULE__{payment_in_flight?: true} = state, settled_push?) do
+    {{:arm_receipt_deadline, state.handshake_timeout_ms},
+     %{
+       state
+       | payment_in_flight?: false,
+         voucher_in_flight?: false,
+         awaiting_receipt?: true,
+         receipt_deadline: :awaiting_progress,
+         settled_push_pending?: settled_push?,
+         payment_progressed?: false
+     }}
+  end
+
+  defp send_credential(state, _settled_push?) do
+    {:continue, %{state | payment_in_flight?: false, voucher_in_flight?: false, awaiting_receipt?: true}}
+  end
+
+  # A credential whose payment moved funds before it was sent: a Tempo push
+  # hash or a Zone withdrawal.
+  defp settled_push?(%MPP.Credential{payload: payload}), do: settled_push?(payload)
+  defp settled_push?(%{"type" => type}), do: type in ["hash", "zone"]
+  defp settled_push?(_credential), do: false
+
+  # Only the first progress after the send counts, as in mpp-rs
+  # ReceiptDeadline::progressed (a `:final` reached without it stays unprogressed).
+  defp progress(%__MODULE__{receipt_deadline: :awaiting_progress} = state),
+    do: %{state | receipt_deadline: :progressing, payment_progressed?: true}
+
   defp progress(state), do: state
 
   defp latch(state, reason) do

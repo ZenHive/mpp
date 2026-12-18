@@ -451,7 +451,15 @@ defmodule MPP.X402.PlugTest do
   test "verification and settlement failures stop the pipeline and retain the replay claim" do
     for {stage, response, expected} <- [
           {:verify, {:ok, %{"isValid" => false}}, "verify_failed"},
-          {:verify, {:ok, %{"isValid" => false, "invalidMessage" => "declined"}}, "declined"},
+          {:verify, {:ok, %{"isValid" => false, "invalidReason" => "insufficient_funds"}}, "insufficient_funds"},
+          {:settle,
+           {:ok,
+            %{
+              "success" => false,
+              "network" => "eip155:84532",
+              "transaction" => "",
+              "errorReason" => "invalid_transaction_state"
+            }}, "invalid_transaction_state"},
           {:settle, {:ok, %{"success" => false, "network" => "eip155:84532", "transaction" => ""}}, "settle_failed"},
           {:settle, {:error, Errors.new(:verification_failed, "custom failure")}, "custom failure"}
         ] do
@@ -466,6 +474,58 @@ defmodule MPP.X402.PlugTest do
       assert problem_detail(settle(opts, payload)) =~ "already been presented"
       refute_received {:settle, _, _}
     end
+  end
+
+  test "facilitator free-text messages and malformed reason codes never reach the problem detail" do
+    long = String.duplicate("r", 129)
+    revert = "execution reverted: transferWithAuthorization(0xdeadbeef, sig 0xc0ffee)"
+
+    for {stage, response, leaked, expected} <- [
+          {:verify, %{"isValid" => false, "invalidMessage" => revert}, revert, "x402 verify_failed"},
+          {:verify, %{"isValid" => false, "invalidMessage" => revert, "invalidReason" => "insufficient_funds"}, revert,
+           "insufficient_funds"},
+          {:verify, %{"isValid" => false, "invalidReason" => "bad\nreason"}, "bad\nreason", "x402 verify_failed"},
+          {:verify, %{"isValid" => false, "invalidReason" => "bad\rreason"}, "bad\rreason", "x402 verify_failed"},
+          {:verify, %{"isValid" => false, "invalidReason" => long}, long, "x402 verify_failed"},
+          {:verify, %{"isValid" => false, "invalidReason" => ""}, nil, "x402 verify_failed"},
+          {:verify, %{"isValid" => false, "invalidReason" => 42}, nil, "x402 verify_failed"},
+          {:settle, %{"success" => false, "network" => "eip155:84532", "transaction" => "", "errorMessage" => revert},
+           revert, "x402 settle_failed"},
+          {:settle,
+           %{
+             "success" => false,
+             "network" => "eip155:84532",
+             "transaction" => "",
+             "errorMessage" => revert,
+             "errorReason" => "insufficient_funds"
+           }, revert, "insufficient_funds"},
+          {:settle,
+           %{"success" => false, "network" => "eip155:84532", "transaction" => "", "errorReason" => "multi\r\nline"},
+           "multi\r\nline", "x402 settle_failed"},
+          {:settle, %{"success" => false, "network" => "eip155:84532", "transaction" => "", "errorReason" => long}, long,
+           "x402 settle_failed"}
+        ] do
+      opts = plug_opts(self(), store: start_replay_store!())
+      payload = signed_payload(opts)
+      client = Map.put(opts.x402.facilitator, stage, fn _, _ -> {:ok, response} end)
+      opts = %{opts | x402: %{opts.x402 | facilitator: client}}
+      failed = settle(opts, payload)
+
+      assert failed.status == 402
+      detail = problem_detail(failed)
+      assert detail == expected
+      refute detail =~ "execution reverted"
+      if leaked, do: refute(detail =~ leaked)
+    end
+
+    exact = String.duplicate("r", 128)
+    opts = plug_opts(self(), store: start_replay_store!())
+
+    client =
+      Map.put(opts.x402.facilitator, :verify, fn _, _ -> {:ok, %{"isValid" => false, "invalidReason" => exact}} end)
+
+    opts = %{opts | x402: %{opts.x402 | facilitator: client}}
+    assert problem_detail(settle(opts, signed_payload(opts))) == exact
   end
 
   test "raw and typed-internal facilitator errors return the generic internal error and log the term" do

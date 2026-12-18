@@ -959,10 +959,48 @@ defmodule MPP.Session.ActionsTest do
 
       assert {:error, %Errors{} = below} = Actions.dispatch(close_payload(5), opts)
       assert String.contains?(below.type, "verification-failed")
-      assert below.detail =~ "spent"
+      assert below.detail == "close voucher amount is below spent"
 
       assert {:error, %Errors{} = above} = Actions.dispatch(close_payload(2_000), opts)
       assert String.contains?(above.type, "amount-exceeds-deposit")
+    end
+
+    test "checks the settled bound before the spent bound and never reports spent", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      {:ok, channel} = Store.get(store, @channel_id)
+      assert :ok = Store.put(store, %{channel | settled: 30, spent: 47})
+
+      assert {:error, %Errors{} = below_settled} = Actions.dispatch(close_payload(20), opts)
+      assert String.contains?(below_settled.type, "verification-failed")
+      assert below_settled.detail == "close voucher amount is below settled"
+
+      assert {:error, %Errors{} = below_spent} = Actions.dispatch(close_payload(35), opts)
+      assert String.contains?(below_spent.type, "verification-failed")
+      assert below_spent.detail == "close voucher amount is below spent"
+      refute below_spent.detail =~ "47"
+
+      assert {:ok, %Channel{status: :active, settled: 30, spent: 47}} = Store.get(store, @channel_id)
+    end
+
+    test "a close at exactly settled below spent gets the opaque below-spent detail", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      {:ok, channel} = Store.get(store, @channel_id)
+      assert :ok = Store.put(store, %{channel | settled: 30, spent: 47})
+
+      assert {:error, %Errors{} = error} = Actions.dispatch(close_payload(30), opts)
+      assert String.contains?(error.type, "verification-failed")
+      assert error.detail == "close voucher amount is below spent"
+      refute error.detail =~ "47"
+      assert {:ok, %Channel{status: :active}} = Store.get(store, @channel_id)
+    end
+
+    test "a close at exactly the settled amount stays cooperative", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      {:ok, channel} = Store.get(store, @channel_id)
+      assert :ok = Store.put(store, %{channel | settled: 30, spent: 30})
+
+      assert {:ok, _receipt} = Actions.dispatch(close_payload(30), opts)
+      assert {:ok, %Channel{status: :closed}} = Store.get(store, @channel_id)
     end
 
     test "fails closed without a settlement callback and leaves the channel active", %{opts: opts, store: store} do

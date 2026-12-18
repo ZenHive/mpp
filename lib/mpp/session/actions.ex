@@ -715,13 +715,17 @@ defmodule MPP.Session.Actions do
   defp close_channel(channel, payload, opts) do
     proof = settlement_proof(payload, opts)
 
+    # `< settled` is checked before `< spent`, and the below-spent detail
+    # carries no amount, so a rejected close does not report the channel's
+    # spent value (refs/mpp-rs src/protocol/methods/tempo/session_method/close.rs
+    # validate_close_amount). A close at exactly `settled` passes the settled
+    # bound and still faces the spent bound.
     cond do
+      payload.cumulative_amount < channel.settled ->
+        {:error, Errors.new(:verification_failed, "close voucher amount is below settled")}
+
       payload.cumulative_amount < channel.spent ->
-        {:error,
-         Errors.new(
-           :verification_failed,
-           "close voucher amount must be >= #{channel.spent} (spent)"
-         )}
+        {:error, Errors.new(:verification_failed, "close voucher amount is below spent")}
 
       payload.cumulative_amount > channel.deposit ->
         {:error, Errors.new(:amount_exceeds_deposit, "close voucher amount exceeds deposit")}

@@ -380,14 +380,28 @@ defmodule MPP.X402.Plug do
   defp require_valid(%{"isValid" => true}), do: :ok
 
   defp require_valid(%{"isValid" => false} = verified) do
-    {:error, verified["invalidMessage"] || verified["invalidReason"] || :verify_failed}
+    {:error, failure_reason(verified["invalidReason"], :verify_failed)}
   end
 
   defp require_success(%{"success" => true}), do: :ok
 
   defp require_success(%{"success" => false} = settled) do
-    {:error, settled["errorMessage"] || settled["errorReason"] || :settle_failed}
+    {:error, failure_reason(settled["errorReason"], :settle_failed)}
   end
+
+  # The client sees only the facilitator's short reason code, never its
+  # free-text `invalidMessage` / `errorMessage`; a code that is long or spans
+  # lines is replaced by the fixed fallback (refs/mppx src/internal/x402/Types.ts
+  # failureReason).
+  @max_failure_reason_bytes 128
+
+  defp failure_reason(reason, fallback) when is_binary(reason) and reason != "" do
+    if byte_size(reason) <= @max_failure_reason_bytes and not String.contains?(reason, ["\r", "\n"]),
+      do: reason,
+      else: fallback
+  end
+
+  defp failure_reason(_reason, fallback), do: fallback
 
   defp put_settlement(conn, settled) do
     conn
