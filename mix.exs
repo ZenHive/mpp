@@ -28,7 +28,8 @@ defmodule MPP.MixProject do
       preferred_envs: [
         "test.json": :test,
         "dialyzer.json": :dev,
-        "mutation.security": :test
+        "mutation.security": :test,
+        "test.lynx": :test
       ]
     ]
   end
@@ -62,6 +63,8 @@ defmodule MPP.MixProject do
       # Testnet funding for integration tests. Test-only so it stays out of the
       # published package (hex rejects non-Hex prod deps; `only: :test` is not one).
       {:faucet_ex, "~> 0.1", only: :test},
+      # Lean 4 kernel-checked laws for the :lynx suite (mix test.lynx).
+      {:lynx, "~> 0.4.0", only: :test},
       # Independent OpenAPI 3.1 decoder used by discovery tests. 3.22.3+
       # admits decimal 3, which the rest of the lock already carries.
       {:open_api_spex, "~> 3.22.3", only: [:dev, :test], runtime: false},
@@ -255,6 +258,8 @@ defmodule MPP.MixProject do
         "compile --warnings-as-errors"
       ],
       "mutation.security": "run test/mutation/security_campaign.exs",
+      # Opt-in Lean 4 kernel-checked laws (Lynx). Needs `lake` on PATH (.tool-versions).
+      "test.lynx": &test_lynx/1,
       # Fails when AGENTS.md has drifted from CLAUDE.md. Compares rendered output,
       # not mtimes, so drift in a transitive @-import is caught too.
       "agents.check": [
@@ -280,6 +285,20 @@ defmodule MPP.MixProject do
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
+
+  # A kernel check of one law can take several GiB, so laws run one group at a
+  # time on two Lean workers of two threads each unless the caller sets
+  # LYNX_JOBS / LEAN_NUM_THREADS or passes its own --max-cases.
+  @spec test_lynx([String.t()]) :: :ok
+  defp test_lynx(args) do
+    for {var, default} <- [{"LYNX_JOBS", "2"}, {"LEAN_NUM_THREADS", "2"}], System.get_env(var) in [nil, ""] do
+      System.put_env(var, default)
+    end
+
+    max_cases = if "--max-cases" in args, do: [], else: ["--max-cases", "1"]
+    Mix.Task.run("test", ["--only", "lynx"] ++ max_cases ++ args)
+    :ok
+  end
 
   # Both gates below shell out to scripts that live OUTSIDE this repo, on the
   # developer host: the AGENTS.md renderer needs the claude-marketplace
