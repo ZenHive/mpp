@@ -133,6 +133,7 @@ defmodule MPP.Methods.EVMTest do
       charge
       | method_details: %{
           "rpc_url" => @rpc_url,
+          "require_presenter_binding" => false,
           "chain_id" => @chain_id,
           "req_options" => [plug: {Req.Test, EVM}],
           "store" => false
@@ -315,7 +316,7 @@ defmodule MPP.Methods.EVMTest do
       end
     end
 
-    test "402 challenge encodes credentialTypes and permit2Address in methodDetails" do
+    test "402 advertises presenter binding and accepts a signed hash" do
       config =
         PaymentPlug.init(
           secret_key: "hmac-secret-for-evm-challenge-test",
@@ -326,7 +327,9 @@ defmodule MPP.Methods.EVMTest do
           recipient: @recipient,
           method_config: %{
             "rpc_url" => @rpc_url,
-            "chain_id" => @chain_id
+            "chain_id" => @chain_id,
+            "store" => false,
+            "req_options" => [plug: {Req.Test, EVM}]
           }
         )
 
@@ -341,9 +344,21 @@ defmodule MPP.Methods.EVMTest do
       assert {:ok, json} = Base.url_decode64(challenge.request, padding: false)
       assert {:ok, request} = Jason.decode(json)
 
+      assert request["methodDetails"]["presenterBinding"] == true
       assert request["methodDetails"]["chainId"] == @chain_id
       assert request["methodDetails"]["credentialTypes"] == ["hash"]
       assert request["methodDetails"]["permit2Address"] == @canonical_permit2
+
+      {account, payload} = signed_hash(challenge.id)
+      credential = %MPP.Credential{challenge: challenge, payload: payload, source: MPP.DID.evm_did(account, @chain_id)}
+
+      Req.Test.stub(EVM, fn conn ->
+        rpc_dispatch(conn, %{"eth_getTransactionReceipt" => receipt_with_transfer(sender: account)})
+      end)
+
+      paid = paid_request(config, credential)
+      refute paid.halted
+      assert paid.assigns.mpp_payer == account
     end
   end
 
@@ -358,6 +373,181 @@ defmodule MPP.Methods.EVMTest do
         EVM.validate_config!(required_config(%{"authorization" => %{"name" => "USDC"}}))
       end
     end
+  end
+
+  describe "hash presenter binding" do
+    setup %{charge: charge} do
+      start_supervised!(MemoryStore)
+      {account, payload} = signed_hash("charge-a")
+
+      details =
+        charge.method_details
+        |> Map.delete("require_presenter_binding")
+        |> Map.merge(%{
+          "store" => MemoryStore,
+          "challenge_id" => "charge-a",
+          "realm" => "api.example.com",
+          "credential_source" => MPP.DID.evm_did(account, @chain_id)
+        })
+
+      {:ok, charge: %{charge | method_details: details}, account: account, payload: payload}
+    end
+
+    test "requires and advertises binding unless explicitly disabled", %{charge: charge} do
+      assert %{"presenterBinding" => true} = EVM.challenge_method_details(charge)
+
+      for flag <- [nil, true, false] do
+        configured = put_in(charge.method_details["require_presenter_binding"], flag)
+        assert :ok = EVM.validate_config!(configured.method_details)
+        details = EVM.challenge_method_details(configured)
+
+        if flag == false do
+          refute Map.has_key?(details, "presenterBinding")
+        else
+          assert details["presenterBinding"] == true
+
+          assert {:error, %Errors{detail: "Presenter binding requires 'presenterSignature'"}} =
+                   EVM.verify(%{"hash" => @tx_hash}, configured)
+        end
+      end
+
+      assert_raise ArgumentError, ~r/require_presenter_binding/, fn ->
+        EVM.validate_config!(required_config(%{"require_presenter_binding" => "false"}))
+      end
+    end
+
+    for kind <- [:erc20, :native] do
+      test "#{kind} reserves the hash only for a matching sender and challenge", %{
+        charge: charge,
+        account: account,
+        payload: payload
+      } do
+        {charge, payload, results} =
+          case unquote(kind) do
+            :erc20 ->
+              receipt = %{receipt_with_transfer(sender: account) | "from" => @sender}
+              {charge, payload, %{"eth_getTransactionReceipt" => receipt}}
+
+            :native ->
+              {%{charge | currency: "ETH", amount: "1000000000000000000"}, Map.delete(payload, "type"),
+               %{
+                 "eth_getTransactionReceipt" => %{native_receipt() | "from" => account},
+                 "eth_getTransactionByHash" => %{native_tx() | "from" => account}
+               }}
+          end
+
+        other = put_in(charge.method_details["challenge_id"], "charge-b")
+        Req.Test.stub(EVM, fn _ -> flunk("unexpected RPC before proof verification") end)
+        assert {:error, %Errors{type: type}} = EVM.verify(Map.delete(payload, "presenterSignature"), other)
+        assert type =~ "invalid-payload"
+        assert {:error, %Errors{type: type}} = EVM.verify(payload, other)
+        assert type =~ "verification-failed"
+
+        {second, signed} = signed_hash("charge-b")
+        other = put_in(other.method_details["credential_source"], MPP.DID.evm_did(second, @chain_id))
+        Req.Test.stub(EVM, fn conn -> rpc_dispatch(conn, results) end)
+        assert {:error, %Errors{type: type}} = EVM.verify(signed, other)
+        assert type =~ "verification-failed"
+        assert :not_found = MemoryStore.get("mpp:evm:" <> @tx_hash)
+        assert {:ok, %Receipt{reference: @tx_hash}, ^account} = EVM.verify_with_payer(payload, charge)
+        assert {:ok, _} = MemoryStore.get("mpp:evm:" <> @tx_hash)
+      end
+    end
+
+    test "checks both native senders independently", %{charge: charge, account: account, payload: payload} do
+      charge = %{charge | currency: "ETH", amount: "1000000000000000000"}
+
+      for {tx_from, receipt_from} <- [{@sender, account}, {account, @sender}] do
+        Req.Test.stub(EVM, fn conn ->
+          rpc_dispatch(conn, %{
+            "eth_getTransactionReceipt" => %{native_receipt() | "from" => receipt_from},
+            "eth_getTransactionByHash" => %{native_tx() | "from" => tx_from}
+          })
+        end)
+
+        assert {:error, %Errors{detail: detail}} = EVM.verify(payload, charge)
+        assert detail =~ "sender does not match presenter"
+        assert :not_found = MemoryStore.get("mpp:evm:" <> @tx_hash)
+      end
+    end
+
+    test "rejects malformed or mismatched proofs before RPC even when optional", %{
+      charge: charge,
+      account: account,
+      payload: payload
+    } do
+      Req.Test.stub(EVM, fn _ -> flunk("unexpected RPC before proof verification") end)
+
+      for flag <- [true, false] do
+        configured = put_in(charge.method_details["require_presenter_binding"], flag)
+
+        bad_recovery = binary_part(payload["presenterSignature"], 0, 130) <> "ff"
+
+        for signature <- [false, 42, %{}, "", "0xdead", bad_recovery, "0x" <> String.duplicate("00", 65)] do
+          assert {:error, %Errors{detail: detail}} =
+                   EVM.verify(%{payload | "presenterSignature" => signature}, configured)
+
+          assert detail =~ "presenter"
+        end
+
+        for overrides <- [
+              %{"credential_source" => nil},
+              %{"credential_source" => "did:pkh:eip155:+1:#{account}"},
+              %{"credential_source" => "did:pkh:eip155:1:bad"},
+              %{"credential_source" => MPP.DID.evm_did(account, 2)},
+              %{"credential_source" => MPP.DID.evm_did(@sender, 1)},
+              %{"chain_id" => 2, "credential_source" => MPP.DID.evm_did(account, 2)},
+              %{"realm" => "other.example.com"},
+              %{"challenge_id" => nil}
+            ] do
+          invalid = %{configured | method_details: Map.merge(configured.method_details, overrides)}
+          assert {:error, %Errors{type: type}} = EVM.verify(payload, invalid)
+          assert type =~ "verification-failed"
+        end
+      end
+
+      assert :not_found = MemoryStore.get("mpp:evm:" <> @tx_hash)
+    end
+
+    test "treats a nil signature as absent", %{charge: charge, payload: payload} do
+      unsigned = %{payload | "presenterSignature" => nil}
+      assert {:error, %Errors{detail: "Presenter binding requires 'presenterSignature'"}} = EVM.verify(unsigned, charge)
+
+      stub_success()
+
+      assert {:ok, %Receipt{reference: @tx_hash}} =
+               EVM.verify(unsigned, put_in(charge.method_details["require_presenter_binding"], false))
+    end
+
+    test "opt-out accepts a valid signature matching the transfer", %{charge: charge, payload: payload, account: account} do
+      charge = put_in(charge.method_details["require_presenter_binding"], false)
+
+      Req.Test.stub(EVM, fn conn ->
+        rpc_dispatch(conn, %{"eth_getTransactionReceipt" => receipt_with_transfer(sender: account)})
+      end)
+
+      assert {:ok, %Receipt{reference: @tx_hash}, ^account} = EVM.verify_with_payer(payload, charge)
+    end
+
+    test "opt-out still binds a supplied signature to the transfer", %{charge: charge, payload: payload} do
+      charge = put_in(charge.method_details["require_presenter_binding"], false)
+      stub_success()
+      assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} = EVM.verify(payload, charge)
+      assert {:ok, %Receipt{}} = EVM.verify(Map.delete(payload, "presenterSignature"), charge)
+    end
+  end
+
+  @spec signed_hash(String.t()) :: {String.t(), map()}
+  defp signed_hash(id) do
+    key = :crypto.strong_rand_bytes(32)
+    {:ok, address} = Onchain.Signer.Secp256k1.get_address(key)
+    account = Onchain.Hex.encode_hex(address)
+
+    digest =
+      MPP.Methods.Tempo.Proof.hash(%{account: account, chain_id: @chain_id, challenge_id: id, realm: "api.example.com"})
+
+    signature = MPP.Test.TempoAccessKey.sign_proof!(digest, key, address)
+    {account, %{"type" => "hash", "hash" => @tx_hash, "presenterSignature" => signature}}
   end
 
   describe "verify/2 — ERC-20 path" do
@@ -627,6 +817,7 @@ defmodule MPP.Methods.EVMTest do
           {"value", "-0x1"},
           {"value", "0x-1"},
           {"value", nil},
+          {"from", "0x1234"},
           {"to", "0x1234"},
           {"to", "0x" <> String.duplicate("zz", 20)}
         ] do
@@ -686,6 +877,7 @@ defmodule MPP.Methods.EVMTest do
         charge
         | method_details: %{
             "rpc_url" => @rpc_url,
+            "require_presenter_binding" => false,
             "req_options" => [plug: {Req.Test, EVM}]
           }
       }

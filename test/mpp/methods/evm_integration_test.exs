@@ -148,6 +148,7 @@ defmodule MPP.Methods.EVMIntegrationTest do
         recipient: recipient_address,
         method_config: %{
           "rpc_url" => rpc_url,
+          "require_presenter_binding" => false,
           "chain_id" => @default_chain_id
         }
       )
@@ -162,6 +163,7 @@ defmodule MPP.Methods.EVMIntegrationTest do
         recipient: native_recipient_address,
         method_config: %{
           "rpc_url" => rpc_url,
+          "require_presenter_binding" => false,
           "chain_id" => @default_chain_id
         }
       )
@@ -355,6 +357,7 @@ defmodule MPP.Methods.EVMIntegrationTest do
       recipient: recipient,
       method_details: %{
         "rpc_url" => rpc_url,
+        "require_presenter_binding" => false,
         "chain_id" => @default_chain_id,
         # These transfer-matching tests reuse the same real on-chain hash across
         # positive and negative cases. Dedup is on by default now, so opt out

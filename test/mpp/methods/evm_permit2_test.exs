@@ -57,8 +57,10 @@ defmodule MPP.Methods.EVMPermit2Test do
     assert {:ok, "0xfe8ec1a7" <> _} = Permit2.calldata(payload, ctx.owner)
     assert {:error, error} = Permit2.verify(Map.update!(payload, "transferDetails", &Enum.reverse/1), charge)
     assert error.detail == "Permit2 ordered transfers do not match charge"
-    assert EVM.challenge_method_details(charge)["splits"] == splits
-    assert EVM.challenge_method_details(charge)["credentialTypes"] == ["permit2"]
+    details = EVM.challenge_method_details(charge)
+    assert details["splits"] == splits
+    assert details["credentialTypes"] == ["permit2"]
+    refute Map.has_key?(details, "presenterBinding")
     assert {:error, hash_error} = EVM.verify(%{"hash" => "0x" <> String.duplicate("ab", 32)}, charge)
     assert hash_error.detail == "EVM hash credentials do not support splits"
 
@@ -83,7 +85,8 @@ defmodule MPP.Methods.EVMPermit2Test do
 
     assert EVM.challenge_method_details(%{ctx.charge | currency: @split})["credentialTypes"] == ["permit2", "hash"]
     details = EVM.challenge_method_details(ctx.charge)
-    assert details |> Map.keys() |> Enum.sort() == ["chainId", "credentialTypes", "permit2Address"]
+    assert details |> Map.keys() |> Enum.sort() == ["chainId", "credentialTypes", "permit2Address", "presenterBinding"]
+    assert details["presenterBinding"] == true
     assert details["permit2Address"] == @contract
     refute Permit2.offered?(%{ctx.charge | method_details: nil})
 

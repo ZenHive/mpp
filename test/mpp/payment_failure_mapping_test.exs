@@ -50,6 +50,7 @@ defmodule MPP.PaymentFailureMappingTest do
           method_config: %{
             "rpc_url" => "https://rpc.example.com",
             "chain_id" => 1,
+            "require_presenter_binding" => false,
             "store" => unquote(if(failure == :store, do: FailingStore, else: false)),
             "req_options" => [plug: {Req.Test, method}]
           }

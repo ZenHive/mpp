@@ -22,16 +22,16 @@ defmodule MPP.Methods.EVM.RPC do
   end
 
   @doc """
-  Fetch a transaction's recipient and value by hash (`eth_getTransactionByHash`).
+  Fetch a transaction's sender, recipient and value by hash (`eth_getTransactionByHash`).
 
-  Reads only `to` and `value` from the raw result rather than decoding a full
+  Reads only `from`, `to` and `value` from the raw result rather than decoding a full
   Ethereum signing envelope, so chain-specific transaction types (OP Stack
-  deposits, zkSync, Celo) still verify. Both fields are validated strictly:
-  `to` is `nil` or a 20-byte address, `value` a hex quantity.
+  deposits, zkSync, Celo) still verify. Addresses decode to 20-byte
+  binaries or `nil` when absent. The value must be a hex quantity.
   An unknown hash is `{:ok, nil}`.
   """
   @spec transaction_by_hash(String.t(), keyword()) ::
-          {:ok, %{to: binary() | nil, value: non_neg_integer()} | nil} | {:error, term()}
+          {:ok, %{from: binary() | nil, to: binary() | nil, value: non_neg_integer()} | nil} | {:error, term()}
   def transaction_by_hash(hash, opts) when is_binary(hash) and is_list(opts) do
     case Onchain.RPC.call("eth_getTransactionByHash", [hash], opts) do
       {:ok, nil} -> {:ok, nil}
@@ -42,24 +42,26 @@ defmodule MPP.Methods.EVM.RPC do
   end
 
   defp decode_transfer(%{"value" => value} = tx) when is_binary(value) do
-    with {:ok, to} <- decode_to(Map.get(tx, "to")),
+    with {:ok, to} <- decode_address(tx["to"], :invalid_transaction_to),
+         {:ok, from} <- decode_address(tx["from"], :invalid_transaction_from),
          {:ok, amount} <- decode_quantity(value) do
-      {:ok, %{to: to, value: amount}}
+      {:ok, %{from: from, to: to, value: amount}}
     end
   end
 
   defp decode_transfer(tx), do: {:error, {:invalid_transaction, tx}}
 
-  defp decode_to(nil), do: {:ok, nil}
+  @spec decode_address(term(), atom()) :: {:ok, binary() | nil} | {:error, {atom(), term()}}
+  defp decode_address(nil, _error), do: {:ok, nil}
 
-  defp decode_to("0x" <> hex = to) when byte_size(hex) == 40 do
+  defp decode_address("0x" <> hex = input, error) when byte_size(hex) == 40 do
     case Base.decode16(hex, case: :mixed) do
       {:ok, address} -> {:ok, address}
-      :error -> {:error, {:invalid_transaction_to, to}}
+      :error -> {:error, {error, input}}
     end
   end
 
-  defp decode_to(to), do: {:error, {:invalid_transaction_to, to}}
+  defp decode_address(input, error), do: {:error, {error, input}}
 
   defp decode_quantity("0x" <> digits = value) do
     if digits =~ ~r/\A[0-9a-fA-F]+\z/,

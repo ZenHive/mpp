@@ -7,7 +7,7 @@ defmodule MPP.Methods.EVM do
 
   Works on any EVM chain (Ethereum, Base, Polygon, Arbitrum, etc.) by configuring
   the appropriate RPC endpoint and chain ID. The client broadcasts a transaction,
-  then sends the transaction hash as a credential. The server fetches the receipt
+  then presents the transaction hash and a signed proof. The server fetches the receipt
   via RPC and verifies the transfer matches the charge intent.
 
   ## Configuration
@@ -35,6 +35,9 @@ defmodule MPP.Methods.EVM do
     * `"permit2_address"` — (optional) Permit2 contract advertised as
       `permit2Address` in challenge `methodDetails`. Defaults to the canonical
       deployment `0x000000000022D473030F116dDEE9F6B43aC78BA3`
+    * `"require_presenter_binding"` — hash credentials require a signed proof by
+      default (including `nil`). Set to `false` to accept unsigned hashes.
+      A supplied `presenterSignature` is always verified.
     * `"store"` — (optional) replay-dedup store, **on by default** (see "Replay
       protection"): when absent, the app-started `MPP.Tempo.ConCacheStore` enforces
       single-use of each on-chain transaction hash out of the box. Pass a module
@@ -65,23 +68,24 @@ defmodule MPP.Methods.EVM do
 
   ## Replay protection
 
-  This method verifies an **already-broadcast** transaction by hash and matches it
-  against the charge's `token`/`to`/`amount`. That match alone does not bind the
-  proof to a single use, so without a dedup store one settled transfer can satisfy
-  unlimited future charges on a static-price route (replay).
-
-  Configure `"store"` to make each transaction hash single-use: the hash is checked
-  before verification and atomically committed after, reusing the same
+  By default the store checks each transaction hash before RPC verification
+  and atomically marks it used after a successful transfer match, reusing the same
   `MPP.Tempo.Store` behaviour (and `MPP.Tempo.ConCacheStore`) as the Tempo method.
   The store's TTL must be ≥ your challenge `expires_in` (a good default is 2×) so a
   hash cannot be evicted and replayed while its challenge is still valid.
 
-  **Residual limitation of `type="hash"`:** a store makes each transaction
-  single-use, but the hash-pointer credential carries no on-chain binding to a
-  *specific* challenge — so on its *first* presentation, any unrelated transfer
-  that happens to match `token`/`to`/`amount` is accepted. Prefer
-  `type="authorization"` when the token implements EIP-3009: the nonce is the
-  `challengeHash`, so the authorization can settle only that challenge.
+  ## Presenter binding
+
+  When `presenterBinding` is advertised, typed and untyped hash credentials
+  must include a top-level `source` (`did:pkh:eip155:<chain_id>:<address>`) and a
+  payload `presenterSignature`. The source account signs the EIP-712 `Proof`
+  (`account`, `challengeId`, `realm`) in the MPP v3 domain on the configured chain.
+  The account must match the ERC-20 transfer sender or both native transaction
+  and receipt senders. The store enforces single use independently of this proof.
+
+  Presenter binding verifies 65-byte EOA ECDSA signatures. For smart-contract
+  wallets (ERC-1271), set `"require_presenter_binding" => false` to allow unsigned
+  hashes or use `authorization` or `permit2` where supported.
 
   ## Credential Payload
 
@@ -123,6 +127,7 @@ defmodule MPP.Methods.EVM do
   use MPP.Method
   use Descripex, namespace: "/methods"
 
+  alias MPP.DID
   alias MPP.Errors
   alias MPP.Intents.Charge
   alias MPP.Methods.EVM.Authorization
@@ -130,6 +135,7 @@ defmodule MPP.Methods.EVM do
   alias MPP.Methods.EVM.RPC, as: EvmRPC
   alias MPP.Methods.EVM.Transaction
   alias MPP.Methods.Shared
+  alias MPP.Methods.Tempo.Proof
   alias MPP.Receipt
   alias MPP.Tempo.ConCacheStore
   alias MPP.Tempo.Store
@@ -184,6 +190,10 @@ defmodule MPP.Methods.EVM do
     if missing != [] do
       raise ArgumentError,
             "MPP.Methods.EVM requires these keys in method_config: #{Enum.join(missing, ", ")}"
+    end
+
+    if config["require_presenter_binding"] not in [nil, true, false] do
+      raise ArgumentError, ~s{MPP.Methods.EVM "require_presenter_binding" must be a boolean or nil}
     end
 
     validate_store!(config["store"])
@@ -268,20 +278,59 @@ defmodule MPP.Methods.EVM do
          {:ok, hash} <- Shared.extract_hash(payload),
          {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "EVM"),
          :ok <- require_recipient(charge),
+         {:ok, expected_from} <- verify_hash_presenter(payload, config),
          :ok <- check_hash_unused(store, hash),
-         {:ok, receipt, payer} <- verify_transfer(hash, charge, rpc_url, config),
+         {:ok, receipt, payer} <- verify_transfer(hash, charge, rpc_url, config, expected_from),
          :ok <- commit_hash_used(store, hash, config) do
       {:ok, receipt, payer}
     end
   end
 
+  @spec presenter_binding_required?(map()) :: boolean()
+  defp presenter_binding_required?(config), do: config["require_presenter_binding"] != false
+
+  @spec verify_hash_presenter(map(), map()) :: {:ok, String.t() | nil} | {:error, Errors.t()}
+  defp verify_hash_presenter(payload, config) do
+    case payload["presenterSignature"] do
+      signature when is_binary(signature) and signature != "" ->
+        verify_presenter_signature(signature, config)
+
+      nil ->
+        if presenter_binding_required?(config),
+          do: {:error, Errors.new(:invalid_payload, "Presenter binding requires 'presenterSignature'")},
+          else: {:ok, nil}
+
+      _ ->
+        {:error, Errors.new(:invalid_payload, "Invalid 'presenterSignature' field in credential payload")}
+    end
+  end
+
+  @spec verify_presenter_signature(String.t(), map()) :: {:ok, String.t()} | {:error, Errors.t()}
+  defp verify_presenter_signature(signature, config) do
+    with {:ok, chain_id} <- EvmRPC.require_chain_id(config),
+         source when is_binary(source) <- config["credential_source"],
+         true <- String.starts_with?(source, "did:pkh:eip155:#{chain_id}:0x"),
+         {:ok, %{chain_id: ^chain_id, address: account}} <- DID.parse_evm_did(source),
+         true <- Regex.match?(~r/\A(?:0x)?[a-fA-F0-9]{128}(?:00|01|1[bBcC])\z/, signature),
+         id when is_binary(id) and id != "" <- config["challenge_id"],
+         realm when is_binary(realm) and realm != "" <- config["realm"],
+         params = %{account: account, chain_id: chain_id, challenge_id: id, realm: realm},
+         :ok <- Proof.verify_signature(params, signature, account) do
+      {:ok, account}
+    else
+      _ -> {:error, Errors.new(:verification_failed, "Invalid presenter proof for credential source and challenge")}
+    end
+  end
+
   # Dispatches to native or ERC-20 verification. Called between the dedup
   # fast-reject (check_hash_unused) and the atomic commit (commit_hash_used).
-  defp verify_transfer(hash, charge, rpc_url, config) do
+  @spec verify_transfer(String.t(), Charge.t(), String.t(), map(), String.t() | nil) ::
+          {:ok, Receipt.t(), String.t()} | {:error, Errors.t()}
+  defp verify_transfer(hash, charge, rpc_url, config, expected_from) do
     if native_currency?(charge.currency) do
-      verify_native_transfer(hash, charge, rpc_url, config)
+      verify_native_transfer(hash, charge, rpc_url, config, expected_from)
     else
-      verify_erc20_transfer(hash, charge, rpc_url, config)
+      verify_erc20_transfer(hash, charge, rpc_url, config, expected_from)
     end
   end
 
@@ -296,7 +345,8 @@ defmodule MPP.Methods.EVM do
     ],
     returns: %{
       type: :map,
-      description: "Map with required `chainId` (EIP-155), `credentialTypes`, and `permit2Address`"
+      description:
+        "Map with required `chainId` (EIP-155), `credentialTypes`, `permit2Address`, and `presenterBinding` when required"
     }
   )
 
@@ -305,14 +355,21 @@ defmodule MPP.Methods.EVM do
   def challenge_method_details(%Charge{} = charge) do
     config = charge.method_details || %{}
 
+    types = advertised_credential_types(charge)
+
     details = %{
-      "credentialTypes" => advertised_credential_types(charge),
+      "credentialTypes" => types,
       "permit2Address" => config["permit2_address"] || @canonical_permit2_address
     }
 
     details =
       if Permit2.offered?(charge) and Map.has_key?(config, "splits"),
         do: Map.put(details, "splits", config["splits"]),
+        else: details
+
+    details =
+      if presenter_binding_required?(config) and "hash" in types,
+        do: Map.put(details, "presenterBinding", true),
         else: details
 
     case config["chain_id"] do
@@ -337,8 +394,7 @@ defmodule MPP.Methods.EVM do
   # --- ERC-20 verification ---
 
   # Fetches the transaction receipt, parses Transfer logs, and finds a matching transfer.
-  # `expected_from` is the EIP-3009 signer for type=authorization (draft-evm-charge-00
-  # §6.2 step 10); hash credentials omit it.
+  # `expected_from` is the EIP-3009 signer or the verified hash presenter.
   defp verify_erc20_transfer(hash, charge, rpc_url, config, expected_from \\ nil) do
     with {:ok, receipt} <- fetch_receipt(hash, rpc_url, config),
          :ok <- Shared.check_receipt_status(receipt),
@@ -350,20 +406,30 @@ defmodule MPP.Methods.EVM do
   # --- Native ETH verification ---
 
   # Fetches the transaction, checks value matches charge amount, and verifies recipient.
-  defp verify_native_transfer(hash, charge, rpc_url, config) do
+  @spec verify_native_transfer(String.t(), Charge.t(), String.t(), map(), String.t() | nil) ::
+          {:ok, Receipt.t(), String.t()} | {:error, Errors.t()}
+  defp verify_native_transfer(hash, charge, rpc_url, config, expected_from) do
     with {:ok, receipt} <- fetch_receipt(hash, rpc_url, config),
          :ok <- Shared.check_receipt_status(receipt),
          {:ok, tx} <- fetch_transaction(hash, rpc_url, config),
-         :ok <- check_native_transfer(tx, charge) do
+         :ok <- check_native_transfer(tx, charge, expected_from),
+         true <- from_matches?(receipt, expected_from) do
       {:ok, Receipt.new(method: "evm", reference: hash, external_id: charge.external_id),
        Onchain.Hex.encode_hex(receipt.from)}
+    else
+      false -> {:error, Errors.new(:verification_failed, "Receipt sender does not match presenter")}
+      {:error, _} = error -> error
     end
   end
 
   # Verifies a native ETH transfer: recipient and value must match the charge.
-  defp check_native_transfer(tx, charge) do
+  @spec check_native_transfer(map(), Charge.t(), String.t() | nil) :: :ok | {:error, Errors.t()}
+  defp check_native_transfer(tx, charge, expected_from) do
     with {:ok, expected_amount} <- Shared.parse_charge_amount(charge.amount) do
       cond do
+        not from_matches?(tx, expected_from) ->
+          {:error, Errors.new(:verification_failed, "Transaction sender does not match presenter")}
+
         !Onchain.Address.equal?(tx.to, charge.recipient) ->
           {:error, Errors.new(:verification_failed, "Transaction recipient does not match charge recipient")}
 
@@ -422,6 +488,7 @@ defmodule MPP.Methods.EVM do
     end
   end
 
+  @spec fetch_transaction(String.t(), String.t(), map()) :: {:ok, map()} | {:error, Errors.t()}
   defp fetch_transaction(hash, rpc_url, config) do
     case EvmRPC.transaction_by_hash(hash, EvmRPC.rpc_opts(rpc_url, config)) do
       {:ok, nil} ->
