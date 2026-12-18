@@ -11,8 +11,9 @@ defmodule MPP.Client.BudgetLynxTest.Payer do
   def init(%{budget: budget}, endings), do: %{budget: budget, endings: endings, counted: 0}
 
   def turn(%{budget: budget, endings: endings, counted: counted} = state) do
-    # $3 as whole dollars, or $2.5 in tenths, which raises the budget's scale.
-    {amount, decimals, tenths} = choose([{3, 0, 30}, {25, 1, 25}])
+    # $2 or $3 as whole dollars, or $2.5 in tenths, which raises the budget's scale.
+    # $2 followed by $2.5 fits inside $5, exercising `rescale/2` with an open reservation.
+    {amount, decimals, tenths} = choose([{2, 0, 20}, {3, 0, 30}, {25, 1, 25}])
     requirement = %{network: "eip155:4217", asset: "0x20c0", amount: amount, currency: "USD", decimals: decimals}
 
     case Budget.reserve(budget, requirement) do
@@ -167,11 +168,12 @@ defmodule MPP.Client.BudgetLynxTest do
 
   ## Modeled boundaries
 
-    * Bounds: two payers taking one turn each. A turn reserves $3 (decimals 0)
-      or $2.5 (decimals 1, which makes `rescale/2` raise the scale of the
-      limit, the spent and reserved totals and every open reservation), and
-      ends one of the ways its group lists. Two payers reach a refusal
-      ($3 + $3, $3 + $2.5) and the exact limit ($2.5 + $2.5).
+    * Bounds: two payers taking one turn each. A turn reserves $2 or $3
+      (decimals 0) or $2.5 (decimals 1, which makes `rescale/2` raise the
+      scale of the limit, the spent and reserved totals and every open
+      reservation), and ends one of the ways its group lists. Two payers
+      reach a scale increase with an open reservation ($2 + $2.5), the exact
+      limit ($2.5 + $2.5) and a refusal ($3 + $3, $3 + $2.5).
 
     * The server starts from `Server.state!({"5", "USD"})`, evaluated by
       Elixir: `state!/1` and the asset-budget branch of `countable/2` are not
