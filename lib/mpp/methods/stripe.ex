@@ -95,6 +95,22 @@ defmodule MPP.Methods.Stripe do
   @stripe_api_url "https://api.stripe.com/v1/payment_intents"
   @internal_payment_error_detail "An internal payment error occurred."
 
+  # PaymentIntent statuses that hold no charge. Any other status that is not
+  # `succeeded` (`processing`, `requires_capture`, or one this code does not
+  # know) may still charge (mppx stripe/server/Charge.ts `notChargedStatuses`,
+  # mpp-rs stripe/error.rs `is_not_charged_status`).
+  @not_charged_statuses ~w(canceled requires_confirmation requires_payment_method)
+  @refusal_error_types ~w(card_error invalid_request_error)
+
+  # Fixed, payer-safe detail per refusal class, as mppx's `stripeChargeReasons`
+  # and mpp-rs's `StripeChargeCode::reason`. Stripe's own message and
+  # decline code never reach the client.
+  @card_declined_detail "Stripe declined the payment method"
+  @amount_too_small_detail "the amount is below the Stripe minimum for this payment method"
+  @token_rejected_detail "Stripe rejected the shared payment token"
+  @request_rejected_detail "Stripe rejected the payment request"
+  @payment_failed_detail "the Stripe payment did not succeed"
+
   # Stripe API version with `.preview` suffix — required for
   # `shared_payment_granted_token` (SPTs are in private preview). Keep in sync
   # with mppx's `stripePreviewVersion` (refs/mppx/src/stripe/internal/constants.ts).
@@ -356,23 +372,24 @@ defmodule MPP.Methods.Stripe do
           url: @stripe_api_url,
           method: :post,
           headers: headers,
-          body: URI.encode_query(body, :www_form)
+          body: URI.encode_query(body, :www_form),
+          # A 3xx must never be followed: it is classified like any other
+          # response whose outcome is unknown.
+          redirect: false,
+          # The body is decoded once, after the status and replay checks, so a
+          # 409 or a replayed response with an unreadable body is still
+          # recognized.
+          decode_body: false
         ],
         req_options
       )
 
     case result do
-      {:ok, %Req.Response{status: status} = response} when status in 200..299 ->
-        payment_intent_or_replay(response)
-
-      {:ok, %Req.Response{status: status}} when status >= 500 ->
-        Logger.warning("MPP.Methods.Stripe: PaymentIntent request failed with HTTP #{status}")
-        {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
-
-      {:ok, %Req.Response{}} ->
-        {:error, Errors.new(:verification_failed, "Stripe PaymentIntent creation failed")}
+      {:ok, %Req.Response{} = response} ->
+        classify_response(response)
 
       {:error, exception} ->
+        # No response: Stripe may have created and confirmed the PaymentIntent.
         Logger.warning("MPP.Methods.Stripe: PaymentIntent request failed: #{Exception.message(exception)}")
         {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
     end
@@ -452,23 +469,79 @@ defmodule MPP.Methods.Stripe do
     end
   end
 
-  # Stripe marks replayed idempotency keys with Idempotent-Replayed: true.
-  # https://docs.stripe.com/error-low-level#idempotency
-  # A replayed response is the PaymentIntent an earlier request with this
-  # idempotency key created, whatever its status, so this credential was already
-  # used (mpp-rs stripe/method.rs, mppx stripe/server/Charge.ts). The check runs
-  # before the PaymentIntent status is read.
-  defp payment_intent_or_replay(%Req.Response{body: body} = response) do
+  # Classifies a PaymentIntent response (mppx #1493/#1571, mpp-rs #869/#890).
+  #
+  # A 409, or a non-5xx response Stripe marks `Idempotent-Replayed: true`
+  # (https://docs.stripe.com/error-low-level#idempotency), means an earlier
+  # request with this idempotency key is in flight or finished: the credential
+  # was already used, whatever the body says. A 5xx leaves the outcome unknown,
+  # even with idempotency markers. Only a 4xx carrying a readable, recognized
+  # Stripe error is a definitive refusal; a 3xx, unreadable body, unrecognized
+  # error type or a PaymentIntent that may still charge is an internal error,
+  # so the client never gets a fresh 402 for a payment that may have gone
+  # through.
+  defp classify_response(%Req.Response{status: 409}), do: {:error, already_processing_error()}
+
+  defp classify_response(%Req.Response{status: status} = response) when status >= 500 do
+    log_charge_failure("PaymentIntent request failed", %{status_code: status, request_id: request_id(response)})
+    {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
+  end
+
+  defp classify_response(%Req.Response{} = response) do
     if idempotent_replayed?(response) do
       {:error, Errors.new(:invalid_challenge, "Payment has already been processed.")}
     else
-      {:ok, body}
+      classify_body(response, decode_json(response.body))
     end
   end
 
-  defp idempotent_replayed?(response) do
-    match?(["true" | _], Req.Response.get_header(response, "idempotent-replayed"))
+  defp classify_body(_response, {:ok, %{"error" => %{"type" => "idempotency_error"}}}),
+    do: {:error, already_processing_error()}
+
+  defp classify_body(_response, {:ok, %{"error" => %{"code" => "idempotency_key_in_use"}}}),
+    do: {:error, already_processing_error()}
+
+  # An unreadable 2xx body reaches check_status/2 as nil, which has no status.
+  defp classify_body(%Req.Response{status: status}, decoded) when status in 200..299 do
+    case decoded do
+      {:ok, body} -> {:ok, body}
+      :error -> {:ok, nil}
+    end
   end
+
+  defp classify_body(%Req.Response{status: status} = response, {:ok, %{"error" => %{} = error}})
+       when status in 400..499 do
+    fields = error_fields(error, status, request_id(response))
+    log_charge_failure("PaymentIntent request refused", fields)
+    {:error, refusal_error(fields)}
+  end
+
+  # A 3xx, or a 4xx without a readable Stripe error: nothing shows the request
+  # was refused.
+  defp classify_body(%Req.Response{status: status} = response, _decoded) do
+    log_charge_failure("PaymentIntent outcome unknown", %{status_code: status, request_id: request_id(response)})
+    {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
+  end
+
+  defp already_processing_error, do: Errors.new(:invalid_challenge, "Payment is already being processed.")
+
+  defp idempotent_replayed?(response) do
+    response
+    |> Req.Response.get_header("idempotent-replayed")
+    |> Enum.any?(&(&1 |> String.trim() |> String.downcase() == "true"))
+  end
+
+  # Decodes a raw JSON body exactly once. A body that decodes to a JSON string
+  # (double-encoded JSON) is not unwrapped further.
+  defp decode_json(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, decoded} -> {:ok, decoded}
+      {:error, _} -> :error
+    end
+  end
+
+  defp decode_json(body) when is_map(body), do: {:ok, body}
+  defp decode_json(_body), do: :error
 
   # Checks the PaymentIntent status and returns a receipt or error.
   defp check_status(%{"status" => "succeeded", "id" => pi_id} = pi, %Charge{} = charge) do
@@ -486,14 +559,97 @@ defmodule MPP.Methods.Stripe do
     {:error, Errors.new(:payment_action_required, "PaymentIntent requires action (e.g., 3DS)")}
   end
 
-  defp check_status(%{"status" => status}, _charge) do
-    {:error, Errors.new(:verification_failed, "PaymentIntent status: #{status}")}
+  defp check_status(%{"status" => status} = pi, _charge) when status in @not_charged_statuses do
+    log_charge_failure("PaymentIntent ended without a charge", %{payment_intent: pi["id"], status: status})
+    {:error, Errors.new(:verification_failed, @payment_failed_detail)}
+  end
+
+  # `processing`, `requires_capture` or an unknown status: the PaymentIntent may
+  # still charge, so the client must not be asked to pay again.
+  defp check_status(%{"status" => status} = pi, _charge) do
+    log_charge_failure("PaymentIntent outcome unknown", %{payment_intent: pi["id"], status: status})
+    {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
   end
 
   defp check_status(_body, _charge) do
     Logger.warning("MPP.Methods.Stripe: PaymentIntent response is missing status")
     {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
   end
+
+  defp error_fields(error, status, request_id) do
+    {payment_intent, payment_intent_status} = payment_intent_fields(error["payment_intent"])
+
+    %{
+      status_code: status,
+      request_id: request_id,
+      type: non_empty_string(error["type"]),
+      code: non_empty_string(error["code"]),
+      decline_code: non_empty_string(error["decline_code"]),
+      param: non_empty_string(error["param"]),
+      payment_intent: payment_intent,
+      status: payment_intent_status
+    }
+  end
+
+  # Only an absent PaymentIntent, or one without a status, carries no status.
+  # Any other shape is unreadable, so it cannot show that nothing was charged.
+  defp payment_intent_fields(nil), do: {nil, nil}
+
+  defp payment_intent_fields(%{} = payment_intent),
+    do: {non_empty_string(payment_intent["id"]), embedded_status(payment_intent["status"])}
+
+  defp payment_intent_fields(_payment_intent), do: {nil, :malformed}
+
+  defp embedded_status(nil), do: nil
+  defp embedded_status(status) when is_binary(status) and status != "", do: status
+  defp embedded_status(_status), do: :malformed
+
+  # Only the error types that report a refusal of this request are a definitive
+  # "not charged"; any other or missing type leaves the outcome unknown.
+  defp refusal_error(%{type: type, status: status} = fields) do
+    if type in @refusal_error_types and (is_nil(status) or status in @not_charged_statuses) do
+      Errors.new(:verification_failed, refusal_detail(fields))
+    else
+      Errors.new(:internal_payment_error, @internal_payment_error_detail)
+    end
+  end
+
+  defp refusal_detail(%{code: "amount_too_small"}), do: @amount_too_small_detail
+  defp refusal_detail(%{type: "card_error"}), do: @card_declined_detail
+
+  # A `metadata[...]` key of that name is the merchant's field, not the token (mpp-rs #890).
+  defp refusal_detail(%{param: "metadata[" <> _}), do: @request_rejected_detail
+
+  defp refusal_detail(%{param: param}) when is_binary(param) do
+    if String.contains?(param, "shared_payment_granted_token"),
+      do: @token_rejected_detail,
+      else: @request_rejected_detail
+  end
+
+  defp refusal_detail(_fields), do: @request_rejected_detail
+
+  defp non_empty_string(value) when is_binary(value) and value != "", do: value
+  defp non_empty_string(_value), do: nil
+
+  defp request_id(response) do
+    case Req.Response.get_header(response, "request-id") do
+      [id | _] when id != "" -> id
+      _ -> nil
+    end
+  end
+
+  # Stripe's own fields stay in server-side logs for reconciliation and support.
+  defp log_charge_failure(message, fields) do
+    details =
+      fields
+      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+      |> Enum.map_join(" ", fn {key, value} -> "#{key}=#{log_value(value)}" end)
+
+    Logger.warning("MPP.Methods.Stripe: #{message} #{details}")
+  end
+
+  defp log_value(value) when is_binary(value), do: value
+  defp log_value(value), do: inspect(value)
 
   defp customer_id(%{"id" => id}) when is_binary(id), do: customer_id(id)
   defp customer_id(id) when is_binary(id) and id != "", do: id

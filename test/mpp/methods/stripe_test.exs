@@ -196,15 +196,35 @@ defmodule MPP.Methods.StripeTest do
       assert error.detail =~ "requires action"
     end
 
-    test "returns error when PaymentIntent has unexpected status", %{charge: charge} do
-      Req.Test.stub(Stripe, fn conn ->
-        Req.Test.json(conn, %{"id" => @pi_id, "status" => "canceled"})
-      end)
+    for status <- ["canceled", "requires_confirmation", "requires_payment_method"] do
+      test "a #{status} PaymentIntent holds no charge and is a payer-safe verification failure",
+           %{charge: charge} do
+        Req.Test.stub(Stripe, fn conn ->
+          Req.Test.json(conn, %{"id" => @pi_id, "status" => unquote(status)})
+        end)
 
-      assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
-      assert error.status == 402
-      assert error.type =~ "verification-failed"
-      assert error.detail =~ "canceled"
+        assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+        assert error.status == 402
+        assert error.type == "https://paymentauth.org/problems/verification-failed"
+        assert error.detail == "the Stripe payment did not succeed"
+        refute error.detail =~ @pi_id
+      end
+    end
+
+    # A PaymentIntent that may still charge must never earn a fresh 402
+    # challenge, or the client pays twice (mppx #1571, mpp-rs #890).
+    for status <- ["processing", "requires_capture", "some_future_status"] do
+      test "a #{status} PaymentIntent has an unknown outcome and is an internal error",
+           %{charge: charge} do
+        Req.Test.stub(Stripe, fn conn ->
+          Req.Test.json(conn, %{"id" => @pi_id, "status" => unquote(status)})
+        end)
+
+        assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+        assert error.status == 500
+        assert error.type == "https://paymentauth.org/problems/internal-payment-error"
+        assert error.detail == "An internal payment error occurred."
+      end
     end
 
     # refs/mpp-rs/src/protocol/methods/stripe/method.rs and
@@ -251,7 +271,7 @@ defmodule MPP.Methods.StripeTest do
       assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
       assert error.status == 402
       assert error.type =~ "verification-failed"
-      assert error.detail == "Stripe PaymentIntent creation failed"
+      assert error.detail == "Stripe declined the payment method"
       refute error.detail =~ "Your card was declined."
       refute error.detail =~ "card_error"
     end
@@ -265,7 +285,7 @@ defmodule MPP.Methods.StripeTest do
 
       assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
       assert error.status == 402
-      assert error.detail == "Stripe PaymentIntent creation failed"
+      assert error.detail == "Stripe rejected the payment request"
       refute error.detail =~ "invalid_request_error"
     end
 
@@ -461,7 +481,8 @@ defmodule MPP.Methods.StripeTest do
       refute error.detail =~ "Internal Server Error"
     end
 
-    test "returns error on unexpected response body format", %{charge: charge} do
+    # Without a readable Stripe error nothing shows the request was refused.
+    test "a 4xx without a Stripe error object is an internal error", %{charge: charge} do
       Req.Test.stub(Stripe, fn conn ->
         conn
         |> Plug.Conn.put_status(400)
@@ -469,7 +490,8 @@ defmodule MPP.Methods.StripeTest do
       end)
 
       assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
-      assert error.type =~ "verification-failed"
+      assert error.status == 500
+      assert error.type == "https://paymentauth.org/problems/internal-payment-error"
     end
 
     test "a 200 PaymentIntent without status is an internal error", %{charge: charge} do
@@ -482,6 +504,261 @@ defmodule MPP.Methods.StripeTest do
       assert error.type =~ "internal-payment-error"
       assert error.detail == "An internal payment error occurred."
       refute error.detail =~ @pi_id
+    end
+  end
+
+  # refs/mppx 9ac7d911 + dcb821bc (src/stripe/server/Charge.ts) and refs/mpp-rs
+  # 1e0df24 + 58e7c1d (src/protocol/methods/stripe/{error,method}.rs).
+  describe "Stripe failure classification" do
+    defp stub_stripe_response(status, body, headers \\ []) do
+      Req.Test.stub(Stripe, fn conn ->
+        headers
+        |> Enum.reduce(conn, fn {k, v}, acc -> Plug.Conn.put_resp_header(acc, k, v) end)
+        |> Plug.Conn.put_status(status)
+        |> Req.Test.json(body)
+      end)
+    end
+
+    defp stripe_error_body(fields) do
+      %{"error" => Map.merge(%{"message" => "Stripe secret message"}, fields)}
+    end
+
+    defp assert_internal_error(charge) do
+      assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+      assert error.status == 500
+      assert error.type == "https://paymentauth.org/problems/internal-payment-error"
+      assert error.detail == "An internal payment error occurred."
+    end
+
+    defp assert_invalid_challenge(charge, detail) do
+      assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+      assert error.status == 402
+      assert error.type == "https://paymentauth.org/problems/invalid-challenge"
+      assert error.detail == detail
+    end
+
+    test "HTTP 409 is an idempotency conflict, not a payment failure", %{charge: charge} do
+      stub_stripe_response(409, stripe_error_body(%{"type" => "card_error"}))
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    test "a replayed 4xx error is the first request's final answer", %{charge: charge} do
+      stub_stripe_response(402, stripe_error_body(%{"type" => "card_error"}), [{"idempotent-replayed", "true"}])
+      assert_invalid_challenge(charge, "Payment has already been processed.")
+    end
+
+    test "an idempotency_error type is an idempotency conflict", %{charge: charge} do
+      stub_stripe_response(400, stripe_error_body(%{"type" => "idempotency_error"}))
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    test "an idempotency_key_in_use code is an idempotency conflict", %{charge: charge} do
+      stub_stripe_response(
+        400,
+        stripe_error_body(%{"type" => "invalid_request_error", "code" => "idempotency_key_in_use"})
+      )
+
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    # A server error leaves the outcome unknown even with idempotency markers.
+    test "a replayed 5xx stays an internal error", %{charge: charge} do
+      stub_stripe_response(500, %{}, [{"idempotent-replayed", "true"}])
+      assert_internal_error(charge)
+    end
+
+    test "a 5xx carrying idempotency markers stays an internal error", %{charge: charge} do
+      stub_stripe_response(503, stripe_error_body(%{"type" => "idempotency_error", "code" => "idempotency_key_in_use"}))
+      assert_internal_error(charge)
+    end
+
+    for {name, status, fields, detail} <- [
+          {"card_error decline", 402,
+           %{"type" => "card_error", "code" => "card_declined", "decline_code" => "stolen_card"},
+           "Stripe declined the payment method"},
+          {"amount_too_small", 400,
+           %{"type" => "invalid_request_error", "code" => "amount_too_small", "param" => "amount"},
+           "the amount is below the Stripe minimum for this payment method"},
+          {"rejected shared payment token", 400,
+           %{"type" => "invalid_request_error", "code" => "resource_missing", "param" => "shared_payment_granted_token"},
+           "Stripe rejected the shared payment token"},
+          {"metadata param named after the token", 400,
+           %{
+             "type" => "invalid_request_error",
+             "code" => "parameter_invalid",
+             "param" => "metadata[shared_payment_granted_token]"
+           }, "Stripe rejected the payment request"},
+          {"other invalid request", 400,
+           %{"type" => "invalid_request_error", "code" => "parameter_invalid", "param" => "currency"},
+           "Stripe rejected the payment request"},
+          {"rate limit", 429, %{"type" => "invalid_request_error", "code" => "rate_limit"},
+           "Stripe rejected the payment request"},
+          {"card_error whose PaymentIntent holds no charge", 402,
+           %{
+             "type" => "card_error",
+             "code" => "card_declined",
+             "payment_intent" => %{"id" => "pi_declined", "status" => "requires_payment_method"}
+           }, "Stripe declined the payment method"}
+        ] do
+      test "a #{name} is a payer-safe verification failure", %{charge: charge} do
+        stub_stripe_response(unquote(status), stripe_error_body(unquote(Macro.escape(fields))))
+
+        assert {:error, %Errors{} = error} = Stripe.verify(%{"spt" => @spt}, charge)
+        assert error.status == 402
+        assert error.type == "https://paymentauth.org/problems/verification-failed"
+        assert error.detail == unquote(detail)
+        refute error.detail =~ "Stripe secret message"
+        refute error.detail =~ "stolen_card"
+        refute error.detail =~ "pi_declined"
+      end
+    end
+
+    test "an api_error on a 4xx is an internal error", %{charge: charge} do
+      stub_stripe_response(400, stripe_error_body(%{"type" => "api_error"}))
+      assert_internal_error(charge)
+    end
+
+    for status <- ["processing", "requires_capture", "succeeded"] do
+      test "a refusal carrying a #{status} PaymentIntent is an internal error", %{charge: charge} do
+        stub_stripe_response(
+          402,
+          stripe_error_body(%{
+            "type" => "card_error",
+            "payment_intent" => %{"id" => @pi_id, "status" => unquote(status)}
+          })
+        )
+
+        assert_internal_error(charge)
+      end
+    end
+
+    test "an unreadable plain-text 4xx is an internal error", %{charge: charge} do
+      Req.Test.stub(Stripe, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_content_type("text/plain")
+        |> Plug.Conn.send_resp(400, "Bad Request")
+      end)
+
+      assert_internal_error(charge)
+    end
+
+    test "a 4xx whose error is not an object is an internal error", %{charge: charge} do
+      stub_stripe_response(400, %{"error" => "card_declined"})
+      assert_internal_error(charge)
+    end
+
+    defp stub_raw_response(status, body, headers \\ []) do
+      Req.Test.stub(Stripe, fn conn ->
+        headers
+        |> Enum.reduce(conn, fn {k, v}, acc -> Plug.Conn.put_resp_header(acc, k, v) end)
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(status, body)
+      end)
+    end
+
+    test "the Idempotent-Replayed value is matched case-insensitively", %{charge: charge} do
+      stub_stripe_response(200, %{"id" => @pi_id, "status" => "succeeded"}, [{"idempotent-replayed", " TrUe "}])
+      assert_invalid_challenge(charge, "Payment has already been processed.")
+    end
+
+    for type <- ["rate_limit_error", "authentication_error", "permission_error", "some_future_error"] do
+      test "a 4xx #{type} is not a recognized refusal and is an internal error", %{charge: charge} do
+        stub_stripe_response(400, stripe_error_body(%{"type" => unquote(type)}))
+        assert_internal_error(charge)
+      end
+    end
+
+    test "a 4xx error without a type is an internal error", %{charge: charge} do
+      stub_stripe_response(400, stripe_error_body(%{"code" => "parameter_invalid"}))
+      assert_internal_error(charge)
+    end
+
+    for {name, payment_intent} <- [
+          {"numeric status", %{"id" => "pi_x", "status" => 42}},
+          {"map status", %{"id" => "pi_x", "status" => %{"value" => "canceled"}}},
+          {"empty status", %{"id" => "pi_x", "status" => ""}},
+          {"non-map payment_intent", "pi_x"}
+        ] do
+      test "an invalid_request_error with a #{name} PaymentIntent is an internal error", %{charge: charge} do
+        stub_stripe_response(
+          400,
+          stripe_error_body(%{
+            "type" => "invalid_request_error",
+            "payment_intent" => unquote(Macro.escape(payment_intent))
+          })
+        )
+
+        assert_internal_error(charge)
+      end
+    end
+
+    test "an invalid_request_error whose PaymentIntent has no status is still a refusal", %{charge: charge} do
+      stub_stripe_response(
+        400,
+        stripe_error_body(%{"type" => "invalid_request_error", "payment_intent" => %{"id" => "pi_x"}})
+      )
+
+      assert {:error, %Errors{status: 402, detail: "Stripe rejected the payment request"}} =
+               Stripe.verify(%{"spt" => @spt}, charge)
+    end
+
+    test "a 307 redirect is never followed and is an internal error", %{charge: charge} do
+      test_pid = self()
+
+      Req.Test.stub(Stripe, fn conn ->
+        send(test_pid, :stripe_called)
+
+        conn
+        |> Plug.Conn.put_resp_header("location", "https://api.stripe.com/v1/payment_intents")
+        |> Plug.Conn.send_resp(307, "")
+      end)
+
+      assert_internal_error(charge)
+      assert_received :stripe_called
+      refute_received :stripe_called
+    end
+
+    test "a 409 with an invalid JSON body is an idempotency conflict", %{charge: charge} do
+      stub_raw_response(409, "{not json")
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    test "a replayed 4xx with an invalid JSON body is a replayed credential", %{charge: charge} do
+      stub_raw_response(400, "{not json", [{"idempotent-replayed", "true"}])
+      assert_invalid_challenge(charge, "Payment has already been processed.")
+    end
+
+    test "a 2xx carrying an idempotency_error is an idempotency conflict", %{charge: charge} do
+      stub_stripe_response(200, stripe_error_body(%{"type" => "idempotency_error"}))
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    test "a 2xx carrying an idempotency_key_in_use code is an idempotency conflict", %{charge: charge} do
+      stub_stripe_response(200, stripe_error_body(%{"code" => "idempotency_key_in_use"}))
+      assert_invalid_challenge(charge, "Payment is already being processed.")
+    end
+
+    test "a double-encoded JSON error body is decoded once and is an internal error", %{charge: charge} do
+      inner = Jason.encode!(stripe_error_body(%{"type" => "card_error", "code" => "card_declined"}))
+      stub_raw_response(402, Jason.encode!(inner))
+      assert_internal_error(charge)
+    end
+
+    test "an invalid JSON 2xx body is an internal error", %{charge: charge} do
+      stub_raw_response(200, "{not json")
+      assert_internal_error(charge)
+    end
+
+    for status <- [%{"value" => "canceled"}, ["canceled"], 7] do
+      test "a 2xx PaymentIntent with status #{inspect(status)} is an internal error", %{charge: charge} do
+        stub_stripe_response(200, %{"id" => @pi_id, "status" => unquote(Macro.escape(status))})
+        assert_internal_error(charge)
+      end
+    end
+
+    test "a 3xx response is an internal error", %{charge: charge} do
+      Req.Test.stub(Stripe, fn conn -> Plug.Conn.send_resp(conn, 304, "") end)
+      assert_internal_error(charge)
     end
   end
 
@@ -2989,9 +3266,9 @@ defmodule MPP.Methods.StripeTest do
       assert body["detail"] =~ "requires action"
     end
 
-    test "non-succeeded PaymentIntent status returns 402 through plug", %{config: config} do
+    test "not-charged PaymentIntent status returns 402 through plug", %{config: config} do
       Req.Test.stub(Stripe, fn conn ->
-        Req.Test.json(conn, %{"id" => @pi_id, "status" => "processing"})
+        Req.Test.json(conn, %{"id" => @pi_id, "status" => "canceled"})
       end)
 
       conn = submit_stripe_credential(config, external_id: "premium-001")
@@ -2999,7 +3276,21 @@ defmodule MPP.Methods.StripeTest do
       assert conn.status == 402
       body = Jason.decode!(conn.resp_body)
       assert body["type"] =~ "verification-failed"
-      assert body["detail"] =~ "processing"
+      assert body["detail"] == "the Stripe payment did not succeed"
+    end
+
+    test "processing PaymentIntent returns 500 through plug, never a fresh challenge", %{config: config} do
+      Req.Test.stub(Stripe, fn conn ->
+        Req.Test.json(conn, %{"id" => @pi_id, "status" => "processing"})
+      end)
+
+      conn = submit_stripe_credential(config, external_id: "premium-001")
+
+      assert conn.status == 500
+      assert Plug.Conn.get_resp_header(conn, "www-authenticate") == []
+      body = Jason.decode!(conn.resp_body)
+      assert body["type"] =~ "internal-payment-error"
+      assert body["detail"] == "An internal payment error occurred."
     end
 
     test "replayed idempotent credential returns 402 through plug", %{config: config} do
@@ -3035,7 +3326,8 @@ defmodule MPP.Methods.StripeTest do
       assert conn.status == 402
       body = Jason.decode!(conn.resp_body)
       assert body["type"] =~ "verification-failed"
-      assert body["detail"] == "Stripe PaymentIntent creation failed"
+      assert body["detail"] == "Stripe rejected the payment request"
+      refute body["detail"] =~ "Invalid payment token"
     end
 
     test "externalId from credential payload is echoed in receipt when it matches route request", %{
