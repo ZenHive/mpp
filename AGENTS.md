@@ -89,9 +89,12 @@ Decide in this order:
 1. **Platforms → UI stack.** Multi-platform → TypeScript (React + Expo + Tauri/Electron) or Flutter. Elixir/LiveView only for explicitly web-only. Per-platform native (SwiftUI, Compose, WinUI, GTK) only when OS integration is the product (widgets, background execution, share/system extensions, platform UX a cross-platform stack can't reach) **and** harness has the native verification loop for that platform. Reason: for agents the bottleneck is verification — N native codebases mean N toolchains, test frameworks and reviews per feature.
 2. **Official SDKs.** Use maintained official libraries (ccxt, viem, alloy, go-ethereum, protocol SDKs) in their language. Never port them.
 3. **Known over own.** Product code sits on libraries agents know from training. Every library the user would own needs explicit approval, with the reason nothing known solves it stated in the task.
+   - Same inside apps: never hand-roll standard app infrastructure — auth/user management, HTTP routing/static serving, schema validation, ORM/migrations, UI primitives/modals, client routing, server-state caching, wallet connectors, structured logging, protocol SDKs.
+   - Establish the standard libraries in the initial scaffold (Task 1), before the first feature. TypeScript defaults: Hono, Zod, Drizzle, Better Auth, pino; Tailwind, shadcn/ui, TanStack Router/Query, wagmi.
+   - Reviewer: a hand-rolled substitute is a `reject` unless the task explicitly justifies why no known library fits.
 4. **Backend by main workload:**
-   - multi-platform app → TypeScript end to end (chain via viem, exchanges via ccxt)
-   - many long-lived stateful connections → Elixir
+   - multi-platform app with TS-only official SDKs (chain via viem, exchanges via ccxt, venue SDKs) or a thin API → TypeScript end to end, on standard app infra (rule 3), not hand-rolled
+   - many long-lived stateful connections, or a multi-tenant domain/auth/policy/workflow backend without TS-only SDK lock-in → Elixir / Ash, exposed via JSON API to the rule-1 multi-platform UI
    - standalone integration service / worker with official SDKs in Go → Go
    - bounded core: EVM simulation (revm), heavy compute, Tauri backend → Rust
    - research / quant / ML → Python, not as default for long-running services

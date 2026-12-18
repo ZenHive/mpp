@@ -7,8 +7,8 @@ latest released `0.x` version on Hex and the `main` branch.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.17.x  | :white_check_mark: |
-| < 0.17  | :x:                |
+| 0.29.x  | :white_check_mark: |
+| < 0.29  | :x:                |
 
 ## Reporting a Vulnerability
 

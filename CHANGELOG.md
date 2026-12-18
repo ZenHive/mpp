@@ -6,6 +6,21 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 
 ---
 
+## [0.29.0] — 2026-12-19
+
+### Breaking
+
+- **EVM `type="hash"` presenter-identity binding is now on by default.** `MPP.Methods.EVM` enforces `"require_presenter_binding"` (`true` when omitted) on both ERC-20 and native ETH hash credentials, requiring a matching `did:pkh:eip155:<chain_id>:<address>` credential `source` and an EIP-712 `presenterSignature` (MPP domain v3 `{account, challengeId, realm}`) verified against the transfer sender (`Transfer.from` / `tx.from` & `receipt.from`) before RPC settlement or dedup store commit. Challenges offering `"hash"` advertise `"presenterBinding" => true` in `methodDetails`. Existing unbound hash callers and smart-contract / ERC-1271 wallets can opt out explicitly with `"require_presenter_binding" => false` in `method_config` (a supplied `presenterSignature` is still verified when opted out) or use `type="authorization"` / `type="permit2"`.
+
+### Changed
+
+- **Stripe charge idempotency and ambiguous-outcome hardening** (mppx #1493 / #1571, mpp-rs #869 / #890). `MPP.Methods.Stripe` disables Req auto-redirects (`redirect: false`) and decodes response JSON explicitly (`decode_body: false`) so HTTP `409`, case-insensitive `Idempotent-Replayed: true` headers on non-5xx responses, and Stripe JSON `idempotency_error` / `idempotency_key_in_use` responses map to `402 invalid-challenge`. Only definitive not-charged `card_error` / `invalid_request_error` responses and terminal non-charge `PaymentIntent` statuses (`canceled`, `requires_confirmation`, `requires_payment_method`) return `402 verification-failed` with fixed payer-safe details (never echoing raw `error.message` or `decline_code`, and excluding `metadata[...]` params from token-rejected mapping). Ambiguous outcomes (`processing`, `requires_capture`, unknown/non-string statuses, 3xx, unreadable/double-encoded bodies, `api_error`, `rate_limit_error`, `authentication_error`) map to `500 internal-payment-error`.
+- **HTTP & MCP client payment-safety hardening** (mppx #1500, `b926fe9d`). `MPP.Client.Req` halts with `MPP.Client.PaymentOutcomeUnknownError` (keeping reserved spend committed) when any HTTP 402 response carrying a `Payment-Receipt` header — valid or malformed — answers a caller-attached or client-paid charge credential. Both `MPP.Client.Req` and `MPP.Client.MCP` recognize `https://paymentauth.org/problems/payment-expired` explicitly and latch a `resend_only` state after a client-sent credential receives `payment-expired`, resending only the exact prior credential unchanged when the exact same challenge is re-offered and halting without paying again otherwise.
+- **WebSocket retry push-credential latch** (mpp-rs #873). `MPP.Client.Transport.WebSocket.Retry` tracks settled push credentials (`type="hash"` or `"zone"`) via `{:credential_sent, credential}` and latches `{:fatal, :payment_outcome_unknown}` if a replacement `:challenge` arrives before `:data` or `:need_voucher` progress.
+- **Strict HTTP Payment header and receipt grammar** (mppx #1495 / #1566 / #1579, mpp-rs #845 / #855 / #874). `MPP.Headers`, `MPP.Headers.SchemeSplitter`, and `MPP.Receipt` enforce OWS-only trimming, `1*SP` scheme separators across `WWW-Authenticate`, `Authorization`, and `Payment-Receipt`, C0/DEL rejection (raw and escaped) in quoted strings, `1*LOWERALPHA` method validation in `MPP.Receipt.from_map/1`, and `challenge.request` validation in `format_challenge/1`, while keeping defensive stripping of stale `Payment` authorization entries and fail-closed duplicate-credential detection.
+- **x402 Plug facilitator error sanitization** (mppx #1518). `MPP.X402.Plug` drops facilitator `invalidMessage` / `errorMessage` from client-visible 402 Problem Details and accepts `invalidReason` / `errorReason` only when non-empty, single-line (no `\r`/`\n`), and at most 128 bytes.
+- **Session close `settled` bound and opaque `spent` detail** (mpp-rs #837). `MPP.Session.Actions` validates `cumulative_amount < channel.settled` before `< channel.spent` (preserving cooperative closes at `== settled`) and returns a fixed detail string omitting internal `channel.spent`.
+
 ## [0.28.1] — 2026-12-14
 
 ### Changed
