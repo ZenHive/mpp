@@ -38,14 +38,27 @@ defmodule MPP.Methods.XRPL.RedeemLock do
   @spec with_account(String.t(), (-> result), non_neg_integer()) :: result | {:error, Errors.t()} when result: var
   def with_account(address, fun, timeout_ms \\ @default_timeout_ms)
       when is_binary(address) and is_function(fun, 0) and is_integer(timeout_ms) and timeout_ms >= 0 do
+    with_lease(@table, address, fun, timeout_ms, &monotonic_ms/0)
+  end
+
+  # The lease protocol behind with_account/3, with its table and its clock
+  # (`now`, monotonic milliseconds) as arguments. Lynx models neither named ETS
+  # tables nor :erlang.monotonic_time/1, so the laws in
+  # test/mpp/methods/xrpl/redeem_lock_lynx_test.exs verify this function over
+  # an unnamed table and a model clock.
+  @doc false
+  @spec with_lease(:ets.table(), String.t(), (-> result), non_neg_integer(), (-> integer())) ::
+          result | {:error, Errors.t()}
+        when result: var
+  def with_lease(table, address, fun, timeout_ms, now) do
     caller = self()
     {lease, ref} = spawn_monitor(fn -> lease_lifetime(caller) end)
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    wait = {table, now, now.() + timeout_ms}
 
     try do
-      with :ok <- acquire(address, lease, deadline), do: fun.()
+      with :ok <- acquire(address, lease, wait), do: fun.()
     after
-      :ets.delete_object(@table, {address, lease})
+      :ets.delete_object(table, {address, lease})
       send(lease, :release)
 
       receive do
@@ -69,41 +82,44 @@ defmodule MPP.Methods.XRPL.RedeemLock do
     end
   end
 
-  defp acquire(address, lease, deadline) do
-    if :ets.insert_new(@table, {address, lease}) do
+  # `wait` is `{table, now, deadline}`: the lease table, the clock, and when acquisition gives up.
+  defp acquire(address, lease, {table, _now, _deadline} = wait) do
+    if :ets.insert_new(table, {address, lease}) do
       :ok
     else
-      wait_for_owner(address, lease, deadline)
+      wait_for_owner(address, lease, wait)
     end
   end
 
-  defp wait_for_owner(address, lease, deadline) do
-    case :ets.lookup(@table, address) do
+  defp wait_for_owner(address, lease, {table, now, deadline} = wait) do
+    case :ets.lookup(table, address) do
       [{^address, owner}] ->
         ref = Process.monitor(owner)
 
         receive do
           {:DOWN, ^ref, :process, ^owner, _} ->
-            :ets.delete_object(@table, {address, owner})
-            retry_acquire(address, lease, deadline)
+            :ets.delete_object(table, {address, owner})
+            retry_acquire(address, lease, wait)
         after
-          max(deadline - System.monotonic_time(:millisecond), 0) ->
+          max(deadline - now.(), 0) ->
             Process.demonitor(ref, [:flush])
             timeout()
         end
 
       [] ->
-        retry_acquire(address, lease, deadline)
+        retry_acquire(address, lease, wait)
     end
   end
 
-  defp retry_acquire(address, lease, deadline) do
-    if System.monotonic_time(:millisecond) < deadline do
-      acquire(address, lease, deadline)
+  defp retry_acquire(address, lease, {_table, now, deadline} = wait) do
+    if now.() < deadline do
+      acquire(address, lease, wait)
     else
       timeout()
     end
   end
+
+  defp monotonic_ms, do: System.monotonic_time(:millisecond)
 
   defp timeout, do: {:error, Errors.new(:settlement_failed, "XRPL redemption lease acquisition timed out")}
 end
