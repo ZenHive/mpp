@@ -1,13 +1,4 @@
 {
-  "extraKnownMarketplaces": {
-    "zenhive": {
-      "source": {
-        "source": "github",
-        "repo": "ZenHive/claude-marketplace"
-      }
-    }
-  },
-  "enabledPlugins": {},
   "hooks": {
     "SessionStart": [
       {
@@ -27,5 +18,19 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "elixir-phoenix@oliver-kriska": true,
+    "elixir@zenhive": true,
+    "elixir-lsp@elixir-agent-tools": true,
+    "dep-audit@zenhive": true
+  },
+  "extraKnownMarketplaces": {
+    "zenhive": {
+      "source": {
+        "source": "github",
+        "repo": "ZenHive/claude-marketplace"
+      }
+    }
   }
 }
