@@ -164,7 +164,7 @@ defmodule MPP.Challenge.MetaTest do
 
       assert_raise ArgumentError, ~r/JSON object/, fn -> Meta.with_scope!(b64(~S(["a"])), "GET /premium") end
       assert_raise ArgumentError, ~r/non-empty string/, fn -> Meta.with_scope!(nil, "") end
-      assert_raise ArgumentError, ~r/non-empty string/, fn -> Meta.with_scope!(nil, :premium) end
+      assert_raise ArgumentError, ~r/non-empty string/, fn -> apply(Meta, :with_scope!, [nil, :premium]) end
     end
   end
 

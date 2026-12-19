@@ -177,7 +177,7 @@ defmodule MPP.Client.SelectionPolicyTest do
       multi = MultiProvider.new([{TempoProvider, %{}}])
 
       assert_raise ArgumentError, ~r/unknown MPP.Client.SelectionPolicy/, fn ->
-        SelectionPolicy.select(challenges, multi, :newest)
+        apply(SelectionPolicy, :select, [challenges, multi, :newest])
       end
     end
   end

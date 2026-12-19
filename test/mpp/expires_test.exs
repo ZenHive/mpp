@@ -71,7 +71,7 @@ defmodule MPP.ExpiresTest do
 
     test "raises on nil" do
       assert_raise InvalidChallengeError, ~r/missing required expires field/, fn ->
-        Expires.assert!(nil)
+        apply(Expires, :assert!, [nil])
       end
     end
 
@@ -95,7 +95,7 @@ defmodule MPP.ExpiresTest do
   describe "assert!/2" do
     test "includes challenge_id in invalid-challenge errors" do
       assert_raise InvalidChallengeError, ~r/Challenge "ch_test123" is invalid/, fn ->
-        Expires.assert!(nil, "ch_test123")
+        apply(Expires, :assert!, [nil, "ch_test123"])
       end
     end
 

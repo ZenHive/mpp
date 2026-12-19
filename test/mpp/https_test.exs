@@ -245,8 +245,12 @@ defmodule MPP.HTTPSTest do
     test "accepts a boolean and raises on anything else" do
       assert HTTPS.validate_option!(true, "X") == true
       assert HTTPS.validate_option!(false, "X") == false
-      assert_raise ArgumentError, ~r/X :require_https must be a boolean/, fn -> HTTPS.validate_option!("1", "X") end
-      assert_raise ArgumentError, ~r/:require_https/, fn -> HTTPS.validate_option!(nil, "X") end
+
+      assert_raise ArgumentError, ~r/X :require_https must be a boolean/, fn ->
+        apply(HTTPS, :validate_option!, ["1", "X"])
+      end
+
+      assert_raise ArgumentError, ~r/:require_https/, fn -> apply(HTTPS, :validate_option!, [nil, "X"]) end
     end
   end
 

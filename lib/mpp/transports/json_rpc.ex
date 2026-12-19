@@ -45,6 +45,8 @@ defmodule MPP.Transports.JsonRpc do
   alias MPP.Receipt
   alias MPP.Transports.JsonRpc.Adapter
 
+  @type handler :: (map() -> term()) | (map(), %{optional(:payer) => String.t()} -> term())
+
   api(:init, "Build server-side JSON-RPC transport configuration from the same endpoint options as `MPP.Plug`.",
     params: [
       opts: [
@@ -76,7 +78,7 @@ defmodule MPP.Transports.JsonRpc do
     }
   )
 
-  @spec call(map(), Config.t(), Adapter.handler()) :: map()
+  @spec call(map(), Config.t(), handler()) :: map()
   def call(%{} = request, %Config{} = config, handler) when is_function(handler, 1) or is_function(handler, 2) do
     Adapter.call(request, config, handler, :root)
   end

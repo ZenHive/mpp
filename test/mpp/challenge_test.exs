@@ -258,7 +258,7 @@ defmodule MPP.ChallengeTest do
     test "returns a long enough key and raises for anything else" do
       key = String.duplicate("k", 32)
       assert Challenge.validate_secret_key!(key) == key
-      assert_raise ArgumentError, fn -> Challenge.validate_secret_key!(nil) end
+      assert_raise ArgumentError, fn -> apply(Challenge, :validate_secret_key!, [nil]) end
     end
 
     test "compute_id/2 is the id create/2 assigns" do
@@ -572,7 +572,9 @@ defmodule MPP.ChallengeTest do
     end
 
     test "validate_secret_key!/1 refuses an empty list" do
-      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn -> Challenge.validate_secret_key!([]) end
+      assert_raise ArgumentError, ~r/secret key list must not be empty/, fn ->
+        apply(Challenge, :validate_secret_key!, [[]])
+      end
 
       # Built at runtime: a literal [] is refused by the compiler's type check.
       no_keys = Enum.reject([@secret_key], &is_binary/1)

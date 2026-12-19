@@ -183,7 +183,7 @@ defmodule MPP.Discovery.OpenApiTest do
     test "rejects invalid document and route config" do
       valid = valid_config()
 
-      assert_raise ArgumentError, ~r/keyword list or map/, fn -> OpenApi.generate(:invalid) end
+      assert_raise ArgumentError, ~r/keyword list or map/, fn -> apply(OpenApi, :generate, [:invalid]) end
       assert_raise ArgumentError, ~r/missing OpenAPI config key: info/, fn -> OpenApi.generate(routes: []) end
       assert_raise ArgumentError, ~r/non-empty list/, fn -> OpenApi.generate(info: valid[:info], routes: []) end
 

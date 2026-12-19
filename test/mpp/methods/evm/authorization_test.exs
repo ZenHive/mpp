@@ -122,7 +122,7 @@ defmodule MPP.Methods.EVM.AuthorizationTest do
       end
 
       assert_raise ArgumentError, ~r/name/, fn ->
-        Authorization.validate_config!("USDC")
+        apply(Authorization, :validate_config!, ["USDC"])
       end
     end
   end

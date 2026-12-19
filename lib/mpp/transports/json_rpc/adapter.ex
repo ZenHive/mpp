@@ -17,7 +17,7 @@ defmodule MPP.Transports.JsonRpc.Adapter do
   alias MPP.Transports.JsonRpc
   alias MPP.Verifier
 
-  @type handler :: (map() -> term()) | (map(), %{optional(:payer) => String.t()} -> term())
+  @type handler :: JsonRpc.handler()
   @type receipt_at :: :root | :nested
 
   @doc """

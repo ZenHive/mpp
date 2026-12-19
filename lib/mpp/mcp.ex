@@ -73,6 +73,7 @@ defmodule MPP.Mcp do
   alias MPP.JCS
   alias MPP.Plug.Config
   alias MPP.Receipt
+  alias MPP.Transports.JsonRpc
   alias MPP.Transports.JsonRpc.Adapter
 
   # JSON-RPC error code: payment required (no credential provided)
@@ -272,7 +273,7 @@ defmodule MPP.Mcp do
     composes_with: [:extract_credential, :payment_required_error, :attach_receipt]
   )
 
-  @spec call(map(), Config.t(), Adapter.handler()) :: map()
+  @spec call(map(), Config.t(), JsonRpc.handler()) :: map()
   def call(%{} = request, %Config{} = config, handler) when is_function(handler, 1) or is_function(handler, 2) do
     Adapter.call(request, config, handler, :nested)
   end
