@@ -16,7 +16,8 @@
 #       ~/.config/solana/mpp-confidential/exports.env (mode 600).
 #
 #   ./scripts/solana-confidential-fixtures.sh secrets
-#       Append/refresh those stable exports in ~/.secrets.
+#       Print the stable `export SOLANA_CONFIDENTIAL_*=...` block and
+#       instructions to import those variables into a 1Password Environment.
 #
 #   ./scripts/solana-confidential-fixtures.sh bundles
 #       Print the two `export …_BUNDLE_JSON=…` lines for the current blockhash.
@@ -39,8 +40,9 @@
 #   ./scripts/solana-confidential-fixtures.sh test [mix test args…]
 #       Regenerate both bundles and hand them to one `mix test.json` run.
 #
-# Requires SOLANA_RPC_URL and SOLANA_PRIVATE_KEY (`set -a; source ~/.secrets;
-# set +a`). Nothing here ever prints the payer key.
+# Requires SOLANA_RPC_URL and SOLANA_PRIVATE_KEY (run via
+# `op run --environment <ENV_ID> -- ./scripts/solana-confidential-fixtures.sh …`).
+# Nothing here ever prints the payer key.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,8 +57,8 @@ cooldown="${MPP_CONFIDENTIAL_COOLDOWN:-120}"
 log() { printf '%s\n' "$*" >&2; }
 
 require_credentials() {
-  : "${SOLANA_RPC_URL:?set SOLANA_RPC_URL (set -a; source ~/.secrets; set +a)}"
-  : "${SOLANA_PRIVATE_KEY:?set SOLANA_PRIVATE_KEY (set -a; source ~/.secrets; set +a)}"
+  : "${SOLANA_RPC_URL:?set SOLANA_RPC_URL (run via: op run --environment <ENV_ID> -- $0 ...)}"
+  : "${SOLANA_PRIVATE_KEY:?set SOLANA_PRIVATE_KEY (run via: op run --environment <ENV_ID> -- $0 ...)}"
 }
 
 build() {
@@ -96,7 +98,7 @@ case "${1:-confidential}" in
     build
     "$bin" setup
     log ""
-    log "Next: ./scripts/solana-confidential-fixtures.sh secrets   # persist the stable exports"
+    log "Next: ./scripts/solana-confidential-fixtures.sh secrets   # print the stable exports for your 1Password Environment"
     ;;
 
   status)
@@ -110,22 +112,12 @@ case "${1:-confidential}" in
       log "missing $exports_env — run '$0 setup' first"
       exit 1
     }
-    secrets="$HOME/.secrets"
-    touch "$secrets"
-    chmod 600 "$secrets"
-    # Assemble the new file beside the old one and swap it in with one rename,
-    # so a failure part-way never leaves ~/.secrets truncated. grep exits 1 when
-    # nothing survives the filter (fine) and 2 when it could not read (abort).
-    tmp="$(mktemp "$secrets.XXXXXX")"
-    chmod 600 "$tmp"
-    {
-      grep -vE '^export SOLANA_CONFIDENTIAL_(MINT|RECIPIENT|ELGAMAL_SECRET_KEY|AMOUNT|DECIMALS)=' \
-        "$secrets" || [ $? -eq 1 ]
-      printf '\n# MPP Token-2022 confidential-transfer devnet fixtures (scripts/solana-confidential-fixtures.sh)\n'
-      cat "$exports_env"
-    } >"$tmp"
-    mv "$tmp" "$secrets"
-    log "• refreshed the SOLANA_CONFIDENTIAL_* entries in $secrets (values not printed)"
+    printf '# MPP Token-2022 confidential-transfer devnet fixtures (scripts/solana-confidential-fixtures.sh)\n'
+    cat "$exports_env"
+    log ""
+    log "• Import the SOLANA_CONFIDENTIAL_* values above into your 1Password Environment"
+    log "  (e.g. 'op environment secret create <KEY> - --environment <ENV_ID>')."
+    log "• Then run with: op run --environment <ENV_ID> -- ./scripts/solana-confidential-fixtures.sh confidential"
     ;;
 
   bundles | bundles-json)

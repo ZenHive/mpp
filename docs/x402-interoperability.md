@@ -49,7 +49,7 @@ funding is missing. Localnet pay/retry/replay does not replace that observation.
 
 ```sh
 export X402_PRIVATE_KEY="0x<your-funded-testnet-private-key>"
-export X402_RPC_URL="https://sepolia.base.org"
+export BASE_SEPOLIA_RPC_URL="https://sepolia.base.org" # or X402_RPC_URL
 export X402_FACILITATOR_URL="https://www.x402.org/facilitator"
 mix test test/mpp/x402/facilitator_integration_test.exs --include integration
 ```

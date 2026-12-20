@@ -30,7 +30,7 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
       flunk("""
       Missing x402 testnet payer key. Set:
         export X402_PRIVATE_KEY="0x<your-testnet-private-key>"
-        export X402_RPC_URL="https://sepolia.base.org"
+        export BASE_SEPOLIA_RPC_URL="https://sepolia.base.org"
         export X402_FACILITATOR_URL="https://www.x402.org/facilitator"
 
       Fund its address with USDC on Base Sepolia at https://faucet.circle.com/.
@@ -43,7 +43,7 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
     {:ok,
      key: key,
      payer: payer,
-     rpc: System.get_env("X402_RPC_URL") || "https://sepolia.base.org",
+     rpc: System.get_env("X402_RPC_URL") || System.get_env("BASE_SEPOLIA_RPC_URL") || "https://sepolia.base.org",
      facilitator: System.get_env("X402_FACILITATOR_URL") || "https://www.x402.org/facilitator"}
   end
 
@@ -74,7 +74,7 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
 
     Set:
       export X402_PRIVATE_KEY="0x<your-funded-testnet-private-key>"
-      export X402_RPC_URL="https://sepolia.base.org"
+      export BASE_SEPOLIA_RPC_URL="https://sepolia.base.org"
       export X402_FACILITATOR_URL="https://www.x402.org/facilitator"
 
     Fund the payer on Base Sepolia at https://faucet.circle.com/.

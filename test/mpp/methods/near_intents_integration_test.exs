@@ -42,7 +42,7 @@ defmodule MPP.Methods.NearIntentsIntegrationTest do
   @refund_store :near_intents_live_refund_store
 
   setup_all do
-    {:ok, rpc_url: System.get_env("ETHEREUM_API_URL")}
+    {:ok, rpc_url: System.get_env("ETH_RPC_URL")}
   end
 
   test "requests a real executable EXACT_OUTPUT quote" do
@@ -92,7 +92,7 @@ defmodule MPP.Methods.NearIntentsIntegrationTest do
       Missing NEAR Intents origin RPC configuration!
 
       Set the archive-node endpoint:
-        export ETHEREUM_API_URL="http://localhost:8545"
+        export ETH_RPC_URL="http://localhost:8545"
 
       Ensure the blockwatch-one RPC tunnel is running, then run:
         mix test.json test/mpp/methods/near_intents_integration_test.exs --include integration

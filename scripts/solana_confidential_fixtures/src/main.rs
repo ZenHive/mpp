@@ -134,7 +134,7 @@ fn main() -> Res<()> {
     let command = std::env::args().nth(1).unwrap_or_else(|| "bundles".into());
     let rpc_url = std::env::var("SOLANA_RPC_URL")
         .or_else(|_| std::env::var("SOLANA_DEVNET_RPC_URL"))
-        .map_err(|_| "SOLANA_RPC_URL is not set (source ~/.secrets first)")?;
+        .map_err(|_| "SOLANA_RPC_URL is not set (run via: op run --environment <ENV_ID> -- ...)")?;
     let client = RpcClient::new_with_commitment(rpc_url, CommitmentConfig::confirmed());
     let payer = load_payer()?;
 

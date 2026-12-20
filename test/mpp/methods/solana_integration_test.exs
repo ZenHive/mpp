@@ -374,9 +374,9 @@ defmodule MPP.Methods.SolanaIntegrationTest do
     scripts/solana-confidential-fixtures.sh generates every fixture below from
     the funded devnet keypair:
 
-      ./scripts/solana-confidential-fixtures.sh setup         # one-off devnet state
-      ./scripts/solana-confidential-fixtures.sh secrets       # persist the stable exports to ~/.secrets
-      ./scripts/solana-confidential-fixtures.sh confidential  # regenerate the bundles and run these two tests
+      op run --environment <ENV_ID> -- ./scripts/solana-confidential-fixtures.sh setup         # one-off devnet state
+      ./scripts/solana-confidential-fixtures.sh secrets                                        # print stable exports for 1Password Environment
+      op run --environment <ENV_ID> -- ./scripts/solana-confidential-fixtures.sh confidential  # regenerate the bundles and run these two tests
 
     To configure it by hand instead: create a Token-2022 confidential-transfer
     mint and recipient account, then export the recipient's own ElGamal secret
@@ -403,7 +403,7 @@ defmodule MPP.Methods.SolanaIntegrationTest do
       https://solana.com/docs/tokens/extensions/confidential-transfer
 
     Then run:
-      mix test test/mpp/methods/solana_integration_test.exs --include integration
+      op run --environment <ENV_ID> -- mix test test/mpp/methods/solana_integration_test.exs --include integration
     """
   end
 
