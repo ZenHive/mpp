@@ -46,7 +46,7 @@ mix reach.check --arch --smells --path lib   # architecture/smell checks (folded
 mix deps.audit.gated               # advisory-freshness proof + deps.audit (folded into precommit.full)
 mix check.dispatch                 # focused dispatch: format + compile (reviewer adds tests)
 mix ci                             # full QA = mix precommit.full (see "Toolchain & check commands")
-mix mutation.security              # payment-security mutant campaign (nightly CI; not in mix ci)
+mix mutation.security              # payment-security mutant campaign (run by hand before releases; not in mix ci)
 ```
 
 ## Toolchain & check commands
@@ -177,13 +177,13 @@ MPP.Demo.Method            — Toy payment method accepting "demo-token" (for mi
 MPP.Demo.Router            — Plug.Router demo server with protected /resource endpoint
 ```
 
-Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, Broadcast, EnvelopeFields, ProofSignature, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Req.PaidSend`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
+Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, AccountConfig, Broadcast, CredentialGrace, EnvelopeFields, PaymentReplay, ProofSignature, SessionPayer, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Providers.Tempo.{ProofRealm, Simulation}`, `MPP.Client.Req.{PaidSend, RecordSend}`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
 
 ### Design decisions
 
 - **Stateless HMAC-bound challenges.** Challenge ID = `base64url(HMAC-SHA256(secret, realm|method|intent|request|expires|digest|opaque))`. No challenge store needed — the server recomputes and does constant-time comparison on verification. Every issued challenge carries a random `_mpp_nonce` inside the `opaque` JSON object (`MPP.Challenge.Meta`, the mppx / mpp-rs wire shape), so ids are unique per issuance without a new HMAC slot; route matching ignores the nonce.
 - **Intent = Schema, Method = Implementation.** `MPP.Intents.Charge` and `MPP.Intents.Session` define the shared request schemas (amount, currency, recipient, …). `MPP.Method` implementations only handle verification. Methods accept either intent struct via `MPP.Method.intent()`.
-- **Explicit credentials.** Per `library-design.md`: no `Application.get_env`, no ENV fallback. Pass `secret_key`, `realm`, `method` module, and pricing explicitly via Plug opts.
+- **Explicit credentials.** No `Application.get_env`, no ENV fallback. Pass `secret_key`, `realm`, `method` module, and pricing explicitly via Plug opts.
 - **Per-route pricing via Plug opts.** Each route mounts `MPP.Plug` with its own amount/currency. No global pricing config.
 - **Base64url encoding preserves original bytes.** Critical for HMAC verification — never re-serialize, always use the raw base64url string from the original challenge.
 - **Server-only method_config.** `MPP.Plug` accepts `:method_config` (a map) for secrets like `stripe_secret_key`. Public fields go to the client via `challenge_method_details/1`; private fields are merged into `charge.method_details` at verify time only, never serialized into challenges.
@@ -239,7 +239,7 @@ Three tools for verifying our implementation against the mppx TypeScript referen
 | Compliance check (do our error types match?) | **OXC** | Extract all mppx error URIs, compare against `MPP.Errors` |
 | Verify runtime behavior matches | **QuickBEAM** | "Does mppx's HMAC produce the same output as ours for this input?" |
 | Load ox/tempo for runtime cross-validation | **esbuild + QuickBEAM** | `MPP.Test.OxTempoBundle.load!(rt)` -- see below |
-| Small file (<150 lines) | **Read** | Receipt.ts is 131 lines -- OXC adds overhead for no benefit |
+| Small file (<150 lines) | **Read** | OXC adds overhead for no benefit |
 
 #### Loading ox/tempo into QuickBEAM (esbuild pattern)
 
@@ -336,11 +336,11 @@ Also available:
 - Developer docs: https://mpp.dev/ (llms-full.txt for complete docs)
 - SDK index: https://mpp.dev/sdk — lists four official SDKs (TypeScript `mppx`, Python `pympp`, Rust `mpp-rs`, Go `mpp-go`) plus community SDKs (Elixir/ZenHive, Go/cp0x-org)
 - Non-cloned SDKs (`pympp`, `mpp-go`, community `cp0x-org/mppx`) — fetch on demand via `gh repo view` / MCP / WebFetch when cross-referencing
-- The `mpp` MCP server (`https://mpp.dev/api/mcp`, formerly `mcp__mpp__*`) is **no longer configured** in `.mcp.json` / `.cursor/mcp.json` / `.grok/config.toml`. Cross-reference SDK source from the local `refs/` clones (Read + OXC + QuickBEAM, above); use WebFetch for mpp.dev docs content.
+- Cross-reference SDK source from the local `refs/` clones (Read + OXC + QuickBEAM, above); use WebFetch for mpp.dev docs content.
 
 ### Upstream docs (mpp.dev)
 
-The mpp.dev docs site ([tempoxyz/mpp](https://github.com/tempoxyz/mpp)) lists SDKs at https://mpp.dev/sdk in two tables: **Official** (mppx, pympp, mpp-rs, mpp-go) and **Community-Maintained** (our Elixir `mpp` via ZenHive, plus Go `mppx` by cp0x-org). Community entries were added via upstream [PR #502](https://github.com/tempoxyz/mpp/pull/502) on 2026-03-31. Our earlier [PR #473](https://github.com/tempoxyz/mpp/pull/473) (richer per-SDK pages under `/sdk/elixir`) was closed in favor of the community-table approach. If upstream opens the door to per-SDK pages again, revive from the `e-fu/mpp` fork.
+The mpp.dev docs site ([tempoxyz/mpp](https://github.com/tempoxyz/mpp)) lists SDKs at https://mpp.dev/sdk in two tables: **Official** (mppx, pympp, mpp-rs, mpp-go) and **Community-Maintained** (our Elixir `mpp` via ZenHive, plus Go `mppx` by cp0x-org). If upstream opens per-SDK pages (`/sdk/elixir`), revive our closed [PR #473](https://github.com/tempoxyz/mpp/pull/473) from the `e-fu/mpp` fork.
 
 ### Conventions
 
@@ -363,7 +363,7 @@ Before writing tests for any module, ask **one question: what is ground truth fo
 **Operationalizing it:**
 - **Explore then pin.** Hit reality *first* via Tidewave `project_eval`, observe the actual shape, *then* write the `:integration` test that asserts it, *then* mock only what you've now seen for the fast unit tests. A real call + one assertion is cheaper than a debug loop against a wrong mental model — integration tests are the time-*saver*, not the tax.
 - **Tiers 1 and 2 stay out of the default `precommit.full` gate** (need live creds / JS toolchain) but run explicitly before landing anything touching those surfaces (`mix test.json --include integration` / `--include cross_validation`).
-- **Never skip silently.** Missing creds → the test runs and `flunk()`s loudly with the exact `export` vars, not a green `:skip`. "0 failures" from 0 tests is a lie (global `critical-rules.md` § "NEVER HIDE TEST FAILURES").
+- **Never skip silently.** Missing creds → the test runs and `flunk()`s loudly with the exact `export` vars, not a green `:skip`. "0 failures" from 0 tests is a lie (global `critical-rules.md` § "Tests").
 
 ## GitHub Check Routine
 
@@ -379,7 +379,7 @@ gh api repos/ZenHive/mpp/dependabot/alerts \
 gh api repos/ZenHive/mpp/secret-scanning/alerts                  # leaked secrets
 ```
 
-**🚨 `security-advisories` is the one most easily missed and the highest-stakes.** Privately-reported vulnerabilities submitted through Private Vulnerability Reporting land **only** in the Security → Advisories tab — they do **NOT** appear as Dependabot alerts, code/secret-scanning alerts, or in the notifications inbox (advisory submissions email repo admins, they don't generate a `reason: security_alert` inbox item). The remaining scanning endpoints cover *automated* findings; `security-advisories` covers *human-reported* ones. **Always query it.** As of 2026-06, three reporter `kai-kka` gas-draining advisories (critical/high/medium) sat in `triage` for up to 12 days before being noticed precisely because earlier sweeps skipped this endpoint.
+**🚨 `security-advisories` is the one most easily missed and the highest-stakes.** Privately-reported vulnerabilities submitted through Private Vulnerability Reporting land **only** in the Security → Advisories tab — they do **NOT** appear as Dependabot alerts, code/secret-scanning alerts, or in the notifications inbox (advisory submissions email repo admins, they don't generate a `reason: security_alert` inbox item). The remaining scanning endpoints cover *automated* findings; `security-advisories` covers *human-reported* ones. **Always query it.**
 
 Code scanning is dormant — nothing has uploaded SARIF since the workflows were removed; re-add its query above if a scanner is wired up again.
 

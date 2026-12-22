@@ -12,8 +12,8 @@ description: >
 # sdk-delta-watch (local, authenticated)
 
 Detect upstream reference-SDK changes our Elixir impl lacks, and route each finding by
-**type** under the repo's disclosure policy. This is the **local** replacement for the
-retired cloud routine — you run it in *your* authenticated session, so you have
+**type** under the repo's disclosure policy. You run it
+in *your* authenticated session, so you have
 `gh` advisory-write scope and you see the output inline.
 
 ## 🚨 Disclosure policy — read and obey FIRST
