@@ -1229,6 +1229,67 @@ defmodule MPP.Methods.TempoIntegrationTest do
       )
     end
 
+    test "a sponsored swap covers only the shortfall and pays the full charge", %{
+      recipient: recipient,
+      rpc_url: rpc_url
+    } do
+      funder = FaucetWallet.tempo!(rpc_url)
+      {:ok, sender} = Faucet.EVM.fresh_wallet()
+      shortfall = 500_000
+      max_in = 510_000
+      alpha_usd = "0x20c0000000000000000000000000000000000001"
+      dex = TempoTestHelpers.dex_address()
+
+      # The faucet supplies pathUSD. Give the payer half the charge and enough AlphaUSD to buy the rest.
+      funding_calls = [
+        TempoTestHelpers.build_call(@path_usd, TempoTestHelpers.approve_calldata(dex, @transfer_amount)),
+        TempoTestHelpers.build_call(dex, TempoTestHelpers.swap_calldata(@path_usd, alpha_usd, max_in, @transfer_amount)),
+        TempoTestHelpers.build_call(alpha_usd, TempoTestHelpers.transfer_calldata(sender.address_hex, max_in)),
+        TempoTestHelpers.build_call(
+          @path_usd,
+          TempoTestHelpers.transfer_calldata(sender.address_hex, @transfer_amount - shortfall)
+        )
+      ]
+
+      {:ok, funding_tx} =
+        TempoTxBuilder.build_signed_multicall(
+          private_key: funder.private_key,
+          calls: typed_calls(funding_calls),
+          chain_id: @chain_id,
+          rpc_url: rpc_url,
+          fee_token: @path_usd,
+          gas_limit: 3_000_000,
+          nonce: 0
+        )
+
+      broadcast_raw_transaction_sync!(funding_tx, rpc_url)
+      assert token_balance!(@path_usd, sender.address_hex, rpc_url) == @transfer_amount - shortfall
+
+      config = fee_payer_config(recipient, rpc_url, fresh_fee_payer_hex!(rpc_url))
+      challenge = request_challenge!(config)
+
+      calls = [
+        TempoTestHelpers.build_call(alpha_usd, TempoTestHelpers.approve_calldata(dex, max_in)),
+        TempoTestHelpers.build_call(dex, TempoTestHelpers.swap_calldata(alpha_usd, @path_usd, shortfall, max_in)),
+        bound_payment_call(recipient, @transfer_amount, challenge)
+      ]
+
+      {:ok, signed_tx} =
+        TempoTxBuilder.build_fee_payer_multicall(
+          private_key: sender.private_key,
+          calls: typed_calls(calls),
+          chain_id: @chain_id,
+          rpc_url: rpc_url,
+          gas_limit: @sponsor_budget_gas_limit,
+          nonce: 0,
+          nonce_key: TempoTestHelpers.expiring_nonce_key_int(),
+          valid_before: TempoTestHelpers.future_valid_before()
+        )
+
+      assert_sponsored_settles!(config, challenge, signed_tx, rpc_url)
+      assert token_balance!(@path_usd, sender.address_hex, rpc_url) == 0
+    end
+
     test "rejects hash credential when feePayer is true", %{
       recipient: recipient_address,
       rpc_url: rpc_url,

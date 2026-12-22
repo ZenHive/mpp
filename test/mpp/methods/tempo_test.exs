@@ -4967,7 +4967,8 @@ defmodule MPP.Methods.TempoTest do
         {other_token, 1_000_000, {@token_address, @token_address, 1_000_000, 1_000_000}, "approve target"},
         {@token_address, 9_999_999, {@token_address, @token_address, 1_000_000, 1_000_000}, "approve amount"},
         {@token_address, 1_000_000, {@token_address, other_token, 1_000_000, 1_000_000}, "output token"},
-        {@token_address, 1_000_000, {@token_address, @token_address, 999_999, 1_000_000}, "output does not match"}
+        {@token_address, 1_000_000, {@token_address, @token_address, 0, 1_000_000}, "swap output must be positive"},
+        {@token_address, 1_000_000, {@token_address, @token_address, 1_000_001, 1_000_000}, "at most the payment amount"}
       ]
 
       for {approve_target, approve_amount, {token_in, token_out, amount_out, max_in}, detail} <- cases do
@@ -4999,16 +5000,45 @@ defmodule MPP.Methods.TempoTest do
 
       assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
       assert error.detail =~ "approve target"
+    end
 
-      bound = [
-        build_call(@token_address, approve_calldata(dex, 1_000_000)),
-        build_call(dex, swap_calldata(@token_address, @token_address, 1_000_000, 1_000_000)),
-        transfer_call
+    for amount_out <- [1, 500_000, 1_000_000] do
+      test "accepts sponsored swap of #{amount_out} followed by full payment", %{charge: charge} do
+        dex = dex_address()
+        token_in = "0x20C0000000000000000000000000000000000001"
+
+        calls = [
+          build_call(token_in, approve_calldata(dex, 1_000_000)),
+          build_call(dex, swap_calldata(token_in, @token_address, unquote(amount_out), 1_000_000)),
+          build_call(@token_address, transfer_calldata(@recipient, 1_000_000))
+        ]
+
+        stub_broadcast_and_receipt(success_receipt())
+
+        payload = %{
+          "type" => "transaction",
+          "signature" => build_tempo_tx(calls: calls, chain_id: 42_431, fee_payer: true)
+        }
+
+        assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
+      end
+    end
+
+    test "rejects a transfer paying only the sponsored swap output", %{charge: charge} do
+      dex = dex_address()
+      token_in = "0x20C0000000000000000000000000000000000001"
+
+      calls = [
+        build_call(token_in, approve_calldata(dex, 510_000)),
+        build_call(dex, swap_calldata(token_in, @token_address, 500_000, 510_000)),
+        build_call(@token_address, transfer_calldata(@recipient, 500_000))
       ]
 
-      stub_broadcast_and_receipt(success_receipt())
-      payload = %{"type" => "transaction", "signature" => build_tempo_tx(calls: bound, chain_id: 42_431, fee_payer: true)}
-      assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(payload, charge)
+      Req.Test.stub(Tempo, fn _conn -> flunk("RPC called for an underpayment") end)
+      payload = %{"type" => "transaction", "signature" => build_tempo_tx(calls: calls, chain_id: 42_431, fee_payer: true)}
+
+      assert {:error, %Errors{detail: "No matching transfer call found in transaction"}} =
+               TempoTestHelpers.verify_nonced(payload, charge)
     end
 
     test "skips DEX call-scope when the canonical machine-token route matches", %{charge: charge} do

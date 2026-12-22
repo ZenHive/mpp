@@ -1253,11 +1253,8 @@ defmodule MPP.Methods.Tempo do
     end
   end
 
-  # A sponsored `[approve, swapExactAmountOut, transfer]` prefix may only buy the
-  # payment: approve the swap's tokenIn for exactly its maxAmountIn, and swap out
-  # exactly the charge amount of the charge currency (mppx fee-payer.ts,
-  # mpp-rs #473). `swapExactAmountOut(tokenIn, tokenOut, uint128 amountOut,
-  # uint128 maxAmountIn)`; `approve(spender, uint256 amount)`.
+  # The transfer already matches the full charge. The sponsored swap may buy
+  # just the missing balance, with approval limited to the swap's maxAmountIn.
   defp validate_swap_prefix(
          [
            %{to: approve_target, input: <<_::binary-size(4), _spender::binary-size(32), approve_amount::unsigned-256>>},
@@ -1280,11 +1277,11 @@ defmodule MPP.Methods.Tempo do
       not Onchain.Address.equal?(token_out, charge.currency) ->
         {:error, "Fee-sponsored swap output token is not the payment currency"}
 
-      Shared.parse_charge_amount(charge.amount) != {:ok, amount_out} ->
-        {:error, "Fee-sponsored swap output does not match the payment amount"}
+      match?({:ok, amount} when amount_out > 0 and amount_out <= amount, Shared.parse_charge_amount(charge.amount)) ->
+        :ok
 
       true ->
-        :ok
+        {:error, "Fee-sponsored swap output must be positive and at most the payment amount"}
     end
   end
 
