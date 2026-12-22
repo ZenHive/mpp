@@ -70,6 +70,7 @@ defmodule MPP.Methods.StripeTest do
   alias MPP.Subscription.Store
   alias MPP.Test.InternalPaymentError
   alias MPP.Test.StripeLifecycleStore
+  alias Plug.Conn.Query
 
   @stripe_secret_key "sk_test_abc123"
   @network_id "profile_1MqDcVKA5fEO2tZvKQm9g8Yj"
@@ -394,12 +395,13 @@ defmodule MPP.Methods.StripeTest do
       assert {:ok, _receipt} = Stripe.verify(%{"spt" => @spt}, charge)
 
       assert_received {:request_body, body}
-      params = URI.decode_query(body)
 
-      assert params["metadata[mpp_version]"] == "1"
-      assert params["metadata[mpp_is_mpp]"] == "true"
-      assert params["metadata[mpp_challenge_id]"] == "ch_test123"
-      assert params["metadata[mpp_server_id]"] == "api.example.com"
+      assert Query.decode(body)["metadata"] == %{
+               "machine_payment" => "true",
+               "mpp_sdk" => "mpp-elixir/#{Mix.Project.config()[:version]}",
+               "mpp_intent" => "charge",
+               "mpp_challenge_id" => "ch_test123"
+             }
     end
 
     test "sends Basic auth header with stripe secret key", %{charge: charge} do
@@ -458,12 +460,12 @@ defmodule MPP.Methods.StripeTest do
       assert {:ok, _receipt} = Stripe.verify(%{"spt" => @spt}, charge)
 
       assert_received {:request_body, body}
-      params = URI.decode_query(body)
 
-      assert params["metadata[mpp_version]"] == "1"
-      assert params["metadata[mpp_is_mpp]"] == "true"
-      refute Map.has_key?(params, "metadata[mpp_challenge_id]")
-      refute Map.has_key?(params, "metadata[mpp_server_id]")
+      assert Query.decode(body)["metadata"] == %{
+               "machine_payment" => "true",
+               "mpp_sdk" => "mpp-elixir/#{Mix.Project.config()[:version]}",
+               "mpp_intent" => "charge"
+             }
     end
 
     test "returns a fixed internal error on a plain-text Stripe 500", %{charge: charge} do

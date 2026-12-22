@@ -147,6 +147,15 @@ defmodule MPP.Methods.StripeIntegrationTest do
       assert String.starts_with?(receipt.reference, "pi_")
       assert receipt.timestamp
 
+      payment_intent = stripe_get!(stripe_secret_key, "/payment_intents/#{receipt.reference}")
+
+      assert payment_intent["metadata"] == %{
+               "machine_payment" => "true",
+               "mpp_sdk" => "mpp-elixir/#{Mix.Project.config()[:version]}",
+               "mpp_intent" => "charge",
+               "mpp_challenge_id" => challenge.id
+             }
+
       # Verify Payment-Receipt header is set
       conn_200 = Plug.Conn.send_resp(conn_200, 200, "ok")
       assert [receipt_header] = Plug.Conn.get_resp_header(conn_200, "payment-receipt")

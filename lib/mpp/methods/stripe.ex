@@ -29,7 +29,6 @@ defmodule MPP.Methods.Stripe do
     * `"payment_method_types"` — (optional) accepted payment methods, defaults to `["card"]`
     * `"livemode"` — (optional) boolean indicating whether the profile accepts live payments
     * `"connect"` — (optional) server-side Stripe Connect settlement policy (see below)
-    * `"realm"` — (optional, injected by Plug) server realm for analytics metadata
 
   ## Stripe Connect settlement
 
@@ -464,21 +463,17 @@ defmodule MPP.Methods.Stripe do
   end
 
   # Builds analytics metadata key-value pairs for Stripe PaymentIntent.
+  @spec build_metadata(map()) :: [{String.t(), String.t()}]
   defp build_metadata(config) do
     metadata = [
-      {"metadata[mpp_version]", "1"},
-      {"metadata[mpp_is_mpp]", "true"}
+      {"metadata[machine_payment]", "true"},
+      {"metadata[mpp_sdk]", "mpp-elixir/#{Application.spec(:mpp, :vsn)}"},
+      {"metadata[mpp_intent]", "charge"}
     ]
 
-    metadata =
-      case config["challenge_id"] do
-        nil -> metadata
-        id -> metadata ++ [{"metadata[mpp_challenge_id]", id}]
-      end
-
-    case config["realm"] do
+    case config["challenge_id"] do
       nil -> metadata
-      realm -> metadata ++ [{"metadata[mpp_server_id]", realm}]
+      id -> [{"metadata[mpp_challenge_id]", id} | metadata]
     end
   end
 
