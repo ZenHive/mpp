@@ -13,7 +13,7 @@ last=$(grep -o '"checked_at"[[:space:]]*:[[:space:]]*"[0-9-]\{10\}"' "$STATE" \
         | grep -o '[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}' | head -1)
 [ -n "${last:-}" ] || exit 0
 
-last_s=$(date -j -f "%Y-%m-%d" "$last" +%s 2>/dev/null) || exit 0
+last_s=$(date -d "$last" +%s 2>/dev/null) || exit 0
 now_s=$(date +%s)
 days=$(( (now_s - last_s) / 86400 ))
 
