@@ -12,10 +12,9 @@ defmodule MPP.Tempo.CrossValidationTest do
   npm packages `ox` and `viem` + npx/esbuild for bundling). They are excluded from
   the documented offline/cold check gate by default via ExUnit config (same
   pattern as :integration), so that gate stays green on a cold checkout with no
-  node_modules. They are NOT unexecuted: `.github/workflows/cross-validation.yml`
-  runs them nightly with the toolchain installed. Opt in locally with
-  `--include cross_validation` when the toolchain is available (e.g. after
-  `npm install ox viem` or `mix npm.install`).
+  node_modules. Nothing runs them on a schedule: run them explicitly before a
+  release with `--include cross_validation` when the toolchain is available
+  (e.g. after `npm install ox viem` or `mix npm.install`).
 
   ## Required test dependencies (for --include cross_validation)
 
@@ -33,10 +32,9 @@ defmodule MPP.Tempo.CrossValidationTest do
 
   # Excluded from the default offline gate (cold check, precommit) because it
   # requires the gitignored JS toolchain (node_modules/ox, node_modules/viem,
-  # npx esbuild); the cross-validation workflow installs that toolchain and runs
-  # this suite nightly. Opt in locally with `mix test.json --include
-  # cross_validation` (or `mix test --include cross_validation`) when the
-  # toolchain is set up. Mirrors :integration handling.
+  # npx esbuild). Nothing runs this suite on a schedule; run it explicitly with
+  # `mix test.json --include cross_validation` (or `mix test --include
+  # cross_validation`) when the toolchain is set up. Mirrors :integration handling.
   alias Onchain.Hash
   alias Onchain.Signer.Secp256k1
   alias Onchain.Tempo.Transaction
@@ -99,10 +97,9 @@ defmodule MPP.Tempo.CrossValidationTest do
 
     # Scope contract (Task 67): this module is tagged :cross_validation and is
     # therefore skipped by default in cold/offline checks (test_helper.exs +
-    # precommit alias + CI), so a fresh checkout runs the gate command cleanly.
-    # The suite is exercised by the nightly cross-validation workflow and by an
-    # explicit --only cross_validation run when the JS toolchain (viem/ox) is
-    # present. This is a comment, not a test: a bare `assert true` proves no
+    # precommit alias), so a fresh checkout runs the gate command cleanly.
+    # The suite is exercised only by an explicit --only cross_validation run
+    # when the JS toolchain (viem/ox) is present. This is a comment, not a test: a bare `assert true` proves no
     # behavior and would keep the selected suite non-empty even if every
     # meaningful test in it disappeared.
 
