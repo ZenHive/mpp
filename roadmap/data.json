@@ -6776,7 +6776,7 @@
       "id": "158",
       "phase": 1,
       "bundle": "stripe",
-      "status": "pending",
+      "status": "done",
       "title": "Standardize Stripe PaymentIntent analytics metadata",
       "scores": {
         "d": 2,
@@ -6797,9 +6797,15 @@
         "Stripe :integration test creates a PaymentIntent and reads the new metadata back from the live test API",
         "Old keys are no longer sent"
       ],
+      "shipped_in": "e598bd9",
       "body": "Both SDKs replaced the MPP PaymentIntent metadata keys (mpp-rs #617 7bf2630, #615 ff2a8fe; refs/mppx/src/stripe/internal/constants.ts): add machine_payment, mpp_sdk, mpp_intent; drop mpp_version, mpp_is_mpp, mpp_server_id. Our keys are in MPP.Methods.Stripe. Authority: refs/mppx + refs/mpp-rs agreeing, and the live Stripe test API accepting the metadata.",
       "created_at": "2026-10-31",
+      "done_at": "2026-12-22",
       "scored_at": "2026-10-31",
+      "implemented": "Standardized Stripe PaymentIntent analytics metadata to machine_payment=true, mpp_sdk=mpp-elixir/<version>, mpp_intent=charge (+ mpp_challenge_id), dropping legacy keys; verified unit + live Stripe test API.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
       "cross_repo": []
     },
     {
@@ -6876,7 +6882,7 @@
       "id": "161",
       "phase": 1,
       "bundle": "tempo",
-      "status": "pending",
+      "status": "done",
       "title": "Accept sponsored Tempo swaps that acquire only the shortfall",
       "scores": {
         "d": 2,
@@ -6897,9 +6903,15 @@
         "The transfer leg must still equal the charge amount (regression test)",
         "Moderato :integration test exercises one partial-swap credential or the task states why the live path cannot be reached"
       ],
+      "shipped_in": "99ef3f1",
       "body": "Both SDKs now accept a sponsored swap call with 0 < amountOut <= payment amount (clients buy only the deficit; mppx #1031 22e5b42, mpp-rs #566 13aabf2 src/protocol/methods/tempo/method/calls.rs). MPP.Methods.Tempo requires exact equality, so upstream clients are rejected. Relax the bound while the transfer leg still pays the full charge amount.",
       "created_at": "2026-10-31",
+      "done_at": "2026-12-22",
       "scored_at": "2026-10-31",
+      "implemented": "Accepted sponsored Tempo swaps with 0 < amountOut <= payment amount while enforcing full transfer leg; verified 333 unit tests + live Moderato partial-swap integration test.",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
       "cross_repo": []
     },
     {
@@ -7949,7 +7961,7 @@
       "id": "192",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields",
       "scores": {
         "d": 3,
@@ -7978,9 +7990,15 @@
         "Exposing the verified payer (Task 157 'Expose the verified payer on payment success')",
         "Telemetry for the x402 facilitator settle path, subscription renewals, or new session-specific event names"
       ],
+      "shipped_in": "5c403af",
       "body": "`[:mpp, :receipt]` is documented as \"receipt produced after successful verification\" (`lib/mpp/telemetry.ex`), and consumers read it as \"this payment was accepted\". It fires too early and says too little. Evidence read 2026-11-26 on `542f752`:\n\n1. Emission precedes the single-use claim. `MPP.Verifier.verify/2` emits `verify_ok` and `receipt` itself (`lib/mpp/verifier.ex:162-163`). The transports take the replay claim only afterwards: `lib/mpp/plug.ex:760-761` and `lib/mpp/transports/json_rpc/adapter.ex:103-104` run `Verifier.verify` and then `Replay.mark_used`. When `mark_used` returns an error the request is rejected, but the receipt event has already been emitted. Anything metering or counting revenue from the event counts a payment the server refused.\n\n2. The metadata drops the receipt's content. `MPP.Telemetry.receipt/4` adds only `receipt_method` and `receipt_reference` (`lib/mpp/telemetry.ex:101-114`). For session credentials every action shares the channel id as `reference`, and the facts that distinguish them live in `receipt.extensions` (`lib/mpp/session/actions.ex:993-1009`: `action`, `acceptedCumulative`, `spent`, `units`, `txHash`). The event's `amount` then comes from the session intent, where it is the per-unit rate (`lib/mpp/intents/session.ex`), so a consumer reads the rate as the charged figure with nothing in the event to correct it.\n\nMake the receipt event mean \"accepted\": emit it once the credential is both verified and claimed, on every transport that does both, and keep it firing for callers that use `MPP.Verifier.verify/2` directly without a replay store. Carry the receipt's own fields in the metadata. `[:mpp, :verify, :ok]` keeps its meaning (verification succeeded) and its emission point.\n\nPremise unverified, confirm before building on it: where the WebSocket transport (`lib/mpp/transports/websocket.ex`) verifies and claims a credential, and whether it goes through the JSON-RPC adapter; I did not trace it.\n\nBlast radius: observability only. No change to what is accepted or rejected, to the wire format, or to the order of verification and claim. The existing `test/mpp/telemetry_test.exs` pins current event shapes; added keys are additive, the moved emission point is the intended behavior change.\n",
       "created_at": "2026-11-26",
+      "done_at": "2026-12-22",
       "scored_at": "2026-11-26",
+      "implemented": "Moved [:mpp, :receipt] emission after replay claim on HTTP Plug, MCP, JSON-RPC, and WebSocket transports (keeping direct Verifier.verify/2 emission) and added log-safe filtered receipt metadata fields; verified 346 focused transport/telemetry tests.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
       "cross_repo": []
     },
     {
@@ -8867,7 +8885,7 @@
       "id": "217",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Report per-challenge decline reasons when no offered challenge is payable",
       "scores": {
         "d": 3,
@@ -8893,9 +8911,15 @@
         "Changing challenge selection priority or payment retry/double-pay semantics",
         "CLI inspect formatting"
       ],
+      "shipped_in": "124d085",
       "body": "Both reference SDKs (mppx #1584 commit 7b53a2d7, mpp-rs #878 commit 26f240e) now report why each offered challenge was declined when no challenge is payable, while sanitizing server-supplied strings against control/bidi characters and bounding length. Currently `MPP.Client.SelectionPolicy.select/3` returns a bare `{:error, :no_supported_challenge}` and `MPP.Client.Req` prints a generic message. Read refs/mppx and refs/mpp-rs at current HEAD for the exact sanitization and formatting rules. Before starting, check `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (e.g. `code-style`, `ex-unit-json`, `testing`), and report which skills were applied. Blast radius: client challenge-selection error diagnostics in `lib/mpp/client/`.",
       "created_at": "2026-12-18",
+      "done_at": "2026-12-22",
       "scored_at": "2026-12-18",
+      "implemented": "Added optional PaymentProvider.rejection_reason/2 callback, lazy 512-codepoint control/bidi sanitization (incl. U+2065), Available: method-mismatch formatting, and per-challenge decline reasons across SelectionPolicy, MultiProvider, Req, MCP, Tempo, Stripe, and X402Exact; verified 521 client tests + 59 x402/descripex tests.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
       "cross_repo": []
     }
   ]

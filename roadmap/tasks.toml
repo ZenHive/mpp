@@ -4356,7 +4356,7 @@ shipped_in = "179b0a8"
 id = "158"
 phase = 1
 bundle = "stripe"
-status = "pending"
+status = "done"
 title = "Standardize Stripe PaymentIntent analytics metadata"
 scores = { d = 2, b = 4, u = 3 }
 markers = ["parallel"]
@@ -4364,8 +4364,14 @@ acceptance_criteria = ["PaymentIntent metadata keys and values match refs/mppx a
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Both SDKs replaced the MPP PaymentIntent metadata keys (mpp-rs #617 7bf2630, #615 ff2a8fe; refs/mppx/src/stripe/internal/constants.ts): add machine_payment, mpp_sdk, mpp_intent; drop mpp_version, mpp_is_mpp, mpp_server_id. Our keys are in MPP.Methods.Stripe. Authority: refs/mppx + refs/mpp-rs agreeing, and the live Stripe test API accepting the metadata."
+implemented = "Standardized Stripe PaymentIntent analytics metadata to machine_payment=true, mpp_sdk=mpp-elixir/<version>, mpp_intent=charge (+ mpp_challenge_id), dropping legacy keys; verified unit + live Stripe test API."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
+done_at = "2026-12-22"
+shipped_in = "e598bd9"
 
 [[task]]
 id = "159"
@@ -4410,7 +4416,7 @@ shipped_in = "2a7363aeaed4d6067c59d9b1c57bddf97eed68fe"
 id = "161"
 phase = 1
 bundle = "tempo"
-status = "pending"
+status = "done"
 title = "Accept sponsored Tempo swaps that acquire only the shortfall"
 scores = { d = 2, b = 4, u = 3 }
 markers = ["parallel"]
@@ -4418,8 +4424,14 @@ acceptance_criteria = ["A sponsored transaction swapping a partial amountOut fol
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Both SDKs now accept a sponsored swap call with 0 < amountOut <= payment amount (clients buy only the deficit; mppx #1031 22e5b42, mpp-rs #566 13aabf2 src/protocol/methods/tempo/method/calls.rs). MPP.Methods.Tempo requires exact equality, so upstream clients are rejected. Relax the bound while the transfer leg still pays the full charge amount."
+implemented = "Accepted sponsored Tempo swaps with 0 < amountOut <= payment amount while enforcing full transfer leg; verified 333 unit tests + live Moderato partial-swap integration test."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
+done_at = "2026-12-22"
+shipped_in = "99ef3f1"
 
 [[task]]
 id = "162"
@@ -4964,7 +4976,7 @@ scored_at = "2026-11-24"
 id = "192"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields"
 scores = { d = 3, b = 5, u = 4 }
 markers = ["bug"]
@@ -4985,8 +4997,14 @@ Premise unverified, confirm before building on it: where the WebSocket transport
 
 Blast radius: observability only. No change to what is accepted or rejected, to the wire format, or to the order of verification and claim. The existing `test/mpp/telemetry_test.exs` pins current event shapes; added keys are additive, the moved emission point is the intended behavior change.
 """
+implemented = "Moved [:mpp, :receipt] emission after replay claim on HTTP Plug, MCP, JSON-RPC, and WebSocket transports (keeping direct Verifier.verify/2 emission) and added log-safe filtered receipt metadata fields; verified 346 focused transport/telemetry tests."
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-11-26"
 scored_at = "2026-11-26"
+done_at = "2026-12-22"
+shipped_in = "5c403af"
 
 [[task]]
 id = "193"
@@ -5512,7 +5530,7 @@ scored_at = "2026-12-18"
 id = "217"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Report per-challenge decline reasons when no offered challenge is payable"
 scores = { d = 3, b = 4, u = 3 }
 markers = ["parallel"]
@@ -5521,8 +5539,14 @@ out_of_scope = ["Changing challenge selection priority or payment retry/double-p
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Both reference SDKs (mppx #1584 commit 7b53a2d7, mpp-rs #878 commit 26f240e) now report why each offered challenge was declined when no challenge is payable, while sanitizing server-supplied strings against control/bidi characters and bounding length. Currently `MPP.Client.SelectionPolicy.select/3` returns a bare `{:error, :no_supported_challenge}` and `MPP.Client.Req` prints a generic message. Read refs/mppx and refs/mpp-rs at current HEAD for the exact sanitization and formatting rules. Before starting, check `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (e.g. `code-style`, `ex-unit-json`, `testing`), and report which skills were applied. Blast radius: client challenge-selection error diagnostics in `lib/mpp/client/`."
+implemented = "Added optional PaymentProvider.rejection_reason/2 callback, lazy 512-codepoint control/bidi sanitization (incl. U+2065), Available: method-mismatch formatting, and per-challenge decline reasons across SelectionPolicy, MultiProvider, Req, MCP, Tempo, Stripe, and X402Exact; verified 521 client tests + 59 x402/descripex tests."
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-12-18"
 scored_at = "2026-12-18"
+done_at = "2026-12-22"
+shipped_in = "124d085"
 
 [bundles.testnet-funding]
 phase = 1
