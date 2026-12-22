@@ -98,7 +98,8 @@ defmodule MPP.Transports.JsonRpc.Adapter do
       digest: config.digest,
       opaque: config.opaque,
       # The request is a decoded protocol message, with no HTTP body to bind.
-      request_body: :none
+      request_body: :none,
+      claim: fn -> Replay.mark_used(store, credential) end
     ]
 
     case Replay.check_unused(store, credential) do
@@ -108,10 +109,10 @@ defmodule MPP.Transports.JsonRpc.Adapter do
         {:error, error_response(request, Mcp.error_code(error), error.title, generate_challenges(config), error)}
 
       :ok ->
-        with {:ok, receipt, payer} <- Verifier.verify_with_payer(credential, opts),
-             :ok <- Replay.mark_used(store, credential) do
-          {:ok, receipt, credential.challenge.id, payer}
-        else
+        case Verifier.verify_with_payer(credential, opts) do
+          {:ok, receipt, payer} ->
+            {:ok, receipt, credential.challenge.id, payer}
+
           {:error, %Errors{} = error} ->
             challenges = generate_challenges(config)
             {:error, error_response(request, Mcp.error_code(error), error.title, challenges, error)}

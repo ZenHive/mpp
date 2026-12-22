@@ -6,6 +6,13 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **`[:mpp, :receipt]` telemetry fires only for accepted payments.** On the HTTP Plug, MCP, JSON-RPC and WebSocket transports the event now follows the single-use replay claim instead of verification alone, so a verified credential that loses the claim, or whose dedup store fails, no longer emits it. `[:mpp, :verify, :ok]` is unchanged, and a direct `MPP.Verifier.verify/2` call still emits the receipt event on success.
+- **`[:mpp, :receipt]` metadata carries the receipt's own fields**: `:extensions`, `:external_id`, `:subscription_id` and `:funding_currency`, each only when present. Session receipts expose `"action"`, `"acceptedCumulative"`, `"spent"`, `"units"` and `"txHash"` under `:extensions`. Non-string receipt fields, nested extension values and extension keys that name a proof, signature, payload, secret, token, credential or authorization are left out.
+
 ## [0.29.0] — 2026-12-19
 
 ### Breaking

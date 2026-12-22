@@ -835,7 +835,8 @@ defmodule MPP.Plug do
       method_config: entry.method_config,
       digest: config.digest,
       opaque: config.opaque,
-      payment_replay: PaymentReplay.prepare(entry, credential, conn)
+      payment_replay: PaymentReplay.prepare(entry, credential, conn),
+      claim: fn -> Replay.mark_used(store, credential) end
     ]
 
     case Replay.check_unused(store, credential) do
@@ -850,14 +851,13 @@ defmodule MPP.Plug do
 
         before_payment = fn -> check_resource(conn, config.resource_check) end
 
-        with {:ok, receipt, payer} <-
-               Verifier.verify_with_payer(credential, [request_body: request_body] ++ opts, before_payment),
-             :ok <- Replay.mark_used(store, credential) do
-          conn
-          |> Plug.Conn.assign(:mpp_receipt, receipt)
-          |> assign_payer(payer)
-          |> register_receipt_headers(receipt)
-        else
+        case Verifier.verify_with_payer(credential, [request_body: request_body] ++ opts, before_payment) do
+          {:ok, receipt, payer} ->
+            conn
+            |> Plug.Conn.assign(:mpp_receipt, receipt)
+            |> assign_payer(payer)
+            |> register_receipt_headers(receipt)
+
           {:resource_unavailable, status} ->
             resource_unavailable(conn, status)
 

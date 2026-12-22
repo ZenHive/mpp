@@ -172,6 +172,8 @@ defmodule MPP.Verifier do
     start_time = Telemetry.verify_start(credential, charge, %{realm: realm})
 
     replay = Keyword.get(opts, :payment_replay)
+    # Transports pass their single-use claim so the receipt event follows it.
+    claim = Keyword.get(opts, :claim, fn -> :ok end)
     tier1 = verify_tier1(credential.challenge, secret_key, realm, grace_ms)
 
     result =
@@ -218,12 +220,15 @@ defmodule MPP.Verifier do
     case result do
       {:recovered, receipt, payer} ->
         Telemetry.verify_ok(credential, charge, start_time, %{realm: realm, recovered: true})
-        {:ok, receipt, payer}
+        with :ok <- claim.(), do: {:ok, receipt, payer}
 
       {:ok, receipt, payer} ->
         Telemetry.verify_ok(credential, charge, start_time, %{realm: realm})
-        Telemetry.receipt(credential, receipt, charge, %{realm: realm})
-        {:ok, receipt, payer}
+
+        with :ok <- claim.() do
+          Telemetry.receipt(credential, receipt, charge, %{realm: realm})
+          {:ok, receipt, payer}
+        end
 
       {:error, error} ->
         Telemetry.verify_fail(credential, charge, start_time, error, %{realm: realm})

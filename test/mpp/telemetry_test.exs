@@ -3,15 +3,24 @@ defmodule MPP.TelemetryTest do
 
   alias MPP.Challenge
   alias MPP.Credential
+  alias MPP.Demo.Method, as: DemoMethod
   alias MPP.Errors
   alias MPP.Headers
   alias MPP.Intents.Charge
+  alias MPP.Intents.Session
   alias MPP.JCS
+  alias MPP.Mcp
   alias MPP.Plug, as: PaymentPlug
   alias MPP.Receipt
+  alias MPP.Session.ETSStore
   alias MPP.Telemetry
   alias MPP.Tempo.ConCacheStore
+  alias MPP.Tempo.Store
+  alias MPP.Test.SessionChainState
+  alias MPP.Test.SessionSigning
   alias MPP.Test.TelemetryCollector
+  alias MPP.Transports.JsonRpc
+  alias MPP.Transports.WebSocket
   alias MPP.Verifier
 
   defmodule MockMethod do
@@ -46,6 +55,67 @@ defmodule MPP.TelemetryTest do
 
     @impl MPP.Method
     def verify(_payload, _charge), do: {:error, :some_unknown_reason}
+  end
+
+  defmodule FullReceiptMethod do
+    @moduledoc false
+    use MPP.Method
+
+    @impl MPP.Method
+    def method_name, do: "mock"
+
+    @impl MPP.Method
+    def verify(_payload, _charge) do
+      {:ok,
+       Receipt.new(
+         method: method_name(),
+         reference: "ref_full",
+         external_id: "order-42",
+         subscription_id: "sub-7",
+         funding_currency: "0xfunding",
+         extensions: %{"network" => "eip155:1"}
+       )}
+    end
+  end
+
+  defmodule MockSessionMethod do
+    @moduledoc false
+    use MPP.Session.Method
+
+    @impl MPP.Method
+    def method_name, do: "mocksession"
+
+    @impl MPP.Method
+    def validate_config!(_config), do: :ok
+  end
+
+  # Passes the pre-check, then loses the atomic claim to a concurrent request.
+  defmodule LostClaimStore do
+    @moduledoc false
+    @behaviour Store
+
+    @impl true
+    def get(_key), do: :not_found
+
+    @impl true
+    def put(_key, _value), do: :ok
+
+    @impl true
+    def check_and_mark(_key, _value), do: {:error, :already_exists}
+  end
+
+  defmodule FailingClaimStore do
+    @moduledoc false
+    @behaviour Store
+
+    @impl true
+    def get(_key), do: :not_found
+
+    @impl true
+    def put(_key, _value), do: :ok
+
+    @impl true
+    def check_and_mark(_key, _value), do: {:error, :boom}
   end
 
   @secret_key "telemetry-test-secret-xxxxxxxxxx"
@@ -417,6 +487,267 @@ defmodule MPP.TelemetryTest do
       assert TelemetryCollector.count([:mpp, :verify, :ok]) == 1
     end
   end
+
+  describe "receipt event follows the single-use claim" do
+    for transport <- [:plug, :mcp, :json_rpc, :websocket] do
+      @transport transport
+
+      test "#{transport}: an accepted payment emits exactly one receipt event, its replay none" do
+        cache_name = :"telemetry_claim_#{System.unique_integer([:positive])}"
+        start_supervised!({ConCacheStore, name: cache_name})
+        config = plug_config(store: {ConCacheStore, name: cache_name})
+        credential = config |> build_plug_auth_header() |> parse_credential!()
+
+        assert :accepted = pay(@transport, config, credential)
+        assert TelemetryCollector.count([:mpp, :receipt]) == 1
+
+        assert {:rejected, "invalid-challenge"} = pay(@transport, config, credential)
+        assert TelemetryCollector.count([:mpp, :receipt]) == 1
+        assert TelemetryCollector.count([:mpp, :verify, :ok]) == 1
+      end
+
+      for {store, problem} <- [{LostClaimStore, "invalid-challenge"}, {FailingClaimStore, "internal-payment-error"}] do
+        @store store
+        @problem problem
+
+        test "#{transport}: a verified credential rejected by #{inspect(store)} emits no receipt event" do
+          config = plug_config(store: @store)
+          credential = config |> build_plug_auth_header() |> parse_credential!()
+
+          assert {:rejected, @problem} = pay(@transport, config, credential)
+
+          # Verification itself succeeded; only the claim was refused.
+          assert TelemetryCollector.count([:mpp, :verify, :ok]) == 1
+          assert TelemetryCollector.count([:mpp, :verify, :fail]) == 0
+          assert TelemetryCollector.count([:mpp, :receipt]) == 0
+        end
+      end
+    end
+  end
+
+  describe "receipt event metadata" do
+    test "carries the receipt's optional fields" do
+      credential = build_credential(payload: %{"signature" => "0xsecretsig", "proof" => "secretproof"})
+      assert {:ok, %Receipt{}} = Verifier.verify(credential, verify_opts(method: FullReceiptMethod))
+
+      assert [{_event, _measurements, metadata}] = TelemetryCollector.metadata_for([:mpp, :receipt])
+      assert metadata.receipt_reference == "ref_full"
+      assert metadata.external_id == "order-42"
+      assert metadata.subscription_id == "sub-7"
+      assert metadata.funding_currency == "0xfunding"
+      assert metadata.extensions == %{"network" => "eip155:1"}
+
+      refute_sensitive_metadata([:mpp, :receipt])
+      refute inspect(metadata) =~ "secretsig"
+      refute inspect(metadata) =~ "secretproof"
+    end
+
+    test "omits a non-string external_id that a method echoed from the credential payload" do
+      payload = %{"token" => "demo-token", "externalId" => %{"proof" => "marker"}}
+      credential = build_credential(method_name: "demo", payload: payload)
+
+      assert {:ok, %Receipt{external_id: %{"proof" => "marker"}}} =
+               Verifier.verify(credential, verify_opts(method: DemoMethod))
+
+      assert [{_event, _measurements, metadata}] = TelemetryCollector.metadata_for([:mpp, :receipt])
+      refute Map.has_key?(metadata, :external_id)
+      refute inspect(metadata) =~ "marker"
+    end
+
+    test "omits optional string fields that are empty or not strings" do
+      for value <- [%{"proof" => "marker"}, ["marker"], :marker, 1, ""] do
+        receipt = %Receipt{
+          method: "mock",
+          reference: "ref",
+          external_id: value,
+          subscription_id: value,
+          funding_currency: value
+        }
+
+        assert :ok = Telemetry.receipt(build_credential(), receipt)
+      end
+
+      events = TelemetryCollector.metadata_for([:mpp, :receipt])
+      assert length(events) == 5
+
+      for {_event, _measurements, metadata} <- events,
+          key <- [:external_id, :subscription_id, :funding_currency] do
+        refute Map.has_key?(metadata, key)
+      end
+    end
+
+    test "keeps scalar extensions and drops nested values and sensitive keys" do
+      safe = %{
+        "action" => "voucher",
+        "intent" => "session",
+        "channelId" => "0xchannel",
+        "challengeId" => "ch-1",
+        "acceptedCumulative" => "100",
+        "spent" => "50",
+        "units" => 1,
+        "txHash" => "0xtx",
+        "final" => true
+      }
+
+      unsafe = %{
+        "proof" => "marker",
+        "signature" => "marker",
+        "presenterSignature" => "marker",
+        "payload" => "marker",
+        "clientSecret" => "marker",
+        "accessToken" => "marker",
+        "credential" => "marker",
+        "authorization" => "marker",
+        "details" => %{"note" => "marker"},
+        "list" => ["marker"],
+        "missing" => nil,
+        atom_key: "marker"
+      }
+
+      receipt = Receipt.new(method: "mock", reference: "ref", extensions: Map.merge(safe, unsafe))
+      assert :ok = Telemetry.receipt(build_credential(), receipt)
+      assert :ok = Telemetry.receipt(build_credential(), %{receipt | extensions: unsafe})
+
+      # The collector returns the newest event first.
+      assert [{_, _, only_unsafe}, {_, _, mixed}] = TelemetryCollector.metadata_for([:mpp, :receipt])
+      assert mixed.extensions == safe
+      refute Map.has_key?(only_unsafe, :extensions)
+    end
+
+    test "omits absent optional fields" do
+      assert {:ok, %Receipt{}} = Verifier.verify(build_credential(), verify_opts())
+
+      assert [{_event, _measurements, metadata}] = TelemetryCollector.metadata_for([:mpp, :receipt])
+
+      for key <- [:external_id, :subscription_id, :funding_currency, :extensions] do
+        refute Map.has_key?(metadata, key)
+      end
+    end
+
+    test "exposes the session action and balances without the voucher signature" do
+      channel_id = "0x5db832ef1f06a767e0561f2fe53231240f8804895a21d5804ddb15b329c73c5e"
+      escrow = "0x4d50500000000000000000000000000000000000"
+      signature = SessionSigning.sign_voucher(channel_id, 80, escrow, 42_431)
+      {credential, opts} = session_open(channel_id, escrow, signature)
+
+      assert {:ok, %Receipt{}} = Verifier.verify(credential, opts)
+
+      assert [{_event, _measurements, metadata}] = TelemetryCollector.metadata_for([:mpp, :receipt])
+      assert metadata.intent == "session"
+
+      assert %{
+               "action" => "open",
+               "acceptedCumulative" => "80",
+               "spent" => "50",
+               "units" => 1,
+               "txHash" => "0xopentx"
+             } = metadata.extensions
+
+      refute_sensitive_metadata([:mpp, :receipt])
+      refute inspect(metadata) =~ String.trim_leading(signature, "0x")
+      refute inspect(metadata) =~ "76abcd"
+    end
+  end
+
+  defp session_open(channel_id, escrow, signature) do
+    store_name = :"#{__MODULE__}.#{System.unique_integer([:positive])}"
+    start_supervised!(ETSStore.child_spec(name: store_name))
+    token = "0x3333333333333333333333333333333333333333"
+
+    {:ok, session} =
+      Session.new(
+        amount: "50",
+        currency: token,
+        recipient: "0x2222222222222222222222222222222222222222",
+        suggested_deposit: "1000"
+      )
+
+    request = session |> Session.to_request() |> JCS.canonicalize() |> Base.url_encode64(padding: false)
+
+    challenge =
+      Challenge.create(
+        [realm: @realm, method: "mocksession", intent: "session", request: request, expires: future_expires()],
+        @secret_key
+      )
+
+    payload = %{
+      "action" => "open",
+      "type" => "transaction",
+      "channelId" => channel_id,
+      "transaction" => "0x76abcd",
+      "cumulativeAmount" => "80",
+      "signature" => signature
+    }
+
+    method_config = %{
+      "session_store" => {ETSStore, [name: store_name]},
+      "verify_open" => fn _payload, _opts ->
+        {:ok,
+         %{
+           deposit: 1_000,
+           settled: 0,
+           close_requested: false,
+           finalized: false,
+           opening_commitment: <<0::256>>,
+           tx_hash: "0xopentx"
+         }}
+      end,
+      "verify_channel_state" => &SessionChainState.mirror/2,
+      "payer" => "0x1111111111111111111111111111111111111111",
+      "token" => token,
+      "escrowContract" => escrow,
+      "chainId" => 42_431,
+      "authorizedSigner" => SessionSigning.signer_address()
+    }
+
+    {%Credential{challenge: challenge, payload: payload},
+     verify_opts(method: MockSessionMethod, charge: session, method_config: method_config)}
+  end
+
+  defp parse_credential!(auth_header) do
+    {:ok, credential} = Headers.parse_credential(auth_header)
+    credential
+  end
+
+  defp pay(:plug, config, credential) do
+    conn =
+      :get
+      |> Plug.Test.conn("/premium")
+      |> Plug.Conn.put_req_header("authorization", Headers.format_credential(credential))
+      |> PaymentPlug.call(config)
+
+    if conn.halted, do: {:rejected, problem(Jason.decode!(conn.resp_body))}, else: :accepted
+  end
+
+  defp pay(:mcp, config, credential) do
+    request = %{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => %{}}
+    request = Map.update!(request, "params", &Mcp.attach_credential(&1, credential))
+    json_rpc_outcome(Mcp.call(request, config, fn _request -> %{"paid" => true} end))
+  end
+
+  defp pay(:json_rpc, config, credential) do
+    request = JsonRpc.attach_credential(%{"jsonrpc" => "2.0", "id" => 1, "method" => "paid"}, credential)
+    json_rpc_outcome(JsonRpc.call(request, config, fn _request -> %{"paid" => true} end))
+  end
+
+  # The error frame carries only the problem title.
+  defp pay(:websocket, config, credential) do
+    session = %WebSocket{config: config, handler: fn _request -> %{"paid" => true} end}
+    frame = %{"type" => "credential", "credential" => Headers.format_credential(credential)}
+
+    case WebSocket.handle_frame(frame, session) do
+      {%{status: :authorized}, [%{"type" => "receipt"}]} ->
+        :accepted
+
+      {%{status: :open}, [%{"type" => "error", "error" => title}]} ->
+        {:rejected, title |> String.downcase() |> String.replace(" ", "-")}
+    end
+  end
+
+  defp json_rpc_outcome(%{"result" => %{"paid" => true}}), do: :accepted
+  defp json_rpc_outcome(%{"error" => %{"data" => %{"problem" => problem}}}), do: {:rejected, problem(problem)}
+
+  defp problem(%{"type" => type}), do: String.replace_prefix(type, "https://paymentauth.org/problems/", "")
 
   defp build_plug_auth_header(config) do
     entry = hd(config.method_entries)
