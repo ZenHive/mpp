@@ -322,8 +322,30 @@ defmodule MPP.Client.MCPTest do
 
       client = ClientMCP.new(provider: MultiProvider.new([]), on_payment_required: hook)
 
-      assert {:error, :no_supported_challenge} = ClientMCP.call(client, json_rpc_request(), send_fun)
+      assert {:error, {:no_supported_challenge, message}} = ClientMCP.call(client, json_rpc_request(), send_fun)
+      assert message == "No method found for challenges: tempo.charge. Available: none"
+
       refute_received :approval
+    end
+
+    test "names why the provider declined each offer, under the spending gate it selects with" do
+      error = Mcp.payment_required_error(make_challenge("tempo"))
+      send_fun = fn request -> %{"jsonrpc" => "2.0", "id" => request["id"], "error" => error} end
+
+      config = %{private_key: String.duplicate("11", 32), rpc_url: "https://rpc.invalid", expected_chain_id: 42_431}
+
+      for {opts, config, reason} <- [
+            {[], Map.put(config, :currencies, ["0xabc"]), "currency usd is not one of the client's currencies: 0xabc"},
+            {[max_payment: {"1", "USD"}], config, "the challenge names no chain, which a spending limit requires"}
+          ] do
+        client = ClientMCP.new([provider: {Tempo, config}] ++ opts)
+
+        assert {:error, {:no_supported_challenge, message}} = ClientMCP.call(client, json_rpc_request(), send_fun)
+
+        assert message ==
+                 "No method found for challenges: tempo.charge. Available: tempo.charge, tempo.subscription. " <>
+                   "Rejected: tempo.charge: " <> reason
+      end
     end
   end
 

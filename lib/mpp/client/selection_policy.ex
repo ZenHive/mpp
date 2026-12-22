@@ -23,6 +23,8 @@ defmodule MPP.Client.SelectionPolicy do
   alias MPP.Challenge
   alias MPP.Client.MultiProvider
 
+  @max_reason_chars 512
+
   @type t ::
           :server_order
           | {:accept_payment, [AcceptPayment.entry()]}
@@ -74,6 +76,79 @@ defmodule MPP.Client.SelectionPolicy do
       _empty -> {:error, :no_supported_challenge}
     end
   end
+
+  api(:no_supported_challenge_message, "Explain why none of the offered challenges is payable.",
+    params: [
+      challenges: [kind: :value, description: "Challenges in server offer order"],
+      multi: [kind: :value, description: "MPP.Client.MultiProvider struct the selection used"]
+    ],
+    returns: %{type: :string, description: "Message naming each offer and why a configured provider declined it"}
+  )
+
+  @doc """
+  Error message for a `:no_supported_challenge` result of `select/3`.
+
+  Names every offer, what the configured providers pay
+  (`c:MPP.Client.PaymentProvider.supported_kinds/0`) and, for each offer a
+  provider configured for its method and intent declined, the reason from
+  `c:MPP.Client.PaymentProvider.rejection_reason/2`:
+
+      No method found for challenges: tempo.charge. Available: tempo.charge. Rejected: tempo.charge: amount ...
+
+  Control, line-separator and invisible formatting characters (such as
+  bidirectional overrides) become `U+FFFD`, and each entry is at most
+  #{@max_reason_chars} characters long.
+  """
+  @spec no_supported_challenge_message([Challenge.t()], MultiProvider.t()) :: String.t()
+  def no_supported_challenge_message(challenges, %MultiProvider{} = multi) when is_list(challenges) do
+    # Wording and rules follow mpp-rs `with_rejection_reasons`
+    # (refs/mpp-rs/src/client/challenge_selection.rs:77-150).
+    offered = Enum.map_join(challenges, ", ", &printable(kind(&1)))
+    message = "No method found for challenges: #{offered}. Available: #{available(multi)}"
+
+    rejected =
+      for challenge <- challenges,
+          Challenge.payable?(challenge),
+          reason <- MultiProvider.rejection_reasons(multi, challenge) do
+        printable("#{kind(challenge)}: #{String.trim_trailing(reason, ".")}")
+      end
+
+    if rejected == [], do: message, else: "#{message}. Rejected: #{Enum.join(rejected, "; ")}"
+  end
+
+  defp available(%MultiProvider{providers: []}), do: "none"
+
+  defp available(%MultiProvider{providers: providers}) do
+    providers
+    |> Enum.flat_map(fn {mod, _cfg} ->
+      Code.ensure_loaded(mod)
+
+      if function_exported?(mod, :supported_kinds, 0),
+        do: Enum.map(mod.supported_kinds(), fn {method, intent} -> "#{method}.#{intent}" end),
+        else: [inspect(mod)]
+    end)
+    |> Enum.uniq()
+    |> Enum.join(", ")
+  end
+
+  defp kind(%Challenge{method: method, intent: intent}), do: "#{method}.#{intent}"
+
+  # U+2065 is unassigned, so no category names it; mpp-rs lists it as unsafe.
+  defp printable(text) do
+    text
+    |> truncate(@max_reason_chars, "")
+    |> String.replace(~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\x{2065}]/u, "\uFFFD")
+  end
+
+  # Counts codepoints, as one grapheme can hold any number of combining marks,
+  # and reads no further than the limit.
+  defp truncate("", _left, kept), do: kept
+  defp truncate(<<last::utf8>>, 1, kept), do: <<kept::binary, last::utf8>>
+  defp truncate(_text, 1, kept), do: kept <> "…"
+
+  defp truncate(<<char::utf8, rest::binary>>, left, kept), do: truncate(rest, left - 1, <<kept::binary, char::utf8>>)
+
+  defp truncate(<<_invalid, rest::binary>>, left, kept), do: truncate(rest, left - 1, kept <> "\uFFFD")
 
   defp supported?(%Challenge{} = challenge, multi) do
     Challenge.payable?(%{challenge | legacy_unicode_escape: false}) and

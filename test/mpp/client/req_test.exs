@@ -657,8 +657,47 @@ defmodule MPP.Client.ReqTest do
 
       req = client(plug, provider: MultiProvider.new([]))
 
-      assert {:error, %ClientReq.Error{reason: :no_supported_challenge}} =
+      assert {:error, %ClientReq.Error{reason: :no_supported_challenge} = error} =
                Req.get(req, url: "http://example.com/resource")
+
+      assert Exception.message(error) == "No method found for challenges: tempo.charge. Available: none"
+    end
+
+    test "names what a Stripe-only client can pay when only Tempo is offered" do
+      plug = fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("www-authenticate", challenge_header("tempo"))
+        |> Plug.Conn.send_resp(402, "pay")
+      end
+
+      assert {:error, %ClientReq.Error{reason: :no_supported_challenge, message: message}} =
+               plug
+               |> client(provider: {MPP.Client.Providers.Stripe, %{spt: "spt_test"}})
+               |> Req.get(url: "http://example.com/resource")
+
+      assert message == "No method found for challenges: tempo.charge. Available: stripe.charge"
+    end
+
+    # refs/mpp-rs/src/client/fetch/tests.rs `test_no_supported_challenge_names_rejection_reasons`.
+    test "names why the provider declined each offer, with server text made printable" do
+      request = Base.url_encode64(~s({"amount":"1000","currency":"usd\\r\\nX: \\u202e"}), padding: false)
+      hostile = Challenge.create([realm: "example.com", method: "tempo", intent: "charge", request: request], @secret_key)
+
+      plug = fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("www-authenticate", Headers.format_challenge(hostile))
+        |> Plug.Conn.send_resp(402, "pay")
+      end
+
+      config = %{private_key: String.duplicate("11", 32), rpc_url: "https://rpc.invalid", currencies: ["0xabc"]}
+
+      assert {:error, %ClientReq.Error{reason: :no_supported_challenge, message: message}} =
+               plug |> client(provider: {Tempo, config}) |> Req.get(url: "http://example.com/resource")
+
+      assert message ==
+               "No method found for challenges: tempo.charge. Available: tempo.charge, tempo.subscription. " <>
+                 "Rejected: tempo.charge: " <>
+                 "currency usd\uFFFD\uFFFDX: \uFFFD is not one of the client's currencies: 0xabc"
     end
 
     test "refuses to pay a challenge whose realm carries a legacy unicode escape" do

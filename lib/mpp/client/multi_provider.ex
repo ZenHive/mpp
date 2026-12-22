@@ -108,6 +108,43 @@ defmodule MPP.Client.MultiProvider do
     Enum.any?(providers, fn {mod, cfg} -> provider_supports_challenge?(mod, cfg, challenge) end)
   end
 
+  api(:rejection_reasons, "Say why each provider configured for a challenge's method and intent declines it.",
+    params: [
+      multi: [kind: :value, description: "MultiProvider struct"],
+      challenge: [kind: :value, description: "Challenge that was not selected"]
+    ],
+    returns: %{type: :list, description: "One unsanitized reason per declining provider"}
+  )
+
+  @doc """
+  Why each provider configured for `challenge`'s method and intent declines it.
+
+  A provider without `c:MPP.Client.PaymentProvider.rejection_reason/2`, or
+  whose callback returns `nil` or fails, is listed with a generic reason. The
+  text can hold server-supplied values;
+  `MPP.Client.SelectionPolicy.no_supported_challenge_message/2` makes it safe
+  to print.
+  """
+  # As mppx `rejectionReasons` (refs/mppx/src/internal/AcceptPayment.ts:267-293).
+  @spec rejection_reasons(t(), MPP.Challenge.t()) :: [String.t()]
+  def rejection_reasons(%__MODULE__{providers: providers}, challenge) do
+    for {mod, cfg} <- providers,
+        mod.supports?(challenge.method, challenge.intent, cfg),
+        not provider_supports_challenge?(mod, cfg, challenge) do
+      rejection_reason(mod, cfg, challenge) || "the configured method declined it"
+    end
+  end
+
+  defp rejection_reason(mod, cfg, challenge) do
+    if function_exported?(mod, :rejection_reason, 2), do: mod.rejection_reason(challenge, cfg)
+  rescue
+    # Describing the failure must not replace it.
+    # reach:disable-next-line bare_rescue
+    _error -> nil
+  catch
+    _kind, _value -> nil
+  end
+
   api(:pay, "Execute payment by dispatching to the first matching provider.",
     params: [
       multi: [kind: :value, description: "MultiProvider struct"],

@@ -227,6 +227,11 @@ defmodule MPP.Client.Req do
   encoded to iodata and are paid; a `:form_multipart` body is a stream as soon
   as one of its parts is.
 
+  When no offered challenge is payable, the result is
+  `{:error, %MPP.Client.Req.Error{reason: :no_supported_challenge}}`, whose
+  message names each offer and why a configured provider declined it
+  (`MPP.Client.SelectionPolicy.no_supported_challenge_message/2`).
+
   The request URL is passed to the provider as `:request_url` (see
   `MPP.Client.MultiProvider.pay/3`), so a zero-amount Tempo proof is signed
   only for a realm the requested server owns
@@ -638,6 +643,9 @@ defmodule MPP.Client.Req do
       {:error, %PaymentLimitExceededError{} = refused} ->
         Req.Request.halt(request, refused)
 
+      {:error, %Error{} = error} ->
+        Req.Request.halt(request, error)
+
       {:error, reason} ->
         Req.Request.halt(request, %Error{reason: reason, message: error_message(reason)})
     end
@@ -800,11 +808,15 @@ defmodule MPP.Client.Req do
     case SelectionPolicy.select(challenges, provider, selection) do
       {:ok, challenge} -> {:ok, challenge}
       {:error, :no_supported_challenge} when retries > 0 -> {:passthrough, response}
+      {:error, :no_supported_challenge} -> {:error, no_supported_challenge(challenges, provider)}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp error_message(:no_supported_challenge), do: "no configured provider supports the offered payment challenges"
+  defp no_supported_challenge(challenges, provider) do
+    message = SelectionPolicy.no_supported_challenge_message(challenges, provider)
+    %Error{reason: :no_supported_challenge, message: message}
+  end
 
   defp error_message(:legacy_unicode_escape),
     do: "refusing to pay: the server escaped a bound challenge parameter as \\uXXXX; upgrade the server"

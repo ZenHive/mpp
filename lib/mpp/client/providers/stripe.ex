@@ -37,6 +37,18 @@ defmodule MPP.Client.Providers.Stripe do
   def supports?("stripe", "charge", _config), do: true
   def supports?(_method, _intent, _config), do: false
 
+  @doc "The method and intent pairs this provider pays."
+  @impl PaymentProvider
+  @spec supported_kinds() :: [{String.t(), String.t()}]
+  def supported_kinds, do: [{"stripe", "charge"}]
+
+  @doc "Says that a challenge is not a Stripe charge; nil for one that is."
+  @impl PaymentProvider
+  @spec rejection_reason(Challenge.t(), map()) :: String.t() | nil
+  def rejection_reason(%Challenge{method: method, intent: intent}, config) do
+    if !supports?(method, intent, config), do: "the Stripe provider does not pay #{method}.#{intent}"
+  end
+
   @doc "Returns a credential for a Stripe charge challenge using a held or newly created SPT."
   @impl PaymentProvider
   @spec pay(Challenge.t(), map()) :: {:ok, Credential.t()} | {:error, term()}

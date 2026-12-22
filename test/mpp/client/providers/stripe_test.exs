@@ -19,6 +19,15 @@ defmodule MPP.Client.Providers.StripeTest do
     end
   end
 
+  describe "rejection_reason/2" do
+    test "names a challenge that is not a Stripe charge" do
+      assert Stripe.rejection_reason(challenge(), provider_config()) == nil
+
+      assert Stripe.rejection_reason(%{challenge() | method: "tempo"}, provider_config()) ==
+               "the Stripe provider does not pay tempo.charge"
+    end
+  end
+
   describe "pay/2" do
     test "refuses cross-mode secret and restricted keys before requesting an SPT" do
       Req.Test.stub(__MODULE__, fn _conn -> flunk("unexpected SPT request") end)

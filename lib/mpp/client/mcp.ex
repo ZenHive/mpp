@@ -26,6 +26,11 @@ defmodule MPP.Client.MCP do
   `http:` or `ws:` endpoint outside loopback is `{:error, {:https_required, origin}}`
   before a challenge is selected, so no credential is created or sent.
 
+  When no offered challenge is payable, the result is
+  `{:error, {:no_supported_challenge, message}}`, where `message` names each
+  offer and why a configured provider declined it
+  (`MPP.Client.SelectionPolicy.no_supported_challenge_message/2`).
+
   Approval runs **after** challenge selection and **before** each payment —
   matching `refs/mppx/src/mcp/client/McpClient.ts`. A declined approval neither
   pays nor retries.
@@ -231,7 +236,7 @@ defmodule MPP.Client.MCP do
     with :ok <- check_https(client),
          :ok <- check_broadcast_credential(request, response, payments_made),
          {:ok, challenges} <- MCPTransport.get_challenges(response),
-         {:ok, challenge} <- Transport.select_challenge(challenges, provider, selection: client.selection),
+         {:ok, challenge} <- select_challenge(challenges, provider, client.selection),
          {:ok, _requirement} <- Spend.check(client.spend, challenge),
          :ok <- Transport.approve(challenge, hook),
          {:ok, credential} <- Spend.pay(client.spend, client.provider, challenge, %{request_url: nil}) do
@@ -241,6 +246,12 @@ defmodule MPP.Client.MCP do
         {:ok, next} -> handle_response(client, paid, next, send_fun, hook, payments_made + 1)
         {:failed, cause} -> {:error, PaymentOutcomeUnknownError.new(provider, credential, cause: cause)}
       end
+    end
+  end
+
+  defp select_challenge(challenges, provider, selection) do
+    with {:error, :no_supported_challenge = reason} <- SelectionPolicy.select(challenges, provider, selection) do
+      {:error, {reason, SelectionPolicy.no_supported_challenge_message(challenges, provider)}}
     end
   end
 

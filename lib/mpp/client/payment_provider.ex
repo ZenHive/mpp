@@ -115,7 +115,29 @@ defmodule MPP.Client.PaymentProvider do
   """
   @callback supports_credential?(credential :: MPP.Credential.t(), config :: map()) :: boolean()
 
-  @optional_callbacks supports_challenge?: 2, supports_credential?: 2, transaction_hash: 2
+  @doc """
+  Optional: why this provider declines `challenge`, such as a currency outside
+  its allowlist, or `nil` when it pays the challenge or gives no reason.
+
+  When no offered challenge is payable, the client's error lists these reasons
+  (`MPP.Client.SelectionPolicy.no_supported_challenge_message/2`, which also
+  makes server-supplied text safe to print). Never put a secret from `config`
+  in the reason.
+  """
+  @callback rejection_reason(challenge :: Challenge.t(), config :: map()) :: String.t() | nil
+
+  @doc """
+  Optional: the `{method, intent}` pairs this provider pays, for the
+  `Available:` part of the client's error when no offered challenge is payable.
+  A provider without it is listed there by its module name.
+  """
+  @callback supported_kinds() :: [{method :: String.t(), intent :: String.t()}]
+
+  @optional_callbacks supports_challenge?: 2,
+                      supports_credential?: 2,
+                      transaction_hash: 2,
+                      rejection_reason: 2,
+                      supported_kinds: 0
 
   api(:supports?, "Check if a provider module supports the given method and intent.",
     params: [

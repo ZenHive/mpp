@@ -204,11 +204,16 @@ defmodule MPP.Client.Providers.Tempo do
   def supports?("tempo", "subscription", _config), do: true
   def supports?(_method, _intent, _config), do: false
 
+  @doc "The method and intent pairs this provider pays."
+  @impl PaymentProvider
+  @spec supported_kinds() :: [{String.t(), String.t()}]
+  def supported_kinds, do: [{"tempo", "charge"}, {"tempo", "subscription"}]
+
   @doc "Checks charge terms and provider policy during offer selection, without RPC or signing."
   @impl PaymentProvider
   @spec supports_challenge?(Challenge.t(), map()) :: boolean()
   def supports_challenge?(%Challenge{method: "tempo", intent: "charge"} = challenge, config) do
-    charge_supported?(challenge, config, :payment)
+    check_charge(challenge, config, :payment) == :ok
   end
 
   def supports_challenge?(%Challenge{method: "tempo", intent: "subscription"}, _config), do: true
@@ -218,28 +223,106 @@ defmodule MPP.Client.Providers.Tempo do
   @impl PaymentProvider
   @spec supports_credential?(Credential.t(), map()) :: boolean()
   def supports_credential?(%Credential{challenge: %Challenge{method: "tempo", intent: "charge"} = challenge}, config) do
-    charge_supported?(challenge, config, :reconciliation)
+    check_charge(challenge, config, :reconciliation) == :ok
   end
 
   def supports_credential?(%Credential{challenge: challenge}, config), do: supports_challenge?(challenge, config)
 
-  defp charge_supported?(%Challenge{id: id, realm: realm} = challenge, config, purpose)
+  @doc "Says why offer selection skips a challenge, or nil when this provider pays it."
+  @impl PaymentProvider
+  @spec rejection_reason(Challenge.t(), map()) :: String.t() | nil
+  def rejection_reason(%Challenge{method: "tempo", intent: "charge"} = challenge, config) do
+    case check_charge(challenge, config, :payment) do
+      :ok -> nil
+      {:error, reason} -> describe_rejection(reason, challenge, config)
+    end
+  end
+
+  def rejection_reason(%Challenge{method: method, intent: intent}, config) do
+    if !supports?(method, intent, config), do: "the Tempo provider does not pay #{method}.#{intent}"
+  end
+
+  # Currency and cap wording follows mpp-rs `policy_rejection`
+  # (refs/mpp-rs/src/client/tempo/provider.rs:865-903).
+  defp describe_rejection({:currency_not_allowed, currency}, _challenge, config) do
+    allowed = if config.currencies == [], do: "none", else: Enum.join(config.currencies, ", ")
+    "currency #{currency} is not one of the client's currencies: #{allowed}"
+  end
+
+  defp describe_rejection(:amount_exceeds_max_atomic_amount, challenge, config),
+    do: "amount #{charge_amount(challenge)} exceeds the client's max atomic amount #{config.max_atomic_amount}"
+
+  defp describe_rejection(:amount_exceeds_max_amount, challenge, config) do
+    "amount #{charge_amount(challenge)} (base units) exceeds the client's max amount " <>
+      "#{config.max_amount} (#{config.decimals} decimals)"
+  end
+
+  defp describe_rejection({:chain_id_mismatch, expected, advertised}, _challenge, _config),
+    do: "chain ID mismatch: expected #{expected}, got #{advertised}"
+
+  defp describe_rejection({:unexpected_primary_recipient, recipient}, _challenge, _config),
+    do: "unexpected primary recipient: #{inspect(recipient)}"
+
+  defp describe_rejection({:unexpected_split_recipient, recipient}, _challenge, _config),
+    do: "unexpected split recipient: #{inspect(recipient)}"
+
+  defp describe_rejection({problem, key}, _challenge, _config) when problem in [:missing_config, :invalid_config],
+    do: "the Tempo provider has no valid #{inspect(key)} configured"
+
+  defp describe_rejection(reason, challenge, _config) when reason in [:invalid_chain_id, :chain_id_required] do
+    {:ok, charge} = Shared.decode_charge_request(challenge)
+
+    case {charge.method_details["chainId"], reason} do
+      {nil, :invalid_chain_id} -> "the challenge names no chain and the client pins none"
+      {nil, :chain_id_required} -> "the challenge names no chain, which a spending limit requires"
+      {chain_id, _reason} -> "the challenge's chain ID #{inspect(chain_id)} is invalid"
+    end
+  end
+
+  defp describe_rejection(reason, _challenge, _config) do
+    case reason do
+      :unsupported_splits ->
+        "this client does not pay split transfers"
+
+      :unsupported_pull_mode ->
+        "the server does not accept a pull payment, the only mode this client sends"
+
+      :unsupported_machine_token_chain ->
+        "machine-token payment is not available for this chain and currency"
+
+      :payment_expired ->
+        "the challenge has expired"
+
+      expiring when expiring in [:sponsored_challenge_expiring, :sponsored_validity_too_short] ->
+        "too little validity is left for a sponsored payment"
+
+      _malformed ->
+        "the challenge's charge terms are invalid"
+    end
+  end
+
+  defp charge_amount(challenge) do
+    {:ok, charge} = Shared.decode_charge_request(challenge)
+    charge.amount
+  end
+
+  defp check_charge(%Challenge{id: id, realm: realm} = challenge, config, purpose)
        when is_binary(id) and is_binary(realm) and is_map(config) do
     with {:ok, charge} <- Shared.decode_charge_request(challenge),
          {:ok, provider} <- parse_config(config),
          {:ok, payment} <- prepare_charge(challenge, charge, provider, config) do
-      purpose == :reconciliation or payable_now?(challenge, payment, provider)
-    else
-      {:error, _reason} -> false
+      if purpose == :reconciliation, do: :ok, else: ensure_payable_now(challenge, payment, provider)
     end
   end
 
-  defp charge_supported?(_challenge, _config, _purpose), do: false
+  defp check_charge(_challenge, _config, _purpose), do: {:error, :invalid_challenge}
 
-  defp payable_now?(challenge, payment, provider) do
-    Shared.validate_expiration(challenge.expires) == :ok and
-      (payment.amount == 0 or payment.details["feePayer"] != true or
-         ensure_sponsorable(challenge, valid_before(challenge, provider.transaction_options[:valid_before])) == :ok)
+  defp ensure_payable_now(challenge, payment, provider) do
+    with :ok <- Shared.validate_expiration(challenge.expires) do
+      if payment.amount == 0 or payment.details["feePayer"] != true,
+        do: :ok,
+        else: ensure_sponsorable(challenge, valid_before(challenge, provider.transaction_options[:valid_before]))
+    end
   end
 
   @doc "Pays a Tempo charge or authorizes a Tempo subscription challenge."

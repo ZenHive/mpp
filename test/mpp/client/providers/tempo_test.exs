@@ -101,6 +101,73 @@ defmodule MPP.Client.Providers.TempoTest do
     end
   end
 
+  describe "rejection_reason/2" do
+    test "is nil for an offer the provider pays and never contacts the RPC" do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("describing a rejection contacted the RPC") end)
+
+      assert Tempo.rejection_reason(challenge(), provider_config()) == nil
+      assert Tempo.rejection_reason(subscription_challenge(), wallet_provider_config()) == nil
+    end
+
+    test "names the mismatch for each declined offer" do
+      base = provider_config()
+      pinned = Map.put(base, :currencies, [@token])
+      split = %{"recipient" => @split_recipient, "amount" => "1"}
+
+      for {offer, config, reason} <- [
+            {%{challenge() | method: "stripe"}, base, "the Tempo provider does not pay stripe.charge"},
+            {%{challenge() | intent: "session"}, base, "the Tempo provider does not pay tempo.session"},
+            {challenge(method_details: %{"chainId" => 1}), base, "chain ID mismatch: expected 42431, got 1"},
+            {challenge(method_details: %{}), Map.delete(base, :expected_chain_id),
+             "the challenge names no chain and the client pins none"},
+            {challenge(method_details: %{}), Map.put(base, :spend_checked, true),
+             "the challenge names no chain, which a spending limit requires"},
+            {challenge(currency: @recipient), pinned,
+             "currency #{@recipient} is not one of the client's currencies: #{@token}"},
+            {challenge(), %{pinned | currencies: []}, "currency #{@token} is not one of the client's currencies: none"},
+            {challenge(), Map.put(pinned, :max_atomic_amount, 1249),
+             "amount 1250 exceeds the client's max atomic amount 1249"},
+            {challenge(), Map.merge(pinned, %{max_amount: "0.001249", decimals: 6}),
+             "amount 1250 (base units) exceeds the client's max amount 0.001249 (6 decimals)"},
+            {challenge(method_details: %{"splits" => [split]}), base, "this client does not pay split transfers"},
+            {challenge(method_details: %{"supportedModes" => ["push"]}), base,
+             "the server does not accept a pull payment, the only mode this client sends"},
+            {challenge(recipient: @split_recipient), allowlist_config([@recipient]),
+             "unexpected primary recipient: #{inspect(@split_recipient)}"},
+            {challenge(method_details: %{"splits" => [split]}), allowlist_config([@recipient]),
+             "unexpected split recipient: #{inspect(@split_recipient)}"},
+            {challenge(method_details: %{"chainId" => 100, "machineTokenEnabled" => true}),
+             %{base | expected_chain_id: 100}, "machine-token payment is not available for this chain and currency"},
+            {challenge(expires: Expires.seconds(-1)), base, "the challenge has expired"},
+            {challenge(expires: Expires.seconds(1), method_details: %{"chainId" => @chain_id, "feePayer" => true}), base,
+             "too little validity is left for a sponsored payment"},
+            {%{challenge() | request: "bad-request"}, base, "the challenge's charge terms are invalid"}
+          ] do
+        refute Tempo.supports_challenge?(offer, config)
+        assert Tempo.rejection_reason(offer, config) == reason
+      end
+    end
+
+    test "names an invalid chain ID instead of blaming the client's configuration" do
+      base = provider_config()
+
+      for config <- [base, Map.delete(base, :expected_chain_id), Map.put(base, :spend_checked, true)],
+          chain_id <- ["42431", -1] do
+        offer = challenge(method_details: %{"chainId" => chain_id})
+
+        refute Tempo.supports_challenge?(offer, config)
+
+        assert Tempo.rejection_reason(offer, config) ==
+                 "the challenge's chain ID #{inspect(chain_id)} is invalid"
+      end
+    end
+
+    test "names a configuration problem without the configured value" do
+      reason = Tempo.rejection_reason(challenge(), %{provider_config() | private_key: "not-a-key"})
+      assert reason == "the Tempo provider has no valid :private_key configured"
+    end
+  end
+
   describe "pay/2" do
     test "signs a transfer with the reference-compatible attribution memo" do
       challenge = challenge()
