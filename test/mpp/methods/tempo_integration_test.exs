@@ -981,6 +981,39 @@ defmodule MPP.Methods.TempoIntegrationTest do
       end
     end
 
+    test "an included transaction whose resend fails simulation is a replay, and pays by its hash", %{
+      recipient: recipient_address,
+      rpc_url: rpc_url
+    } do
+      sender = FaucetWallet.tempo!(rpc_url)
+      start_supervised!(TempoMemoryStore)
+
+      # More than half the balance: once included, the payer cannot cover it again.
+      amount = div(fee_token_balance!(sender.address_hex, rpc_url) * 3, 4)
+      config = tempo_config(recipient_address, rpc_url, %{"store" => TempoMemoryStore}, amount)
+      challenge = request_challenge!(config)
+      {:ok, signed_tx} = build_bound_signed_tx(sender, recipient_address, amount, rpc_url, challenge)
+      payload = %{"type" => "transaction", "signature" => signed_tx}
+      key = "mpp:charge:" <> TempoTestHelpers.keccak256_hex(signed_tx)
+
+      tx_hash = broadcast_raw_transaction_sync!(signed_tx, rpc_url)
+      assert {:ok, {:revert, _detail}} = Onchain.Tempo.RPC.simulate(signed_tx, rpc_url)
+
+      # The store holds no mark for the hash; without a store there is none either.
+      for config <- [tempo_config(recipient_address, rpc_url, %{"store" => false}, amount), config] do
+        body = submit_credential!(config, challenge, payload)
+        assert body["type"] =~ "invalid-challenge"
+        assert body["detail"] =~ "already used"
+        refute Map.has_key?(body, "fundingUrl")
+        assert :not_found = TempoMemoryStore.get(key)
+      end
+
+      hash_payload = %{"type" => "hash", "hash" => tx_hash}
+      conn = submit_credential_conn(config, challenge, hash_payload)
+      assert conn.status == nil, "Expected the bound transfer to pay by hash, got #{inspect(conn.resp_body)}"
+      assert %Receipt{reference: ^tx_hash} = conn.assigns[:mpp_receipt]
+    end
+
     test "same signed transaction under two encodings yields one receipt", %{
       recipient: recipient_address,
       rpc_url: rpc_url

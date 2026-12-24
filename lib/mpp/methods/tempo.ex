@@ -1420,12 +1420,13 @@ defmodule MPP.Methods.Tempo do
 
   defp verify_transaction_after_budget(tx, payment, charge, config, store, wait?, budget) do
     case prepare_sponsored_transaction(tx, payment, config, store) do
-      {:ok, tx, rpc_url, reserved_hash, token} ->
+      {:ok, tx, rpc_url, inclusion, reserved_hash, token} ->
         broadcast_reserved_transaction(tx, rpc_url, config, charge, wait?, %{
           store: store,
           budget: budget,
           hash: reserved_hash,
           token: token,
+          inclusion: inclusion,
           funding_currency: transaction_funding_currency(tx, payment, charge, config)
         })
 
@@ -1437,9 +1438,9 @@ defmodule MPP.Methods.Tempo do
 
   # A MACH-route payment the simulation rejected before broadcast: when the
   # payer holds too little MACH on Tempo mainnet, say so and link the MACH
-  # onramp (mppx Charge.ts `explainMachineTokenFailure`). The canonical hash is
-  # reserved before the simulation runs, so a resent settled transaction has
-  # already been answered as used and never reaches this.
+  # onramp (mppx Charge.ts `explainMachineTokenFailure`). A resent settled
+  # transaction has already been answered as used, by its reserved hash or by
+  # its receipt (`explain_rejected_simulation/5`).
   defp explain_machine_token_failure(
          %Errors{detail: @simulation_rejected_detail} = error,
          tx,
@@ -1474,8 +1475,8 @@ defmodule MPP.Methods.Tempo do
 
   defp finish_reserved_transaction(tx, payment, config, store, hash, token) do
     case complete_reserved_transaction(tx, payment, config, store, hash) do
-      {:ok, tx, rpc_url} ->
-        {:ok, tx, rpc_url, hash, token}
+      {:ok, tx, rpc_url, inclusion} ->
+        {:ok, tx, rpc_url, inclusion, hash, token}
 
       {:error, _reason} = error ->
         safe_dedup_release(store, hash, token)
@@ -1488,18 +1489,18 @@ defmodule MPP.Methods.Tempo do
          :ok <- check_sponsored_validity(tx, config),
          {:ok, rpc_url} <- Shared.require_config(config, "rpc_url", "Tempo") do
       case recorded_hosted_fill(store, hash, config) do
-        {:ok, filled} -> {:ok, filled, rpc_url}
-        :none -> sponsor_and_simulate(tx, rpc_url, config)
+        {:ok, filled} -> {:ok, filled, rpc_url, :unchecked}
+        :none -> sponsor_and_simulate(tx, rpc_url, config, store)
         {:error, _reason} = error -> error
       end
     end
   end
 
-  defp sponsor_and_simulate(tx, rpc_url, config) do
+  defp sponsor_and_simulate(tx, rpc_url, config, store) do
     with {:ok, tx} <- maybe_cosign_fee_payer(tx, rpc_url, config),
          {:ok, tx, _hash} <- canonicalize_transaction(tx),
-         :ok <- simulate_cosigned_tx(tx, rpc_url, config) do
-      {:ok, tx, rpc_url}
+         {:ok, inclusion} <- simulate_cosigned_tx(tx, rpc_url, config, store) do
+      {:ok, tx, rpc_url, inclusion}
     end
   end
 
@@ -1666,11 +1667,12 @@ defmodule MPP.Methods.Tempo do
          budget: budget,
          hash: reserved_hash,
          token: token,
+         inclusion: inclusion,
          funding_currency: funding_currency
        }) do
     with :ok <- begin_budget_broadcast(budget),
          :ok <- check_send_boundary(tx, config),
-         {:ok, inclusion} <- check_inclusion(tx, rpc_url, config, store),
+         {:ok, inclusion} <- check_inclusion(inclusion, tx, rpc_url, config, store),
          :ok <- record_hosted_fill(store, reserved_hash, tx, config),
          pending = %{budget: budget, store: store},
          {:ok, tx_hash, payer} <- settle_or_send(inclusion, tx, rpc_url, config, charge, wait?, pending),
@@ -1692,7 +1694,7 @@ defmodule MPP.Methods.Tempo do
         {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
 
       # Nothing was sent: release what this attempt holds.
-      {:error, {:pre_broadcast, reason}} ->
+      {:error, {stage, reason}} when stage in [:pre_broadcast, :lookup_failed] ->
         safe_budget_release(budget)
         safe_dedup_release(store, reserved_hash, token)
         {:error, reason}
@@ -1725,8 +1727,11 @@ defmodule MPP.Methods.Tempo do
   # record is read before the lookup, so one written by this attempt never
   # counts as an earlier broadcast.
   # A record that cannot be read leaves open whose broadcast it was, so it
-  # never yields the replay verdict.
-  defp check_inclusion(tx, rpc_url, config, store) do
+  # never yields the replay verdict. A receipt found when the simulation was
+  # rejected is not looked up again.
+  defp check_inclusion({:included, _receipt} = found, _tx, _rpc_url, _config, _store), do: {:ok, found}
+
+  defp check_inclusion(:unchecked, tx, rpc_url, config, store) do
     hash = transaction_hash(tx)
     state = broadcast_state(store, hash, config)
 
@@ -1745,8 +1750,11 @@ defmodule MPP.Methods.Tempo do
       {:error, :own} ->
         {:ok, {:pending, :own}}
 
-      {_failed_or_unread, _state} ->
+      {{:ok, _receipt}, :fault} ->
         {:error, {:pre_broadcast, Errors.new(:internal_payment_error, @internal_payment_error_detail)}}
+
+      {:error, _none_or_fault} ->
+        {:error, {:lookup_failed, Errors.new(:internal_payment_error, @internal_payment_error_detail)}}
     end
   end
 
@@ -2363,13 +2371,40 @@ defmodule MPP.Methods.Tempo do
   #                           closed like the simulation (mpp-rs #475)
   #   * {:error, reason}    → operational RPC failure; fail closed — never
   #                           broadcast a transaction we could not validate
-  defp simulate_cosigned_tx(tx, rpc_url, config) do
+  #
+  # Success carries the inclusion state for `check_inclusion/5`.
+  defp simulate_cosigned_tx(tx, rpc_url, config, store) do
     if fee_payer_enabled?(config) do
-      tx |> SponsoredSimulation.simulate_sponsored(rpc_url, rpc_options(config)[:req_options]) |> simulation_result()
+      with :ok <-
+             tx
+             |> SponsoredSimulation.simulate_sponsored(rpc_url, rpc_options(config)[:req_options])
+             |> simulation_result() do
+        {:ok, :unchecked}
+      end
     else
-      simulate_unsponsored_tx(tx.raw, rpc_url, config)
+      case simulate_unsponsored_tx(tx.raw, rpc_url, config) do
+        :ok -> {:ok, :unchecked}
+        {:error, error} -> explain_rejected_simulation(error, tx, rpc_url, config, store)
+      end
     end
   end
+
+  # A settled transaction that is sent again fails simulation too, so the
+  # rejection of an unsponsored one is checked against the chain and answered as
+  # the replay it is (mppx Charge.ts:627-644; mpp-rs simulate.rs:484-513). As
+  # there, a failed lookup counts as not included and nothing is recorded, so
+  # the transfer can still pay by its hash. This server's own recorded broadcast
+  # settles by the receipt found here (draft-tempo-charge-00 "Transaction
+  # Verification").
+  defp explain_rejected_simulation(%Errors{detail: @simulation_rejected_detail} = error, tx, rpc_url, config, store) do
+    case check_inclusion(:unchecked, tx, rpc_url, config, store) do
+      {:ok, {:included, _receipt}} = included -> included
+      {:error, {:pre_broadcast, reason}} -> {:error, reason}
+      _not_included -> {:error, error}
+    end
+  end
+
+  defp explain_rejected_simulation(error, _tx, _rpc_url, _config, _store), do: {:error, error}
 
   defp simulate_unsponsored_tx(raw_hex, rpc_url, config) do
     case RPC.simulate(raw_hex, rpc_url, rpc_options(config)) do

@@ -2854,6 +2854,108 @@ defmodule MPP.Methods.TempoTest do
       assert :not_found = TempoMemoryStore.get(expected_key)
     end
 
+    test "a rejected simulation of an included transaction is a replay, and its hash still pays once", %{charge: charge} do
+      charge = bind_challenge(charge)
+
+      for {simulation, gas} <- [{:revert, 21_000}, {:eth_call_revert, 22_000}] do
+        {payload, key} = bound_transaction_payload(gas_limit: gas)
+        hash = keccak256_hex(payload["signature"])
+        stub_rejected_simulation_with_receipt(simulation, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+        assert {:error, %Errors{detail: "Transaction hash already used", funding_url: nil} = error} =
+                 TempoTestHelpers.verify_nonced(payload, charge)
+
+        assert error.type =~ "invalid-challenge"
+        assert_received {:rpc, "eth_getTransactionReceipt", [^hash]}
+        refute_received {:rpc, "eth_sendRawTransactionSync", _params}
+        assert :not_found = TempoMemoryStore.get(key)
+
+        # The rejection accepted no payment, so the transfer still pays by its hash, once.
+        hash_payload = %{"type" => "hash", "hash" => hash}
+        assert {:ok, %Receipt{reference: ^hash}} = TempoTestHelpers.verify_nonced(hash_payload, charge)
+
+        assert {:error, %Errors{detail: "Transaction hash already used"} = error} =
+                 TempoTestHelpers.verify_nonced(hash_payload, charge)
+
+        assert error.type =~ "invalid-challenge"
+      end
+    end
+
+    test "a rejected simulation looks up the canonical hash of an alternate encoding", %{charge: charge} do
+      charge = bind_challenge(charge)
+      {%{"signature" => canonical_tx}, _key} = bound_transaction_payload()
+      canonical_hash = keccak256_hex(canonical_tx)
+
+      for alternate_tx <- [with_alternate_signature_encoding(canonical_tx), to_raw_recovery_id(canonical_tx)] do
+        refute keccak256_hex(alternate_tx) == canonical_hash
+        stub_rejected_simulation_with_receipt(:revert, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+        assert {:error, %Errors{} = error} =
+                 TempoTestHelpers.verify_nonced(%{"type" => "transaction", "signature" => alternate_tx}, charge)
+
+        assert error.type =~ "invalid-challenge"
+        assert_received {:rpc, "eth_getTransactionReceipt", [^canonical_hash]}
+        refute_received {:rpc, "eth_getTransactionReceipt", _params}
+      end
+    end
+
+    test "a rejected simulation of an included transaction is a replay without a store", %{charge: charge} do
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "store"], false)
+      {payload, _key} = bound_transaction_payload()
+      stub_rejected_simulation_with_receipt(:revert, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+      assert {:error, %Errors{detail: "Transaction hash already used"} = error} =
+               TempoTestHelpers.verify_nonced(payload, charge)
+
+      assert error.type =~ "invalid-challenge"
+    end
+
+    test "a rejected simulation without a visible receipt keeps its answer and frees the hash", %{charge: charge} do
+      charge = bind_challenge(charge)
+      {payload, key} = bound_transaction_payload()
+
+      for lookup <- [&Req.Test.json(&1, receipt_body(nil)), &Req.Test.transport_error(&1, :timeout)] do
+        stub_rejected_simulation_with_receipt(:revert, lookup)
+
+        assert {:error, %Errors{detail: "Pre-broadcast simulation rejected the transaction"} = error} =
+                 TempoTestHelpers.verify_nonced(payload, charge)
+
+        assert error.type =~ "verification-failed"
+        assert_received {:rpc, "eth_getTransactionReceipt", _params}
+        assert :not_found = TempoMemoryStore.get(key)
+      end
+    end
+
+    test "a rejected simulation of this server's own included broadcast settles by its receipt", %{charge: charge} do
+      charge = bind_challenge(charge)
+      {payload, key} = bound_transaction_payload()
+      hash = keccak256_hex(payload["signature"])
+      record = "mpp:charge:broadcast:" <> hash
+      :ok = TempoMemoryStore.put(record, @challenge_id)
+      stub_rejected_simulation_with_receipt(:revert, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+      assert {:ok, %Receipt{reference: ^hash}} = TempoTestHelpers.verify_nonced(payload, charge)
+
+      # One lookup decides: a second one that missed would send a rejected transaction.
+      assert_received {:rpc, "eth_getTransactionReceipt", [^hash]}
+      refute_received {:rpc, "eth_getTransactionReceipt", _params}
+      refute_received {:rpc, "eth_sendRawTransactionSync", _params}
+      assert {:ok, _holder} = TempoMemoryStore.get(key)
+      assert :not_found = TempoMemoryStore.get(record)
+    end
+
+    test "a rejected simulation of an included transaction with an unreadable record is a store fault", %{charge: charge} do
+      charge = charge |> bind_challenge() |> put_in([Access.key(:method_details), "store"], BroadcastRecordFaultStore)
+      {payload, key} = bound_transaction_payload()
+      stub_rejected_simulation_with_receipt(:revert, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+      Process.put(:broadcast_read_fault, true)
+
+      assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert error.type =~ "internal-payment-error"
+      assert :not_found = TempoMemoryStore.get(key)
+    end
+
     test "a transaction another party submitted counts only with this challenge's memo", %{charge: charge} do
       charge = bind_challenge(charge)
       bound = attribution_memo(@realm, @challenge_id)
@@ -5124,6 +5226,16 @@ defmodule MPP.Methods.TempoTest do
       refute_received {:rpc_call, "eth_sendRawTransactionSync", _params}
     end
 
+    test "an included transaction is a replay without a balance read or a link", %{charge: charge} do
+      {payload, _payer} = mach_payment(4217)
+      stub_rejected_simulation_with_receipt(:revert, &Req.Test.json(&1, receipt_body(bound_receipt())))
+
+      assert {:error, %Errors{funding_url: nil} = error} = TempoTestHelpers.verify_nonced(payload, charge)
+      assert error.type =~ "invalid-challenge"
+      assert error.detail == "Transaction hash already used"
+      refute_received {:rpc, "eth_call", _params}
+    end
+
     test "keeps the plain rejection when the payer holds enough MACH", %{charge: charge} do
       {payload, _payer} = mach_payment(4217)
       stub_rejected_simulation(1_000_000)
@@ -5171,6 +5283,9 @@ defmodule MPP.Methods.TempoTest do
       case Jason.decode!(body) do
         %{"method" => "eth_simulateV1"} ->
           Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => [%{"calls" => [%{"status" => "0x0"}]}], "id" => 1})
+
+        %{"method" => "eth_getTransactionReceipt"} ->
+          Req.Test.json(conn, receipt_body(nil))
 
         %{"method" => method} ->
           flunk("unexpected RPC call #{method}")
@@ -5244,6 +5359,39 @@ defmodule MPP.Methods.TempoTest do
     success_receipt(
       logs: [transfer_with_memo_log(from: test_sender_address(), memo: attribution_memo(@realm, @challenge_id))]
     )
+  end
+
+  defp receipt_body(receipt), do: %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1}
+
+  # The simulation reverts, through eth_simulateV1 or through the eth_call used
+  # when the node lacks it, and `lookup.(conn)` answers the receipt lookup.
+  defp stub_rejected_simulation_with_receipt(simulation, lookup) do
+    test_pid = self()
+
+    Req.Test.stub(Tempo, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      %{"method" => method, "params" => params} = Jason.decode!(body)
+      send(test_pid, {:rpc, method, params})
+
+      case {method, simulation} do
+        {"eth_getTransactionReceipt", _simulation} ->
+          lookup.(conn)
+
+        {"eth_getTransactionByHash", _simulation} ->
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => %{"from" => test_sender_address()}, "id" => 1})
+
+        {"eth_simulateV1", :revert} ->
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => [%{"calls" => [%{"status" => "0x0"}]}], "id" => 1})
+
+        {"eth_simulateV1", :eth_call_revert} ->
+          error = %{"code" => -32_601, "message" => "method not found"}
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "error" => error, "id" => 1})
+
+        {"eth_call", _simulation} ->
+          error = %{"code" => 3, "message" => "execution reverted"}
+          Req.Test.json(conn, %{"jsonrpc" => "2.0", "error" => error, "id" => 1})
+      end
+    end)
   end
 
   # Simulation passes, the send answers with `send.(conn, method)`, and each
