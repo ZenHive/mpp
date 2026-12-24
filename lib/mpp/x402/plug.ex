@@ -60,6 +60,7 @@ defmodule MPP.X402.Plug do
   alias MPP.BodyReader
   alias MPP.Errors
   alias MPP.Methods.Shared
+  alias MPP.Tempo.ConCacheStore
   alias MPP.X402
   alias MPP.X402.Facilitator
   alias MPP.X402.Headers
@@ -70,6 +71,8 @@ defmodule MPP.X402.Plug do
 
   require Logger
 
+  @support_timeout 5_000
+  @support_ttl 60_000
   @route_scope_keys ["digest", "opaque", "_mppx_scope"]
   @mppx_binding_schema %{
     "additionalProperties" => false,
@@ -163,10 +166,115 @@ defmodule MPP.X402.Plug do
 
   def put_challenge(%Conn{} = conn, %__MODULE__{} = x402) do
     with {:ok, binding, conn} <- request_binding(conn, x402),
-         {:ok, header} <- Headers.encode_payment_required(payment_required_envelope(conn, x402, binding)) do
+         [_ | _] = accepts <- supported_accepts(x402),
+         envelope = payment_required_envelope(conn, %{x402 | accepts: accepts}, binding),
+         {:ok, header} <- Headers.encode_payment_required(envelope) do
       Conn.put_resp_header(conn, "payment-required", header)
     else
+      [] -> Conn.delete_resp_header(conn, "payment-required")
       {:error, _reason} -> Conn.delete_resp_header(conn, "payment-required")
+    end
+  end
+
+  # Share one snapshot across routes without retaining credentials in cache keys.
+  defp supported_accepts(%{facilitator: %{supported: fetch}, accepts: accepts}) when is_function(fetch, 0) do
+    config = :erlang.term_to_binary(support_identity(fetch), [:deterministic])
+    key = "x402:supported:" <> Base.encode16(:crypto.hash(:sha256, config))
+    now = System.monotonic_time(:millisecond)
+
+    case ConCacheStore.get(key) do
+      {:ok, {expires, networks}} when expires > now ->
+        filter_accepts(accepts, networks)
+
+      _ ->
+        # Recheck under the lock so simultaneous offers share the same request.
+        {:ok, offered} =
+          ConCacheStore.update(
+            key,
+            fn
+              {expires, networks} when expires > now ->
+                {:noop, filter_accepts(accepts, networks)}
+
+              _ ->
+                networks = check_support(fetch, now + @support_timeout)
+                offered = filter_accepts(accepts, networks)
+
+                if offered == [] do
+                  Logger.warning(fn ->
+                    missing = Enum.map_join(accepts, ", ", & &1["network"])
+                    "MPP x402 withholding PAYMENT-REQUIRED: facilitator omitted exact v2 on #{missing}"
+                  end)
+                end
+
+                {:put, {System.monotonic_time(:millisecond) + @support_ttl, networks}, offered}
+            end,
+            []
+          )
+
+        offered
+    end
+  catch
+    :exit, {:timeout, {GenServer, :call, _}} ->
+      Logger.warning("MPP x402 facilitator support cache timed out, keeping offers")
+      accepts
+  end
+
+  defp supported_accepts(%{accepts: accepts}), do: accepts
+
+  # Before OTP 27 even nested closures serialize their creator PID. Keep the
+  # function identity and captured configuration, independent of request processes.
+  defp support_identity(fun) when is_function(fun) do
+    info = fun |> :erlang.fun_info() |> Keyword.delete(:pid)
+    {:function, Keyword.update!(info, :env, &support_identity/1)}
+  end
+
+  defp support_identity(pid) when is_pid(pid), do: :pid
+  defp support_identity([head | tail]), do: [support_identity(head) | support_identity(tail)]
+  defp support_identity(tuple) when is_tuple(tuple), do: {:tuple, support_identity(Tuple.to_list(tuple))}
+  defp support_identity(map) when is_map(map), do: {:map, Enum.sort(support_identity(:maps.to_list(map)))}
+  defp support_identity(value), do: value
+
+  defp filter_accepts(accepts, :unknown), do: accepts
+
+  defp filter_accepts(accepts, networks), do: Enum.filter(accepts, &MapSet.member?(networks, &1["network"]))
+
+  # A callback can block or crash independently of Req's receive timeout.
+  defp check_support(fetch, deadline) do
+    token = make_ref()
+    callers = [self() | Process.get(:"$callers", [])]
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+
+        case Facilitator.supported(%{supported: fetch}) do
+          {:ok, %{"kinds" => kinds}} ->
+            networks =
+              for %{"scheme" => "exact", "x402Version" => v, "network" => network} <- kinds,
+                  v == 2,
+                  into: MapSet.new(),
+                  do: network
+
+            exit({token, networks})
+
+          {:error, _} ->
+            :unknown
+        end
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {^token, networks}} ->
+        networks
+
+      {:DOWN, ^ref, :process, ^pid, _} ->
+        Logger.warning("MPP x402 facilitator GET /supported failed, keeping offers")
+        :unknown
+    after
+      max(0, deadline - System.monotonic_time(:millisecond)) ->
+        Process.exit(pid, :kill)
+        Process.demonitor(ref, [:flush])
+        Logger.warning("MPP x402 facilitator GET /supported timed out, keeping offers")
+        :unknown
     end
   end
 

@@ -5,13 +5,14 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
   Run with:
     mix test test/mpp/x402/facilitator_integration_test.exs --include integration
 
-  Requires X402_PRIVATE_KEY (or ETH_SEPOLIA_PRIVATE_KEY) funded with Base Sepolia
+  The payment tests require X402_PRIVATE_KEY (or ETH_SEPOLIA_PRIVATE_KEY) funded with Base Sepolia
   USDC, not Ethereum Sepolia USDC. See docs/x402-interoperability.md.
   """
 
   use ExUnit.Case, async: false
 
   alias MPP.Test.EVMAuthorization
+  alias MPP.X402.Facilitator
   alias Onchain.Address
   alias Onchain.Contract
   alias Onchain.Signer
@@ -23,7 +24,13 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
   @network "eip155:84532"
   @recipient "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 
-  setup_all do
+  test "public facilitator supports exact v2 on Base Sepolia" do
+    client = Facilitator.http("https://www.x402.org/facilitator")
+    assert {:ok, %{"kinds" => kinds, "signers" => %{"eip155:*" => [_ | _]}}} = Facilitator.supported(client)
+    assert Enum.any?(kinds, &match?(%{"scheme" => "exact", "network" => @network, "x402Version" => 2}, &1))
+  end
+
+  defp payment_context do
     key = System.get_env("X402_PRIVATE_KEY") || System.get_env("ETH_SEPOLIA_PRIVATE_KEY")
 
     if is_nil(key) or key == "" do
@@ -40,14 +47,16 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
 
     {:ok, payer} = Signer.address_from_key(key)
 
-    {:ok,
-     key: key,
-     payer: payer,
-     rpc: System.get_env("X402_RPC_URL") || System.get_env("BASE_SEPOLIA_RPC_URL") || "https://sepolia.base.org",
-     facilitator: System.get_env("X402_FACILITATOR_URL") || "https://www.x402.org/facilitator"}
+    %{
+      key: key,
+      payer: payer,
+      rpc: System.get_env("X402_RPC_URL") || System.get_env("BASE_SEPOLIA_RPC_URL") || "https://sepolia.base.org",
+      facilitator: System.get_env("X402_FACILITATOR_URL") || "https://www.x402.org/facilitator"
+    }
   end
 
-  test "live facilitator rejects a signed amount above the payer balance", context do
+  test "live facilitator rejects a signed amount above the payer balance" do
+    context = payment_context()
     amount = balance(context) + 1
     body = payment(context, amount)
 
@@ -64,7 +73,8 @@ defmodule MPP.X402.FacilitatorIntegrationTest do
     assert String.downcase(settled["payer"]) == String.downcase(context.payer)
   end
 
-  test "payer is funded for the mandatory successful live settlement observation", context do
+  test "payer is funded for the mandatory successful live settlement observation" do
+    context = payment_context()
     funded? = balance(context) >= 1
 
     assert funded?, """

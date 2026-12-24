@@ -54,6 +54,194 @@ defmodule MPP.X402.PlugTest do
     end
   end
 
+  describe "facilitator support before offering" do
+    test "only exact v2 matches, and omissions preserve the native challenge" do
+      parent = self()
+      kind = %{"x402Version" => 2, "scheme" => "exact", "network" => "eip155:1"}
+
+      kinds = [
+        kind,
+        %{kind | "network" => @accept["network"], "x402Version" => 1},
+        %{kind | "network" => @accept["network"], "scheme" => "upto"}
+      ]
+
+      fetch = fn ->
+        send(parent, :checked)
+        {:ok, %{"kinds" => kinds}}
+      end
+
+      opts = plug_opts(parent, facilitator: Map.put(facilitator(parent), :supported, fetch))
+
+      for _ <- 1..2 do
+        conn = PaymentPlug.call(Plug.Test.conn(:get, @url), opts)
+        assert conn.status == 402
+        assert [_] = Plug.Conn.get_resp_header(conn, "www-authenticate")
+        assert [] == Plug.Conn.get_resp_header(conn, "payment-required")
+      end
+
+      mainnet = %{@accept | "network" => "eip155:1"}
+      mixed = plug_opts(parent, facilitator: Map.put(facilitator(parent), :supported, fetch), accepts: [@accept, mainnet])
+      conn = PaymentPlug.call(Plug.Test.conn(:get, @url), mixed)
+      assert [header] = Plug.Conn.get_resp_header(conn, "payment-required")
+      assert {:ok, %{"accepts" => [^mainnet]}} = Headers.decode_payment_required(header)
+      assert_received :checked
+      refute_received :checked
+    end
+
+    test "runtime HTTP clients share support across request processes and nested header closures" do
+      parent = self()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        send(parent, :supported_request)
+        Req.Test.json(conn, %{"kinds" => []})
+      end)
+
+      request = fn ->
+        creator = self()
+
+        headers = fn ->
+          send(parent, {:headers, creator})
+          [supported: [authorization: "private-endpoint-token"]]
+        end
+
+        client =
+          X402.Facilitator.http("https://facilitator.test", headers: headers, req_options: [plug: {Req.Test, __MODULE__}])
+
+        opts = plug_opts(creator, facilitator: client)
+        conn = PaymentPlug.call(Plug.Test.conn(:get, @url), opts)
+        assert conn.status == 402
+        assert [] == Plug.Conn.get_resp_header(conn, "payment-required")
+        creator
+      end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          first = Task.await(Task.async(request))
+          second = Task.await(Task.async(request))
+          refute first == second
+          assert_received {:headers, ^first}
+          refute_received {:headers, ^second}
+          assert_received :supported_request
+          refute_received :supported_request
+        end)
+
+      assert length(Regex.scan(~r/withholding PAYMENT-REQUIRED/, log)) == 1
+      assert log =~ @accept["network"]
+      refute log =~ "private-endpoint-token"
+    end
+
+    test "custom support callbacks share a cached failure without logging the reason" do
+      parent = self()
+
+      request = fn ->
+        creator = self()
+
+        config = %{
+          callbacks: [
+            {:fetch,
+             fn ->
+               send(parent, {:checked, creator})
+               {:error, "private-error-detail"}
+             end}
+          ]
+        }
+
+        client = Map.put(facilitator(parent), :supported, fn -> config.callbacks[:fetch].() end)
+        opts = plug_opts(parent, facilitator: client)
+        conn = PaymentPlug.call(Plug.Test.conn(:get, @url), opts)
+        assert [_] = Plug.Conn.get_resp_header(conn, "payment-required")
+      end
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          for _ <- 1..2, do: Task.await(Task.async(request))
+        end)
+
+      assert_received {:checked, _}
+      refute_received {:checked, _}
+      assert length(Regex.scan(~r|GET /supported failed|, log)) == 1
+      refute log =~ "private-error-detail"
+    end
+
+    test "HTTP checks separate credentials on the same facilitator URL" do
+      for {token, kinds} <- [
+            {"testnet", [%{"scheme" => "exact", "network" => @accept["network"], "x402Version" => 2}]},
+            {"other", []}
+          ] do
+        Req.Test.expect(__MODULE__, fn conn ->
+          assert conn.request_path == "/supported"
+          assert Plug.Conn.get_req_header(conn, "authorization") == [token]
+          Req.Test.json(conn, %{"kinds" => kinds})
+        end)
+
+        client =
+          X402.Facilitator.http("https://facilitator.test",
+            headers: [supported: [authorization: token]],
+            req_options: [plug: {Req.Test, __MODULE__}]
+          )
+
+        opts = plug_opts(self(), facilitator: client)
+
+        for _ <- 1..2 do
+          conn = PaymentPlug.call(Plug.Test.conn(:get, @url), opts)
+          assert length(Plug.Conn.get_resp_header(conn, "payment-required")) == length(kinds)
+        end
+      end
+
+      Req.Test.verify!()
+    end
+
+    test "malformed responses, errors and callback exits keep offers and are cached" do
+      parent = self()
+
+      for result <- [{:ok, %{"kinds" => [nil]}}, {:error, :offline}, :exit] do
+        fetch = fn ->
+          send(parent, :checked)
+          if result == :exit, do: exit(:offline), else: result
+        end
+
+        opts = plug_opts(parent, facilitator: Map.put(facilitator(parent), :supported, fetch))
+
+        for _ <- 1..2 do
+          conn = PaymentPlug.call(Plug.Test.conn(:get, @url), opts)
+          assert [_] = Plug.Conn.get_resp_header(conn, "payment-required")
+        end
+
+        assert_received :checked
+        refute_received :checked
+      end
+    end
+
+    @tag timeout: 10_000
+    test "a stalled callback is bounded to five seconds and shared by concurrent offers" do
+      parent = self()
+
+      fetch = fn ->
+        send(parent, {:checking, self()})
+
+        receive do
+          :resume -> {:ok, %{"kinds" => []}}
+        end
+      end
+
+      opts = plug_opts(parent, facilitator: Map.put(facilitator(parent), :supported, fetch))
+      offer = fn -> PaymentPlug.call(Plug.Test.conn(:get, @url), opts) end
+      start = System.monotonic_time(:millisecond)
+      task = Task.async(offer)
+      assert_receive {:checking, pid}, 1_000
+      monitor = Process.monitor(pid)
+      concurrent = offer.()
+
+      for conn <- [concurrent, Task.await(task), offer.()] do
+        assert [_] = Plug.Conn.get_resp_header(conn, "payment-required")
+      end
+
+      assert_in_delta System.monotonic_time(:millisecond) - start, 5_000, 750
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+      refute_received {:checking, _}
+    end
+  end
+
   describe "facilitator requirements" do
     test "the facilitator receives the server-configured accept, not the client's echo" do
       opts = plug_opts(self())
@@ -909,9 +1097,11 @@ defmodule MPP.X402.PlugTest do
   end
 
   defp plug_opts(parent, overrides \\ []) do
+    client = Keyword.get(overrides, :facilitator, facilitator(parent))
+
     x402 =
       Keyword.merge(
-        [facilitator: facilitator(parent), accepts: [@accept], resource: %{"url" => @url}],
+        [facilitator: client, accepts: [@accept], resource: %{"url" => @url}],
         Keyword.take(overrides, [:accepts, :resource, :extensions, :route_binding, :digest, :opaque])
       )
 
