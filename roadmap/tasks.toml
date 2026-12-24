@@ -4824,7 +4824,7 @@ scored_at = "2026-11-20"
 id = "183"
 phase = 1
 bundle = "evm"
-status = "pending"
+status = "done"
 title = "x402 facilitator: read GET /supported and the facilitator-published payTo"
 scores = { d = 3, b = 3, u = 2 }
 markers = ["parallel"]
@@ -4833,8 +4833,14 @@ out_of_scope = ["Sign-in-with-x (mppx #1303)", "The tempoX402 helper (mppx c5bbb
 assignee = "codex"
 model = "gpt-6-astra"
 body = "mppx #1318 (c5c01a7) adds an optional `supported()` to x402 facilitator clients (`GET /supported`) and `evm.facilitatorPayTo()` to read the `payTo` a facilitator publishes there as the charge recipient; #1323 (6826a97) adds per-endpoint auth headers. MPP.X402.Facilitator has only `verify` and `settle`; static auth headers already work through `:req_options`, settle `extensions` are already kept, and `extra` is already caller-supplied in `accepts`. Add the `supported` call, the payTo helper and per-endpoint headers. 2026-12-19 sdk-delta-watch: mppx #1534 (ceb99bc4, refs/mppx/src/x402/server/EvmCharge.ts:134-220,327-490) also uses GET /supported as a cached 5s fail-open pre-offer check that withholds only PAYMENT-REQUIRED when the facilitator explicitly omits the offered {scheme: \"exact\", x402Version: 2, network}; fold that check into MPP.X402.Plug here."
+implemented = "Added MPP.X402.Facilitator.supported/1, pay_to/3, strict per-endpoint auth headers with Req :auth override, and PID-free cached 5s fail-open pre-offer support check in MPP.X402.Plug"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-11-20"
 scored_at = "2026-11-20"
+done_at = "2026-12-24"
+shipped_in = "0aa934f"
 
 [[task]]
 id = "184"
@@ -4960,7 +4966,7 @@ scored_at = "2026-11-24"
 id = "191"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Check the on-chain receipt before reporting a failed Tempo simulation as retryable"
 scores = { d = 4, b = 5, u = 4 }
 acceptance_criteria = ["A transaction credential whose transaction is already included on-chain, presented with no dedup mark, is answered with problem type invalid-challenge and not with a funding link (unit test with stubbed RPC, plus an :integration test on Moderato)", "A simulation rejection for a transaction that has no receipt keeps its current answer", "The refs/mppx and refs/mpp-rs evidence is cited by path:line in the delivery"]
@@ -4969,8 +4975,14 @@ touches = ["lib/mpp/methods/tempo.ex", "test/mpp/methods/tempo_test.exs"]
 assignee = "codex"
 model = "gpt-6-astra"
 body = "When simulation rejects an unsponsored Tempo transaction credential and the dedup store holds no mark for its hash (store disabled, expired or lost), MPP.Methods.Tempo reports verification-failed or a balance shortfall. mppx looks up the canonical transaction's receipt in that case and answers a replay when the transaction is already included (refs/mppx/src/tempo/server/Charge.ts, the simulation-failure branch that emits CredentialReplayedError). Port that check: on a definitive simulation rejection, fetch the receipt for the canonical hash; when it exists, answer invalid-challenge (the replay answer shipped with Task 156) and record the hash. Verify the exact branch and conditions against refs/mppx and refs/mpp-rs before building. Found in the Task 156 review (2026-11-25); premise unverified beyond the reviewer's read of tempo.ex — confirm with a test first."
+implemented = "Checked on-chain receipt on rejected unsponsored Tempo simulations before reporting retryable failure, returning invalid-challenge without poisoning the hash dedup store and reusing the fetched receipt on own broadcasts"
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-11-24"
 scored_at = "2026-11-24"
+done_at = "2026-12-24"
+shipped_in = "23624b2"
 
 [[task]]
 id = "192"
@@ -5499,7 +5511,7 @@ shipped_in = "6fce85e"
 id = "215"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Follow-up hardening from Tasks 157 and 159 reviews (Tempo client edge cases, session payer field, Moderato chain-pin test)"
 scores = { d = 3, b = 3, u = 2 }
 acceptance_criteria = ["MPP.Client.Providers.Tempo.Simulation.check/3 returns a regular {:error, _} tuple instead of raising ArgumentError when given non-integer nonce_key or valid_before (regression test)", "MPP.Client.Providers.Tempo re-checks challenge expiry after simulation for unsponsored charges, bounds integer max_atomic_amount/max_amount consistently to uint256, and checks chain pinning before spending caps/currency allowlist per mppx 61b4c10 (tests for each)", "MPP.Client.Providers.Tempo MACH fee-token fallback picks the largest funded balance under the estimated gas budget and skips a fallback token read as zero when another token failed to read (mppx #1549/#1551, mpp-rs #857/#858; tests with stubbed RPC)", "test/mpp/client/providers/tempo_machine_token_integration_test.exs chain-disagreement test uses a supported chain ID (e.g. 4217 instead of 1) so it exercises :rpc_chain_id_mismatch against live Moderato", "MPP.Session.Channel carries a dedicated verified_payer field instead of stashing :verified_payer inside channel.proof, preserving payer attestation when settlement_proof is nil or a custom store enforces a fixed proof schema (plus regression test for inline keyAuthorization auth.account != payer)", "CHANGELOG notes the MPP.Methods.Tempo.PaymentReplay {receipt, payer} tuple format for rolling deploys, and CLAUDE.md lists MPP.Methods.Tempo.SessionPayer and MPP.Client.Providers.Tempo.Simulation"]
@@ -5507,14 +5519,20 @@ out_of_scope = ["Task 193 accepted-payment struct", "Live MACH funding on Modera
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Bundled non-blocking review NOTEs from Task 157 (179b0a8, rev-157) and Task 159 (acc1236, rev-159): (1) Simulation.check/3 in lib/mpp/client/providers/tempo/simulation.ex:117-122 raises ArgumentError on non-integer nonce_key/valid_before instead of returning an error tuple; (2) lib/mpp/client/providers/tempo.ex does not re-check expiry after simulation for unsponsored charges, allows integer max_atomic_amount/max_amount above uint256 while rejecting string inputs above uint256, and checks limits before chain pinning (mppx 61b4c10 checks chain first); (3) pre-existing test 'rejects a machineTokenEnabled challenge whose chain disagrees with live Moderato' in test/mpp/client/providers/tempo_machine_token_integration_test.exs fails on HEAD because chainId 1 triggers :unsupported_machine_token_chain before :rpc_chain_id_mismatch (use chainId 4217); (4) lib/mpp/session/actions.ex stashes :verified_payer inside channel.proof rather than a dedicated MPP.Session.Channel field; (5) document the PaymentReplay {receipt, payer} tuple rolling-deploy note in CHANGELOG.md and list SessionPayer + Simulation in CLAUDE.md. 2026-12-19 sdk-delta-watch: also update mach_fee_token/3 in lib/mpp/client/providers/tempo.ex:560-580 per mppx #1549/#1551 (2724c652, a93c76fe) and mpp-rs #857/#858 (5251e17, a52bf66) so it picks the largest funded balance under the estimated gas budget and does not fall back to a zero-balance pathUSD when another token read failed (plus a regression test for inline keyAuthorization auth.account != payer in test/mpp/session/actions_test.exs)."
+implemented = "Hardened Tempo Simulation.check/3 error returns, client post-simulation expiry, uint256 bounds, chain-pinning order, MACH fee-token fallback, dedicated MPP.Session.Channel.verified_payer with payer equality enforcement, Moderato chain-disagreement test, and rolling-deploy changelog note"
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-12-14"
 scored_at = "2026-12-14"
+done_at = "2026-12-24"
+shipped_in = "c5450aa"
 
 [[task]]
 id = "216"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Explain payment offers and recovery in HTTP 402 Problem Details (hint)"
 scores = { d = 3, b = 4, u = 4 }
 markers = ["parallel"]
@@ -5523,8 +5541,14 @@ out_of_scope = ["Changing 402 HTTP status codes or challenge header grammar", "S
 assignee = "codex"
 model = "gpt-6-astra"
 body = "Both reference SDKs (mppx #1505 commit 34b21c39, mpp-rs #872 commit 776a1e6) now include a `hint` member in HTTP 402 RFC 9457 Problem Details explaining the offered payment options and how clients recover/retry. Read refs/mppx and refs/mpp-rs at current HEAD to align the exact field names and formatting. Before starting, check `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (e.g. `code-style`, `ex-unit-json`, `testing`), and report which skills were applied. Blast radius: HTTP 402 response body formatting in `lib/mpp/errors.ex` and `lib/mpp/plug.ex`."
+implemented = "Added human-readable RFC 9457 hint and optional challengeId to HTTP 402 Problem Details in MPP.Errors and MPP.Plug aligned with mppx #1505 and mpp-rs #872"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-12-18"
 scored_at = "2026-12-18"
+done_at = "2026-12-24"
+shipped_in = "007eb51"
 
 [[task]]
 id = "217"
