@@ -940,12 +940,15 @@ defmodule MPP.Plug do
       {:ok, conn, config} ->
         entries = filter_method_entries_by_accept_payment(conn, config.method_entries)
 
-        challenge_headers =
+        challenges =
           Enum.map(entries, fn entry ->
             challenge = generate_challenge(config, entry)
             Telemetry.challenge(challenge, entry.charge, %{realm: config.realm})
-            {"www-authenticate", Headers.format_challenge(challenge)}
+            challenge
           end)
+
+        challenge_headers = Enum.map(challenges, &{"www-authenticate", Headers.format_challenge(&1)})
+        error = payment_problem(error, challenges, entries)
 
         conn
         |> Plug.Conn.prepend_resp_headers(challenge_headers)
@@ -958,6 +961,125 @@ defmodule MPP.Plug do
   end
 
   defp respond_error(conn, _config, error), do: send_error(conn, error)
+
+  @spec payment_problem(Errors.t(), [Challenge.t()], [MethodEntry.t()]) :: Errors.t()
+  defp payment_problem(error, [], _entries), do: error
+
+  defp payment_problem(error, [first | _], entries) do
+    # All offers on a route share the credential header selected by requires_auth.
+    hint = error.hint || payment_hint(error, entries, Challenge.credential_header(first))
+    %{error | challenge_id: first.id, hint: hint}
+  end
+
+  @spec payment_hint(Errors.t(), [MethodEntry.t()], String.t()) :: String.t() | nil
+  defp payment_hint(%Errors{type: "https://paymentauth.org/problems/" <> kind} = error, entries, header) do
+    case kind do
+      "payment-required" ->
+        offers = Enum.map_join(entries, " or ", &offer/1)
+
+        "#{offers}. Use your wallet to review one WWW-Authenticate Challenge and create a Credential. " <>
+          "Retry the same request with #{header}: Payment <credential>. See https://mpp.dev/tools/wallet.md"
+
+      "malformed-credential" ->
+        "If you already paid, check the payment status first. Otherwise, use your wallet to rebuild " <>
+          "the Credential from WWW-Authenticate and retry with #{header}: Payment <credential>."
+
+      kind when kind in ["payment-expired", "invalid-challenge"] ->
+        "Do not reuse this Credential. Check whether the payment settled before using a fresh Challenge from WWW-Authenticate."
+
+      "invalid-payload" ->
+        "Match the Credential payload to the method and intent in WWW-Authenticate. Check whether the payment settled before retrying."
+
+      kind when kind in ["verification-failed", "payment-insufficient"] ->
+        verification_hint(error.retry_after)
+
+      "payment-action-required" ->
+        "Complete the requested action with your payment provider. Check the payment status before retrying."
+
+      _ ->
+        nil
+    end
+  end
+
+  defp payment_hint(_error, _entries, _header), do: nil
+
+  @spec verification_hint(pos_integer() | nil) :: String.t()
+  defp verification_hint(nil), do: "Check the payment status, amount and recipient with your wallet before paying again."
+
+  defp verification_hint(seconds) do
+    unit = if seconds == 1, do: "second", else: "seconds"
+    "Check the payment status with your wallet. Wait at least #{seconds} #{unit} before retrying. Do not pay twice."
+  end
+
+  # Quote only bounded payment terms from the advertised intent, never method_config or free text.
+  @spec offer(MethodEntry.t()) :: String.t()
+  defp offer(%MethodEntry{method: module, charge: charge}) do
+    method = module.method_name()
+    name = "#{method}/#{intent_name(charge)}"
+
+    cond do
+      byte_size(method) > 32 -> "Payment"
+      byte_size(charge.amount) > 78 -> name
+      not Regex.match?(~r/\A(?:[a-zA-Z]{3}|0x[0-9a-fA-F]{40})\z/, charge.currency) -> name
+      true -> offer_terms(name, offer_price(method, charge), charge)
+    end
+  end
+
+  @typep pricing_intent :: Charge.t() | Session.t() | Subscription.t()
+
+  @spec offer_terms(String.t(), String.t(), pricing_intent()) :: String.t()
+  defp offer_terms(name, price, %Charge{}), do: "#{name}: #{price}"
+
+  defp offer_terms(name, price, %Session{unit_type: unit}) do
+    unit = if is_binary(unit) and unit =~ ~r/\A[a-zA-Z0-9_-]{1,32}\z/, do: unit, else: "unit"
+    "#{name}: #{price} per #{unit}"
+  end
+
+  defp offer_terms(name, price, %Subscription{period_count: count, period_unit: unit}) do
+    cond do
+      count == "1" -> "#{name}: #{price} every #{unit}"
+      count =~ ~r/\A[1-9][0-9]{0,19}\z/ -> "#{name}: #{price} every #{count} #{unit}s"
+      true -> name
+    end
+  end
+
+  @spec offer_price(String.t(), pricing_intent()) :: String.t()
+  defp offer_price(method, %{amount: amount, currency: currency, method_details: details}) do
+    currency_key = String.downcase(currency, :ascii)
+    chain = if is_map(details), do: details["chainId"]
+
+    cond do
+      method == "stripe" and currency_key == "usd" ->
+        "#{format_units(amount, 2)} USD"
+
+      method == "tempo" and chain in [4217, 42_431] ->
+        case tempo_symbol(currency_key, chain) do
+          nil -> "#{amount} base units of #{currency}"
+          symbol -> "#{format_units(amount, 6)} #{symbol}" <> if(chain == 42_431, do: " (testnet)", else: "")
+        end
+
+      true ->
+        "#{amount} base units of #{currency}"
+    end
+  end
+
+  @spec tempo_symbol(String.t(), integer()) :: String.t() | nil
+  defp tempo_symbol("0x20c0000000000000000000006a37da5c996874be", _chain), do: "OUSD"
+  defp tempo_symbol("0x20c0000000000000000000000000000000000000", _chain), do: "pathUSD"
+  defp tempo_symbol("0x20c000000000000000000000b9537d11c60e8b50", 4217), do: "USDC.e"
+  defp tempo_symbol("0x20c0000000000000000000009e8d7eb59b783726", 42_431), do: "USDC.e"
+  defp tempo_symbol(_currency, _chain), do: nil
+
+  @spec format_units(String.t(), pos_integer()) :: String.t()
+  defp format_units(amount, decimals) do
+    digits = amount |> String.trim_leading("0") |> String.pad_leading(decimals + 1, "0")
+    {whole, fraction} = String.split_at(digits, -decimals)
+
+    case String.trim_trailing(fraction, "0") do
+      "" -> whole
+      fraction -> whole <> "." <> fraction
+    end
+  end
 
   # Resolve the digest once for all offers advertised in this response.
   defp challenge_config(conn, %Config{digest: true} = config), do: resolve_challenge_digest(conn, config)

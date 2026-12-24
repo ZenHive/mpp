@@ -145,11 +145,13 @@ defmodule MPP.Errors do
           status: pos_integer(),
           detail: String.t(),
           retry_after: pos_integer() | nil,
-          funding_url: String.t() | nil
+          funding_url: String.t() | nil,
+          hint: String.t() | nil,
+          challenge_id: String.t() | nil
         }
 
   @enforce_keys [:type, :title, :status, :detail]
-  defstruct [:type, :title, :status, :detail, retry_after: nil, funding_url: nil]
+  defstruct [:type, :title, :status, :detail, :retry_after, :funding_url, :hint, :challenge_id]
 
   api(:new, "Create an RFC 9457 Problem Detail error for the given problem type.",
     params: [
@@ -201,19 +203,40 @@ defmodule MPP.Errors do
 
   @spec to_map(t()) :: map()
   def to_map(%__MODULE__{} = error) do
-    put_funding_member(
-      %{
-        "type" => error.type,
-        "title" => error.title,
-        "status" => error.status,
-        "detail" => client_detail(error)
-      },
-      error
-    )
+    %{
+      "type" => error.type,
+      "title" => error.title,
+      "status" => error.status,
+      "detail" => client_detail(error)
+    }
+    |> put_member("fundingUrl", error.funding_url)
+    |> put_payment_members(error)
   end
 
-  defp put_funding_member(map, %__MODULE__{funding_url: url}) when is_binary(url), do: Map.put(map, "fundingUrl", url)
-  defp put_funding_member(map, %__MODULE__{}), do: map
+  @spec put_payment_members(map(), t()) :: map()
+  defp put_payment_members(map, %__MODULE__{status: 402} = error) do
+    map
+    |> put_member("hint", error.hint)
+    |> put_member("challengeId", error.challenge_id)
+  end
+
+  defp put_payment_members(map, _error), do: map
+
+  @spec put_member(map(), String.t(), term()) :: map()
+  defp put_member(map, key, value) when is_binary(value), do: Map.put(map, key, value)
+  defp put_member(map, _key, _value), do: map
+
+  api(:put_hint, "Attach public recovery guidance to a 402 problem.")
+
+  @doc "Set the client-visible 402 hint. Supply only text safe to disclose to the payer."
+  @spec put_hint(t(), String.t()) :: t()
+  def put_hint(%__MODULE__{} = error, hint) when is_binary(hint), do: %{error | hint: hint}
+
+  api(:put_challenge_id, "Associate a 402 problem with an advertised Challenge.")
+
+  @doc "Set the public Challenge ID serialized as `challengeId` on a 402 response."
+  @spec put_challenge_id(t(), String.t()) :: t()
+  def put_challenge_id(%__MODULE__{} = error, id) when is_binary(id), do: %{error | challenge_id: id}
 
   api(:client_detail, "Return the detail string that may be sent to a remote client.",
     params: [

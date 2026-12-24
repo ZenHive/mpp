@@ -156,6 +156,34 @@ defmodule MPP.ErrorsTest do
   end
 
   describe "to_map/1" do
+    test "serializes only the supplied public 402 extensions alongside fundingUrl" do
+      error = :verification_failed |> Errors.new("Check balance") |> Errors.put_hint("Review your wallet.")
+      assert Errors.to_map(error)["hint"] == "Review your wallet."
+      refute Map.has_key?(Errors.to_map(error), "challengeId")
+
+      error = error |> Errors.put_challenge_id("offer-1") |> Errors.put_funding_url(@funding_url)
+
+      assert Jason.decode!(Errors.to_json(error)) == %{
+               "type" => "https://paymentauth.org/problems/verification-failed",
+               "title" => "Verification Failed",
+               "status" => 402,
+               "detail" => "Check balance Add funds at #{@funding_url}",
+               "fundingUrl" => @funding_url,
+               "hint" => "Review your wallet.",
+               "challengeId" => "offer-1"
+             }
+    end
+
+    test "internal errors never expose payment extensions" do
+      error =
+        :internal_payment_error
+        |> Errors.new("An internal payment error occurred.")
+        |> Errors.put_hint("private recovery state")
+        |> Errors.put_challenge_id("private identifier")
+
+      refute Errors.to_json(error) =~ "private"
+    end
+
     test "returns RFC 9457 map with string keys" do
       error = Errors.new(:payment_required, "No credential provided")
       map = Errors.to_map(error)

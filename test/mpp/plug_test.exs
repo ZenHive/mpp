@@ -42,6 +42,14 @@ defmodule MPP.PlugTest do
       {:error, Errors.new(:verification_failed, "Invalid proof")}
     end
 
+    def verify(%{"proof" => "pending"}, _charge) do
+      {:error, :verification_failed |> Errors.new("Pending") |> Errors.put_retry_after(1)}
+    end
+
+    def verify(%{"proof" => "custom"}, _charge) do
+      {:error, :verification_failed |> Errors.new("Pending") |> Errors.put_hint("Review the pending transaction.")}
+    end
+
     def verify(%{"proof" => "internal"}, _charge) do
       {:error, Errors.new(:internal_payment_error, "private-db-marker-plug")}
     end
@@ -831,6 +839,37 @@ defmodule MPP.PlugTest do
       assert is_binary(body["detail"])
     end
 
+    test "quotes Stripe cents without exposing configuration, metadata or secrets" do
+      config =
+        init_config(
+          method: MPP.Methods.Stripe,
+          amount: "001250",
+          currency: "USD",
+          description: "private description",
+          method_config: %{"stripe_secret_key" => "private key", "network_id" => "private network"}
+        )
+
+      conn = :get |> Plug.Test.conn("/premium") |> call_plug(config)
+      assert conn.status == 402
+      {:ok, challenge} = Headers.parse_challenge(get_resp_header(conn, "www-authenticate"))
+      body = decode_json_body(conn)
+      assert body["challengeId"] == challenge.id
+
+      assert body["hint"] ==
+               "stripe/charge: 12.5 USD. Use your wallet to review one WWW-Authenticate Challenge and create a Credential. " <>
+                 "Retry the same request with Authorization: Payment <credential>. See https://mpp.dev/tools/wallet.md"
+
+      refute conn.resp_body =~ "private"
+      refute conn.resp_body =~ @secret_key
+    end
+
+    test "omits unrecognized currency text from guidance" do
+      config = init_config(currency: "https://untrusted.invalid")
+      conn = :get |> Plug.Test.conn("/premium") |> call_plug(config)
+      assert decode_json_body(conn)["hint"] =~ "mock/charge. Use your wallet"
+      refute conn.resp_body =~ "untrusted"
+    end
+
     test "treats Bearer scheme as no credential", %{config: config} do
       conn =
         :get
@@ -859,6 +898,7 @@ defmodule MPP.PlugTest do
       www_auth = get_resp_header(conn, "www-authenticate")
       assert www_auth =~ ~s(header="Payment-Authorization")
       {:ok, challenge} = Headers.parse_challenge(www_auth)
+      assert decode_json_body(conn)["hint"] =~ "Retry the same request with Payment-Authorization: Payment <credential>."
       assert challenge.header == "Payment-Authorization"
       assert Challenge.payable?(challenge)
     end
@@ -1934,6 +1974,10 @@ defmodule MPP.PlugTest do
       assert conn.status == 402
       body = decode_json_body(conn)
       assert body["type"] =~ "malformed-credential"
+
+      assert body["hint"] ==
+               "If you already paid, check the payment status first. Otherwise, use your wallet to rebuild " <>
+                 "the Credential from WWW-Authenticate and retry with Authorization: Payment <credential>."
     end
 
     # A value over 64 KiB carries no credential (mpp-rs
@@ -2109,6 +2153,26 @@ defmodule MPP.PlugTest do
       body = decode_json_body(conn)
       assert body["type"] =~ "verification-failed"
       assert body["detail"] == "Invalid proof"
+      assert body["hint"] == "Check the payment status, amount and recipient with your wallet before paying again."
+      {:ok, challenge} = Headers.parse_challenge(get_resp_header(conn, "www-authenticate"))
+      assert body["challengeId"] == challenge.id
+      refute conn.resp_body =~ auth_header
+    end
+
+    test "respects verification delays and method-provided hints", %{config: config} do
+      for {proof, expected} <- [
+            {"pending",
+             "Check the payment status with your wallet. Wait at least 1 second before retrying. Do not pay twice."},
+            {"custom", "Review the pending transaction."}
+          ] do
+        header = build_authorization_header(config, %{"proof" => proof})
+
+        conn =
+          :get |> Plug.Test.conn("/premium") |> Plug.Conn.put_req_header("authorization", header) |> call_plug(config)
+
+        assert conn.status == 402
+        assert decode_json_body(conn)["hint"] == expected
+      end
     end
 
     test "sponsor capacity returns a generic 402 with Retry-After", %{config: config} do
@@ -2404,6 +2468,12 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert challenge_methods(conn) == ["tempo", "mock"]
+      [first, _] = get_all_resp_headers(conn, "www-authenticate")
+      {:ok, challenge} = Headers.parse_challenge(first)
+      body = decode_json_body(conn)
+      assert body["challengeId"] == challenge.id
+      assert body["hint"] =~ "tempo/charge: 500 base units of usd or mock/charge: 1000 base units of usd. Use your wallet"
+      assert body["hint"] =~ "Retry the same request with Authorization: Payment <credential>."
     end
 
     test "q=0 excludes a method", %{config: config} do
@@ -2414,6 +2484,7 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert challenge_methods(conn) == ["tempo"]
+      assert decode_json_body(conn)["hint"] =~ "tempo/charge: 500 base units of usd. Use your wallet"
     end
 
     test "malformed Accept-Payment is ignored (all challenges offered)", %{config: config} do
@@ -2703,6 +2774,7 @@ defmodule MPP.PlugTest do
       assert conn.status == 402
       {:ok, challenge} = Headers.parse_challenge(get_resp_header(conn, "www-authenticate"))
       assert challenge.intent == "session"
+      assert decode_json_body(conn)["hint"] =~ "mocksession/session: 10 base units of #{@session_token} per request."
     end
 
     test "an unattested opening transaction leaves the channel without a verified payer", %{config: config} do
@@ -2839,6 +2911,15 @@ defmodule MPP.PlugTest do
                "chainId" => SubscriptionHelpers.chain_id(),
                "feePayer" => false
              }
+    end
+
+    test "quotes known Tempo tokens in exact units with the network and billing period" do
+      config =
+        subscription_config(currency: "0x20c0000000000000000000000000000000000000", amount: "1250000", period_count: "2")
+
+      conn = :get |> Plug.Test.conn("/subscription") |> call_plug(config)
+      assert decode_json_body(conn)["hint"] =~ "tempo/subscription: 1.25 pathUSD (testnet) every 2 days."
+      refute conn.resp_body =~ SubscriptionHelpers.access_private_key()
     end
 
     test "rejects Tempo subscription periods that cannot be represented exactly" do
