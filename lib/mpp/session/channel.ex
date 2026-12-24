@@ -14,6 +14,9 @@ defmodule MPP.Session.Channel do
   `proof` holds the highest accepted settlement material: the cumulative
   amount and its voucher or claim signature, plus the XRPL ledger PublicKey
   (`nil` for Tempo), and after on-chain settlement the settling `tx_hash`.
+
+  `verified_payer` is the payer authenticated by the opening transaction, or
+  `nil` when the open did not authenticate one. Later actions leave it unchanged.
   """
 
   import Bitwise, only: [<<<: 2]
@@ -63,7 +66,8 @@ defmodule MPP.Session.Channel do
           status: status(),
           closing: boolean(),
           close_requested: boolean(),
-          proof: proof() | nil
+          proof: proof() | nil,
+          verified_payer: String.t() | nil
         }
 
   @enforce_keys [:channel_id, :payer, :recipient, :token, :deposit]
@@ -84,17 +88,29 @@ defmodule MPP.Session.Channel do
     status: :open,
     closing: false,
     close_requested: false,
-    proof: nil
+    proof: nil,
+    verified_payer: nil
   ]
 
   @doc """
   Rebuild a channel struct so fields added in later releases carry their
   defaults. Stores that persist `%Channel{}` terms (e.g. via `term_to_binary/1`)
   can hand back structs written by an earlier version; `MPP.Session.Store`
-  applies this on every read.
+  applies this on every read. A `:verified_payer` that 0.29.0 stored inside
+  `proof` moves to the `verified_payer` field when it equals `payer` and the
+  field is unset; otherwise it is dropped.
   """
   @spec upgrade(t()) :: t()
-  def upgrade(%__MODULE__{} = channel), do: struct(__MODULE__, Map.from_struct(channel))
+  def upgrade(%__MODULE__{} = channel) do
+    struct(__MODULE__, channel |> Map.from_struct() |> move_verified_payer())
+  end
+
+  defp move_verified_payer(%{proof: %{verified_payer: legacy} = proof, payer: payer} = fields) do
+    attested = fields[:verified_payer] || if(legacy == payer, do: payer)
+    Map.merge(fields, %{proof: Map.delete(proof, :verified_payer), verified_payer: attested})
+  end
+
+  defp move_verified_payer(fields), do: fields
 
   @doc "Create validated channel state in the `:open` status."
   @spec new(keyword()) :: {:ok, t()} | {:error, term()}

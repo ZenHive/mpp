@@ -36,26 +36,25 @@ defmodule MPP.Client.Providers.Tempo.Simulation do
           | {:insufficient_balance,
              %{reason: String.t(), available: non_neg_integer(), required: non_neg_integer(), token: String.t()}}
           | {:simulation_failed, term()}
+          | {:invalid_config, :nonce_key | :valid_before}
 
   @doc false
   @spec check([call()], String.t(), keyword()) :: :ok | {:error, error()}
   def check(calls, account, opts) do
-    request =
-      put_quantity(
-        put_quantity(
-          %{
-            "from" => account,
-            "calls" => Enum.map(calls, &call_request/1),
-            "maxFeePerGas" => "0x0",
-            "maxPriorityFeePerGas" => "0x0"
-          },
-          "nonceKey",
-          opts[:nonce_key]
-        ),
-        "validBefore",
-        opts[:valid_before]
-      )
+    request = %{
+      "from" => account,
+      "calls" => Enum.map(calls, &call_request/1),
+      "maxFeePerGas" => "0x0",
+      "maxPriorityFeePerGas" => "0x0"
+    }
 
+    with {:ok, request} <- put_quantity(request, "nonceKey", :nonce_key, opts),
+         {:ok, request} <- put_quantity(request, "validBefore", :valid_before, opts) do
+      simulate(request, account, opts)
+    end
+  end
+
+  defp simulate(request, account, opts) do
     body = %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_call", "params" => [request, "latest"]}
 
     case Req.post(opts[:rpc_url], Keyword.merge([json: body], opts[:req_options] || [])) do
@@ -114,8 +113,14 @@ defmodule MPP.Client.Providers.Tempo.Simulation do
     %{"to" => hex(to), "value" => quantity(value), "input" => hex(input)}
   end
 
-  defp put_quantity(request, _key, value) when value in [nil, 0], do: request
-  defp put_quantity(request, key, value), do: Map.put(request, key, quantity(value))
+  # Both values can come from the caller's provider config.
+  defp put_quantity(request, field, key, opts) do
+    case opts[key] do
+      unset when unset in [nil, 0] -> {:ok, request}
+      value when is_integer(value) and value > 0 -> {:ok, Map.put(request, field, quantity(value))}
+      _invalid -> {:error, {:invalid_config, key}}
+    end
+  end
 
   defp hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
 

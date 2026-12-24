@@ -109,6 +109,47 @@ defmodule MPP.Session.ChannelTest do
     end
   end
 
+  describe "verified_payer" do
+    test "is nil by default and kept when a voucher replaces the proof" do
+      assert Channel.new!(channel_opts()).verified_payer == nil
+
+      open = %{Channel.new!(channel_opts()) | verified_payer: @payer}
+      proof = Channel.new_proof(250, "sig-a", nil)
+      assert {:ok, %Channel{verified_payer: @payer, proof: ^proof}} = Channel.apply_voucher(open, 250, proof)
+    end
+
+    test "upgrade/1 moves the payer that 0.29.0 stored in the proof" do
+      proof = Channel.new_proof(250, "sig-a", nil)
+
+      # 0.29.0 structs have no `verified_payer` key, as a store decodes them.
+      stored =
+        channel_opts()
+        |> Channel.new!()
+        |> Map.from_struct()
+        |> Map.delete(:verified_payer)
+        |> Map.merge(%{__struct__: Channel, proof: Map.put(proof, :verified_payer, @payer)})
+        |> :erlang.term_to_binary()
+        |> :erlang.binary_to_term()
+
+      assert %Channel{verified_payer: @payer, proof: ^proof} = upgraded = Channel.upgrade(stored)
+      assert Channel.upgrade(upgraded) == upgraded
+    end
+
+    test "upgrade/1 drops a proof payer that conflicts with the channel payer or the field" do
+      proof = Channel.new_proof(250, "sig-a", nil)
+      channel = Channel.new!(channel_opts())
+
+      for {field, legacy, expected} <- [
+            {nil, @recipient, nil},
+            {@payer, @recipient, @payer},
+            {@recipient, @payer, @recipient}
+          ] do
+        stored = %{channel | verified_payer: field, proof: Map.put(proof, :verified_payer, legacy)}
+        assert %Channel{verified_payer: ^expected, proof: ^proof} = Channel.upgrade(stored)
+      end
+    end
+  end
+
   describe "balance tracking" do
     test "tracks available voucher balance and remaining deposit" do
       channel = Channel.new!(Keyword.merge(channel_opts(), cumulative_amount: 400, spent: 150))

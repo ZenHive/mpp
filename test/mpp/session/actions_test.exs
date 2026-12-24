@@ -250,6 +250,78 @@ defmodule MPP.Session.ActionsTest do
       refute Actions.verified_payer(payer_session(Keyword.put(opts, :chain_id, 4217)), voucher)
     end
 
+    test "the attested payer is stored outside the settlement proof", %{opts: opts, store: store} do
+      payer = SubscriptionHelpers.root_address()
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction([]))
+      opts = Keyword.put(opts, :payer, payer)
+
+      assert {:ok, _receipt} = Actions.dispatch(payload, opts)
+      assert {:ok, channel} = Store.get(store, @channel_id)
+      assert channel.verified_payer == payer
+      assert channel.proof == Channel.new_proof(50, payload["signature"], nil)
+    end
+
+    test "a stored attestation that differs from the channel payer attests nobody", %{opts: opts, store: store} do
+      payer = SubscriptionHelpers.root_address()
+      opts = Keyword.put(opts, :payer, payer)
+      payload = Map.put(open_payload(50), "transaction", keychain_transaction([]))
+
+      assert {:ok, receipt} = Actions.dispatch(payload, opts)
+      assert Actions.verified_payer(payer_session(opts), receipt) == payer
+      assert {:ok, channel} = Store.get(store, @channel_id)
+
+      for conflicting <- [
+            %{channel | verified_payer: @payer},
+            %{channel | verified_payer: @payer, proof: Map.put(channel.proof, :verified_payer, payer)},
+            %{channel | verified_payer: nil, proof: Map.put(channel.proof, :verified_payer, @payer)}
+          ] do
+        assert :ok = Store.put(store, conflicting)
+        assert Actions.verified_payer(payer_session(opts), receipt) == nil
+      end
+    end
+
+    test "an open without a settlement proof still attests the payer", %{opts: opts, store: store} do
+      payer = SubscriptionHelpers.root_address()
+      opts = Keyword.put(opts, :payer, payer)
+      {:ok, payload} = Payload.parse(Map.put(open_payload(50), "transaction", keychain_transaction([])))
+
+      assert {:ok, receipt} = Actions.handle(%{payload | signature: nil}, opts)
+      assert {:ok, %Channel{proof: nil}} = Store.get(store, @channel_id)
+      assert Actions.verified_payer(payer_session(opts), receipt) == payer
+    end
+
+    test "an inline key authorization bound to another account does not authenticate the payer", %{
+      opts: opts,
+      store: store
+    } do
+      payer = SubscriptionHelpers.root_address()
+      {:ok, payer_bytes} = Address.validate(payer)
+      {:ok, other_bytes} = Address.validate(@payer)
+      # Optional trailing fields in wire order: witness, isAdmin, account.
+      bound_to = &Map.put(open_payload(50), "transaction", keychain_transaction(extra_trailing: [<<>>, &1]))
+
+      sourced =
+        Keyword.merge(opts,
+          payer: payer,
+          credential_source: MPP.DID.evm_did(payer, 42_431),
+          rpc_url: "https://moderato.invalid",
+          req_options: [plug: {Req.Test, __MODULE__}]
+        )
+
+      # The inline authorization is refused, and the key is not active on chain either.
+      stub_access_key(1)
+      preflight = Keyword.put(sourced, :verify_open, fn _, _ -> flunk("funded before payer authentication") end)
+
+      assert {:error, %Errors{detail: "credential source is not authenticated by the opening transaction"}} =
+               Actions.dispatch(bound_to.(other_bytes), preflight)
+
+      assert :not_found = Store.get(store, @channel_id)
+
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("looked up a key the inline authorization covers") end)
+      assert {:ok, receipt} = Actions.dispatch(bound_to.(payer_bytes), sourced)
+      assert Actions.verified_payer(payer_session(sourced), receipt) == payer
+    end
+
     test "a sourceless keychain open without an RPC URL succeeds without attesting a payer", %{opts: opts} do
       payload = Map.put(open_payload(50), "transaction", keychain_transaction(nil))
       opts = Keyword.put(opts, :payer, SubscriptionHelpers.root_address())

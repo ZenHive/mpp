@@ -15,6 +15,17 @@ Per-task history (acceptance criteria, scoring, decision notes) lives in `roadma
 - **Client per-challenge decline reasons** (mppx #1584, mpp-rs #878). `MPP.Client.PaymentProvider` adds an optional `rejection_reason/2` callback, and `MPP.Client.SelectionPolicy`, `MPP.Client.Req`, and `MPP.Client.MCP` report sanitized, 512-codepoint-bounded per-challenge decline reasons (with `Available:` providers when no method matches). `MPP.Client.MCP.call/3` now returns `{:error, {:no_supported_challenge, message}}` instead of `{:error, :no_supported_challenge}` when no offered challenge is payable.
 - **Stripe PaymentIntent analytics metadata** (mppx, mpp-rs #615/#617). `MPP.Methods.Stripe` now sends `machine_payment`, `mpp_sdk` (`mpp-elixir/<version>`), and `mpp_intent` (plus `mpp_challenge_id` when present), dropping `mpp_version`, `mpp_is_mpp`, and `mpp_server_id`.
 - **Tempo sponsored partial-shortfall swaps** (mppx #1031, mpp-rs #566). `MPP.Methods.Tempo` accepts sponsored swap legs with `0 < amountOut <= amount` while still requiring the transfer leg to pay the full charge amount.
+- **Tempo client gas token for MACH-funded charges** (mppx #1549 / #1551, mpp-rs #857 / #858). When no default fee token covers the estimated gas budget, `MPP.Client.Providers.Tempo` pays gas in the one with the largest balance instead of the first funded one. pathUSD is the fallback only when its own balance could not be read or nothing is funded; a pathUSD balance read as zero gives way to the first token whose balance could not be read.
+- **Tempo client charge checks** (mppx #1035). `MPP.Client.Providers.Tempo` checks the chain pin before the currency allowlist, recipient allowlist and spending caps, so a challenge failing several of them reports `:chain_id_mismatch`. An integer `:max_atomic_amount`, or a `:max_amount` that converts to 2^256 base units or more, is `{:error, {:invalid_config, key}}`, as string `:max_atomic_amount` values already were. An unsponsored charge whose challenge expires while the payment is simulated and built returns `{:error, :payment_expired}`.
+- **`MPP.Session.Channel` has a `verified_payer` field.** The payer authenticated at open is no longer stored as `:verified_payer` inside `proof`, so it is kept when a channel has no settlement proof or a custom store persists a fixed proof schema. Custom stores that map channel fields to columns need to persist the new field. `Channel.upgrade/1` moves the value for channels stored by 0.29.0 when it equals the channel's `payer`.
+
+### Fixed
+
+- `MPP.Client.Providers.Tempo` returns `{:error, {:invalid_config, key}}` instead of raising `ArgumentError` when the pre-signing simulation is given a `:nonce_key` or `:valid_before` that is not a non-negative integer.
+
+### Upgrade notes
+
+- **Rolling deploys from 0.28.x or earlier with a shared Tempo store.** Since 0.29.0 `MPP.Methods.Tempo.PaymentReplay` saves a settled charge's recovery record as a `{receipt, payer}` tuple where earlier releases saved the bare receipt. New nodes read both formats. A node still on an earlier release does not recognize the tuple, so a client that resends an already settled credential to it does not recover its receipt until that node is upgraded.
 
 ## [0.29.0] — 2026-12-19
 

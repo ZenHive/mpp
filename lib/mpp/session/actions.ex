@@ -177,7 +177,7 @@ defmodule MPP.Session.Actions do
          true <- extensions["challengeId"] == opts[:challenge_id],
          {:ok, %Channel{channel_id: ^id} = channel} <- Store.get(store(opts), id),
          :ok <- verify_binding(channel, opts) do
-      verified_payer(channel)
+      attested_payer(channel)
     else
       _ -> nil
     end
@@ -246,18 +246,16 @@ defmodule MPP.Session.Actions do
     end
   end
 
-  # Keep the opening attestation with the stored proof across voucher
-  # replacements. Channels created without one cannot attest a payer.
-  defp remember_payer(%Channel{proof: proof} = channel, sender) when is_map(proof) and is_binary(sender) do
+  # Channels opened without an authenticated sender cannot attest a payer.
+  defp remember_payer(channel, sender) do
     if Address.equal?(sender, channel.payer),
-      do: %{channel | proof: Map.put(proof, :verified_payer, channel.payer)},
+      do: %{channel | verified_payer: channel.payer},
       else: channel
   end
 
-  defp remember_payer(channel, _sender), do: channel
-
-  defp verified_payer(%Channel{payer: payer, proof: %{verified_payer: payer}}), do: payer
-  defp verified_payer(_channel), do: nil
+  # A stored attestation that names another account attests nobody.
+  defp attested_payer(%Channel{payer: payer, verified_payer: payer}), do: payer
+  defp attested_payer(_channel), do: nil
 
   defp handle_top_up(payload, opts) do
     with {:ok, current} <- fetch_live_channel(payload, opts),
@@ -700,15 +698,9 @@ defmodule MPP.Session.Actions do
       true ->
         proof = settlement_proof(payload, opts)
 
-        with {:ok, channel} <- apply_voucher(channel, payload.cumulative_amount, proof) do
+        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof) do
           maybe_spend(channel, request_amount(opts))
         end
-    end
-  end
-
-  defp apply_voucher(channel, amount, proof) do
-    with {:ok, updated} <- Channel.apply_voucher(channel, amount, proof) do
-      {:ok, remember_payer(updated, verified_payer(channel))}
     end
   end
 
@@ -731,7 +723,7 @@ defmodule MPP.Session.Actions do
         {:error, Errors.new(:amount_exceeds_deposit, "close voucher amount exceeds deposit")}
 
       payload.cumulative_amount > channel.cumulative_amount ->
-        with {:ok, channel} <- apply_voucher(channel, payload.cumulative_amount, proof) do
+        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof) do
           Channel.close(channel)
         end
 

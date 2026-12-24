@@ -19,6 +19,8 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
 
   @default_rpc_url "https://rpc.moderato.tempo.xyz"
   @chain_id 42_431
+  # Supported by the machine-token route, so the RPC chain check is what refuses it.
+  @mainnet_chain_id 4217
   @alpha_usd "0x20c0000000000000000000000000000000000001"
   @hmac_secret "test-hmac-secret-for-tempo-machine-token-client"
   @realm "tempo-machine-token-client.example.com"
@@ -97,9 +99,9 @@ defmodule MPP.Client.Providers.TempoMachineTokenIntegrationTest do
       recipient
       |> machine_token_config(rpc_url)
       |> request_challenge!()
-      |> put_challenge_chain_id(1)
+      |> put_challenge_chain_id(@mainnet_chain_id)
 
-    assert {:error, {:rpc_chain_id_mismatch, 1, @chain_id}} =
+    assert {:error, {:rpc_chain_id_mismatch, @mainnet_chain_id, @chain_id}} =
              TempoProvider.pay(challenge, %{
                private_key: String.duplicate("11", 32),
                rpc_url: rpc_url

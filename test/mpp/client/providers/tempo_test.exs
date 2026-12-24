@@ -4,6 +4,7 @@ defmodule MPP.Client.Providers.TempoTest do
   alias MPP.Challenge
   alias MPP.Client.MultiProvider
   alias MPP.Client.Providers.Tempo
+  alias MPP.Client.Providers.Tempo.Simulation
   alias MPP.Client.Spend
   alias MPP.Client.Transport
   alias MPP.Expires
@@ -914,20 +915,36 @@ defmodule MPP.Client.Providers.TempoTest do
       assert balance_reads() == [@mach, @ousd, @usdc_e]
     end
 
-    test "pays gas in the first funded fee token when none covers the gas budget" do
-      stub_balances(4217, %{@mach => 10_000_000, @ousd => 0, @usdc_e => 5, @path_usd => 7})
+    # Vectors of refs/mpp-rs/src/client/tempo/charge/mod.rs
+    # `test_mach_charge_falls_back_to_largest_funded_token`,
+    # `test_mach_charge_skips_path_usd_fallback_read_as_zero` and
+    # `test_mach_charge_keeps_funded_token_over_unread_token`.
+    test "pays gas in the largest balance below the budget, or an unread token when pathUSD reads as zero" do
+      for {ousd, usdc_e, path_usd, expected} <- [
+            {1, 0, 5, @path_usd},
+            {0, 7, 5, @usdc_e},
+            {5, 0, 5, @ousd},
+            {:error, 0, 0, @ousd},
+            {0, :error, 0, @usdc_e},
+            {:error, :error, 0, @ousd},
+            {:error, 5, 0, @usdc_e},
+            {:error, 0, 1, @path_usd},
+            {1, :error, 0, @ousd},
+            {1, :error, 1, @ousd},
+            {1, :error, 10_000, @path_usd},
+            {1, 0, :error, @path_usd},
+            {:error, 0, :error, @path_usd},
+            {:error, :error, :error, @path_usd}
+          ] do
+        stub_balances(4217, %{@mach => 10_000_000, @ousd => ousd, @usdc_e => usdc_e, @path_usd => path_usd})
 
-      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @usdc_e
+        assert {{ousd, usdc_e, path_usd}, fee_token_paid([currency: @token, method_details: @mach_route], @mainnet)} ==
+                 {{ousd, usdc_e, path_usd}, expected}
+      end
     end
 
     test "falls back to pathUSD when no fee token is funded" do
       stub_balances(4217, %{@mach => 10_000_000, @ousd => 0, @usdc_e => 0, @path_usd => 0})
-
-      assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @path_usd
-    end
-
-    test "prefers pathUSD over a token below the gas budget when another balance cannot be read" do
-      stub_balances(4217, %{@mach => 10_000_000, @ousd => :error, @usdc_e => 5, @path_usd => 0})
 
       assert fee_token_paid([currency: @token, method_details: @mach_route], @mainnet) == @path_usd
     end
@@ -990,6 +1007,38 @@ defmodule MPP.Client.Providers.TempoTest do
 
       assert {:error, {:currency_not_allowed, @token}} = Tempo.pay(challenge(), capped(%{currencies: []}))
       refute Tempo.supports_challenge?(challenge(), capped(%{currencies: [@path_usd]}))
+    end
+
+    test "reports a chain pin mismatch before the currency, recipient and cap checks" do
+      other_chain = challenge(method_details: %{"chainId" => 1})
+
+      config =
+        capped(%{currencies: [@path_usd], max_atomic_amount: 1, expected_recipients: [@split_recipient]})
+
+      assert Tempo.pay(other_chain, config) == {:error, {:chain_id_mismatch, @chain_id, 1}}
+      assert Tempo.rejection_reason(other_chain, config) == "chain ID mismatch: expected #{@chain_id}, got 1"
+    end
+
+    test "bounds integer, string and display-unit caps to uint256" do
+      max = 2 ** 256 - 1
+
+      for caps <- [
+            %{max_atomic_amount: max},
+            %{max_atomic_amount: "#{max}"},
+            %{max_amount: "#{max}", decimals: 0}
+          ] do
+        assert Tempo.supports_challenge?(challenge(), capped(caps))
+      end
+
+      for value <- [max + 1, "#{max + 1}"] do
+        assert Tempo.pay(challenge(), capped(%{max_atomic_amount: value})) ==
+                 {:error, {:invalid_config, :max_atomic_amount}}
+      end
+
+      for {value, decimals} <- [{"#{max + 1}", 0}, {"#{max}", 1}] do
+        assert Tempo.pay(challenge(), capped(%{max_amount: value, decimals: decimals})) ==
+                 {:error, {:invalid_config, :max_amount}}
+      end
     end
 
     test "pays a charge at the caps in an allowlisted currency" do
@@ -1176,6 +1225,29 @@ defmodule MPP.Client.Providers.TempoTest do
 
       assert {:error, {:simulation_failed, %Req.TransportError{reason: :econnrefused}}} =
                Tempo.pay(challenge(), config)
+    end
+
+    test "a nonce_key or valid_before that is not a non-negative integer is an error, not a raise" do
+      stub_simulation(%{"result" => "0x"}, fn _params -> flunk("simulated with an invalid config") end)
+
+      for key <- [:nonce_key, :valid_before], value <- ["1", 1.5, -1, :max] do
+        opts = [{key, value}, rpc_url: "https://moderato.invalid", req_options: [plug: {Req.Test, __MODULE__}]]
+        assert Simulation.check([], @recipient, opts) == {:error, {:invalid_config, key}}
+
+        assert Tempo.pay(%{challenge() | expires: nil}, Map.put(provider_config(), key, value)) ==
+                 {:error, {:invalid_config, key}}
+      end
+    end
+
+    test "refuses an unsponsored charge whose challenge expires during the simulation" do
+      expires = DateTime.shift(DateTime.utc_now(), second: 1)
+
+      stub_simulation(%{"result" => "0x"}, fn _params ->
+        Process.sleep(max(DateTime.diff(expires, DateTime.utc_now(), :millisecond), 0) + 5)
+      end)
+
+      assert Tempo.pay(challenge(expires: DateTime.to_iso8601(expires)), provider_config()) ==
+               {:error, :payment_expired}
     end
 
     test "a sponsored charge leaves the fee token empty without reading a balance" do
