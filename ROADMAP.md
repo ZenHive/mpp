@@ -75,17 +75,17 @@
 | Task 181 `[P]` | ⬜ | 🎁 **tempo** · Accept Tempo Zone payments on the charge method [D:8/B:5/U:3 → Eff:0.5?] ⚠️ |
 | Task 182 `[P]` | ⬜ | 🎁 **session** · Accept TIP-1166 configurable account vouchers on Tempo sessions [D:7/B:4/U:3 → Eff:0.5?] ⚠️ |
 | Task 183 `[P]` | ✅ | 🎁 **evm** · x402 facilitator: read GET /supported and the facilitator-published payTo [D:3/B:3/U:2 → Eff:0.83?] ⚠️ |
-| Task 184 `[P]` | ✅ | 🎁 **core-protocol** · Read and write Payment challenge headers by the core grammar [D:5/B:6/U:5 → Eff:1.1] 📋 |
-| Task 185 `[P]` | ✅ | 🎁 **core-protocol** · Core-spec request checks: one Payment credential, body digest binding, secret length at the library API [D:4/B:5/U:4 → Eff:1.12] 📋 |
-| Task 186 | ✅ | 🎁 **tempo** · Tempo charge memo rules from the charge draft: memo-less pull, methodDetails.memo on the client, inclusion check before broadcast [D:5/B:4/U:3 → Eff:0.7] ⚠️ |
-| Task 187 `[P]` | ✅ | 🎁 **client-sdk** · Client payment limits and budgets on the payment transports [D:5/B:6/U:4 → Eff:1.0] 📋 |
-| Task 188 `[P]` | ✅ | 🎁 **transport-ws** · Bound the wait for a receipt in the WebSocket client state machine [D:3/B:4/U:3 → Eff:1.17] 📋 |
-| Task 189 | ⬜ | 🎁 **evm** · x402 exact on Solana, with a solana/charge offer beside it [D:6/B:3/U:2 → Eff:0.42] ⚠️ |
-| Task 190 | ⬜ | 🎁 **additional-methods** · Implement the nearintents/session intent [D:8/B:3/U:2 → Eff:0.31] ⚠️ |
-| Task 191 | ✅ | 🎁 **core-protocol** · Check the on-chain receipt before reporting a failed Tempo simulation as retryable [D:4/B:5/U:4 → Eff:1.12] 📋 |
-| Task 192 | ✅ | 🎁 **core-protocol** · 🐛 Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields [D:3/B:5/U:4 → Eff:1.5] 🚀 |
-| Task 193 | ⬜ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38] 📋 |
-| Task 194 | ⬜ | 🎁 **core-protocol** · Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83] ⚠️ |
+| Task 184 `[P]` | ✅ | 🎁 **core-protocol** · Read and write Payment challenge headers by the core grammar [D:5/B:6/U:5 → Eff:1.1?] 📋 |
+| Task 185 `[P]` | ✅ | 🎁 **core-protocol** · Core-spec request checks: one Payment credential, body digest binding, secret length at the library API [D:4/B:5/U:4 → Eff:1.12?] 📋 |
+| Task 186 | ✅ | 🎁 **tempo** · Tempo charge memo rules from the charge draft: memo-less pull, methodDetails.memo on the client, inclusion check before broadcast [D:5/B:4/U:3 → Eff:0.7?] ⚠️ |
+| Task 187 `[P]` | ✅ | 🎁 **client-sdk** · Client payment limits and budgets on the payment transports [D:5/B:6/U:4 → Eff:1.0?] 📋 |
+| Task 188 `[P]` | ✅ | 🎁 **transport-ws** · Bound the wait for a receipt in the WebSocket client state machine [D:3/B:4/U:3 → Eff:1.17?] 📋 |
+| Task 189 | ⬜ | 🎁 **evm** · x402 exact on Solana, with a solana/charge offer beside it [D:6/B:3/U:2 → Eff:0.42?] ⚠️ |
+| Task 190 | ⬜ | 🎁 **additional-methods** · Implement the nearintents/session intent [D:8/B:3/U:2 → Eff:0.31?] ⚠️ |
+| Task 191 | ✅ | 🎁 **core-protocol** · Check the on-chain receipt before reporting a failed Tempo simulation as retryable [D:4/B:5/U:4 → Eff:1.12?] 📋 |
+| Task 192 | ✅ | 🎁 **core-protocol** · 🐛 Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields [D:3/B:5/U:4 → Eff:1.5?] 🚀 |
+| Task 193 | ⬜ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38?] 📋 |
+| Task 194 | ⬜ | 🎁 **core-protocol** · Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83?] ⚠️ |
 | Task 195 | ⬜ | 🎁 **tempo** · Tie Tempo charge settlement to the signed transaction's own hash and to a challenge [D:4/B:3/U:2 → Eff:0.62] ⚠️ |
 | Task 197 | ✅ | 🎁 **core-protocol** · Port the three private hardening items from the 2026-12-09 upstream sweep [D:5/B:8/U:7 → Eff:1.5] 🚀 |
 | Task 199 | ✅ | 🎁 **core-protocol** · Per-request body digest route option [D:6/B:7/U:6 → Eff:1.08] 📋 |

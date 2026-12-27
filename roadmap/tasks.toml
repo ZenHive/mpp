@@ -3380,7 +3380,6 @@ acceptance_criteria = ["MPP.Methods.USDC accepts the Stacks USDCx/SIP-010 direct
 out_of_scope = ["EVM and Solana USDC profiles (Task 80)", "Circle Gateway Transfer profile (its own task)"]
 touches = ["mix.exs", "lib/mpp/methods/usdc.ex", "lib/mpp/methods/stacks.ex", "test/mpp/methods/usdc_test.exs", "test/mpp/methods/usdc_integration_test.exs"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = """
 Split out of Task 80 on 2026-09-16 (review: four live environments in one dispatch cycle is not reviewable as one diff). Stacks is a new chain with no primitives in this repo or its deps, so this profile is its own implement-review-land cycle on top of the `usdc` acceptance surface Task 80 ships for EVM and Solana.
 
@@ -4492,7 +4491,6 @@ title = "Implement the solana/subscription intent"
 scores = { d = 7, b = 4, u = 2 }
 acceptance_criteria = ["Activation and renewal verify per the spec's normative requirements, each cited by spec section", "Devnet :integration tests pin one successful activation, one renewal and one relevant rejection, flunking loudly without the Solana fixtures", "Single-use and period-claim semantics match the existing subscription methods (tests)"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "mpp-specs #310 (61f9c31) adds a solana/subscription intent (refs/mpp-specs/specs/methods/solana/). We implement Solana charge only (MPP.Methods.Solana). Implement the intent per the spec, reusing MPP.Intents.Subscription and the subscription store pattern of the Tempo/Stripe subscription methods. Authority: the spec text plus live devnet behavior."
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
@@ -4521,7 +4519,6 @@ title = "Session server accounting features from mppx"
 scores = { d = 6, b = 3, u = 1 }
 acceptance_criteria = ["Each ported feature is opt-in, defaults preserve current behavior (regression tests)", "Wire shapes match refs/mppx (cited)", "Features not ported are listed with the reason in the delivery"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "Opt-in mppx session server features we lack: reusable session challenges charged per request (#1063 97eb961, #1064 22c96ac), idempotent charge()/credit() and settlement within spend (#1070 00d3894), scheduled close supervision (#1076 908af47), voucherStateMaxAge (#1062 13a9035). Port only what a consumer of MPP.Session needs; scope each against refs/mppx/src/tempo/session/server/ and the mpp-rs equivalents where they exist."
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
@@ -4800,7 +4797,6 @@ markers = ["parallel"]
 acceptance_criteria = ["A Tempo charge route configured with zones advertises them in the challenge method details and accepts a `zone` credential whose withdrawal settled the charge on Tempo, verified against the Zone portal's settlement (wire shape and checks match refs/mppx src/tempo/internal/zone.ts + src/tempo/server/Charge.ts and refs/mpp-rs src/protocol/methods/tempo/zone.rs + method/zone_credential.rs, cross-checked where they agree)", "One settlement pays once: a transfer sent by a Zone portal counts only through its `zone` credential and is refused as a `hash` credential (mppx #1309), and the dedup claim is shared between both paths (test)", "A `zone` credential for an expired challenge is refused unless the route opted into the grace option and the challenge was issued with it; the grace window and marker match the references (mppx #1313, mpp-rs #734)", "One real Zone payment and one relevant real rejection are pinned as `:integration` tests against a live Tempo network; missing credentials flunk with the exact `export` lines", "Routes without zones behave as today; existing Tempo tests and the mutation ledger stay green"]
 out_of_scope = ["Client-side Zone payments in MPP.Client.Providers.Tempo (withdrawal, fee caps, resume of a pending withdrawal: mppx #1310 / #1313)"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "Both reference SDKs accept Tempo Zone payments on the charge method: mppx #1216 with the follow-up fixes #1284, #1309, #1310, #1313, and mpp-rs #734 (5c45d7b). A client pays from a Zone balance; the Zone portal withdraws to Tempo and the server verifies the new `zone` credential against that settlement. MPP.Methods.Tempo has no Zone support, so a mppx or mpp-rs client paying from a Zone cannot pay our routes. Port the server side: zones in the challenge method details, the `zone` payload type, settlement verification, single redemption across the `zone` and `hash` paths, and the opt-in expiry grace. Read both references at pickup and verify every wire-format constant against both. Premise unverified, confirm before building on it: that a Zone portal is reachable on Moderato for the live tests; if it exists only on mainnet, say so in the delivery and pin the live tests there."
 created_at = "2026-11-20"
 scored_at = "2026-11-20"
@@ -4815,7 +4811,6 @@ scores = { d = 7, b = 4, u = 3 }
 markers = ["parallel"]
 acceptance_criteria = ["A Tempo session route that opts in advertises `configurableVouchers` and accepts a voucher signed under a TIP-1166 configurable account, verified against the channel's opening commitment (layout and checks match refs/mpp-rs src/protocol/methods/tempo/configurable_account.rs, precompile_voucher.rs and session_method/)", "The channel record stores the opening commitment and a voucher that does not match it is rejected with the session's existing verification error (test)", "MPP.Methods.Tempo.SessionPayer.recover/2 authenticates configurable-account-signed inline keyAuthorization on keychain opens (exact chain_id, account nil or equal to payer, secp256k1/P-256/WebAuthn owner approvals verified against pending config commitment, retryable 503 on read failure per mpp-rs #884)", "Routes that do not opt in accept and reject exactly what they do today", "One live success and one relevant live rejection are pinned as `:integration` tests on Moderato; missing credentials flunk with the exact `export` lines"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "mpp-rs #731 (8cc8280) adds TIP-1166 configurable account vouchers for TIP-1034 sessions: servers opt in (`SessionMethod::with_configurable_vouchers`, advertised as `configurableVouchers`), track each channel's `opening_commitment`, and check a configurable voucher against it; defaults are unchanged. Our Tempo session path verifies only the existing voucher forms. Port the server side behind an explicit opt-in. As of 2026-11-20 only mpp-rs implements this (no counterpart in refs/mppx/src), so there is a single reference: check mppx again at pickup and verify the signature and commitment layout against the TIP-1166 specification and a live Moderato call, not against mpp-rs alone. 2026-11-25 sdk-delta-watch: mppx now implements this too (#1307 98d110b), so it is no longer mpp-rs only. Beyond mpp-rs, mppx authenticates an open transaction signed by a configurable account against the on-chain config commitment (refs/mppx/src/tempo/session CredentialVerification.ts verifyConfigurableTransactionPayer, SponsorshipLimit.ts), accepts the first voucher under either a zero commitment or the descriptor salt before the open lands, passes the voucher signer and opening commitment to close authorization, and enforces low-s on owner approvals (#1345 db173d9). mpp-rs also accepts P-256 and WebAuthn primitive vouchers on a zero snapshot; MPP.Session.Voucher accepts 65-byte secp256k1 only. Cover the configurable-account open payer in the acceptance tests. 2026-12-19 sdk-delta-watch: mpp-rs #884 (a4e923a, refs/mpp-rs/src/protocol/methods/tempo/session_method/precompile.rs:707-814) also authenticates configurable-account-signed inline keyAuthorization on keychain opens (rejecting PQ types and wildcard chain_id 0); include this in MPP.Methods.Tempo.SessionPayer.recover/2 alongside direct configurable-account open txs (note direct tx sigs also need onchain_tempo or raw 0x76 signature decoding)."
 created_at = "2026-11-20"
 scored_at = "2026-11-20"
@@ -4943,7 +4938,6 @@ title = "x402 exact on Solana, with a solana/charge offer beside it"
 scores = { d = 6, b = 3, u = 2 }
 acceptance_criteria = ["MPP.X402 parses and offers Solana exact payment requirements (CAIP-2 solana network ids) and MPP.X402.Plug settles them through the configured facilitator", "A route can offer a native solana/charge challenge beside the x402 Solana exact requirement, as refs/mppx Negotiator does", "A devnet :integration test settles one x402 Solana exact payment through a real facilitator; missing credentials flunk with setup instructions", "EVM exact behaviour unchanged"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "mppx #1348 (66dc9ff, refs/mppx/src/integrations/x402/Solana.ts and Negotiator.ts) offers a native solana/charge challenge beside an x402 Solana exact requirement, settled through the x402 facilitator with the facilitator as fee payer. Our x402 support is EVM only (lib/mpp/x402.ex and lib/mpp/x402/headers.ex accept the eip155 network prefix); native solana/charge exists separately in lib/mpp/methods/solana.ex over our own RPC. Read the x402 Solana exact scheme from the provider's own specification and the mppx code, observe a real facilitator response before fixing shapes, and reuse onchain_solana for transaction handling."
 created_at = "2026-11-24"
 scored_at = "2026-11-24"
@@ -4957,7 +4951,6 @@ title = "Implement the nearintents/session intent"
 scores = { d = 8, b = 3, u = 2 }
 acceptance_criteria = ["open, voucher, topUp and close follow refs/mpp-specs/specs/methods/nearintents/draft-nearintents-session-00.md, including the session problem types", "Every action signature verifies per NEP-413 over the JCS message with the draft's domain string; vectors are derived from the draft or a reference implementation, not self-built", "Deposit verification and single-use hash rules are shared with the charge method; a late deposit claim after challenge expiry is handled as the draft says", "Close and idle timeout refund funded minus spent to the payer's Intents account", "A live :integration test opens, pays by voucher and closes one session against 1Click; missing credentials flunk with setup instructions"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = "mpp-specs #395 (a6af5c1) adds draft-nearintents-session-00. The server issues an EXACT_OUTPUT 1Click quote into the merchant's Intents account; the client deposits and sends open with the deposit hash, an Ed25519 session key and a first cumulative voucher. Vouchers are checked locally by signature only; topUp pays a fresh funding quote into the same reference; close refunds the unspent remainder by an Intents transfer, also on idle timeout. Each action is signed over a JCS message (domain mpp-nearintents-session-v1, realm, action fields) using NEP-413. We implement nearintents charge only (lib/mpp/methods/near_intents.ex). Build on MPP.Session and the existing charge verification; fetch NEP-413 and the 1Click API docs rather than encoding the Borsh layout from memory, and check whether either reference SDK ships the intent before pinning vectors."
 created_at = "2026-11-24"
 scored_at = "2026-11-24"
@@ -5029,7 +5022,6 @@ depends_on = [192]
 acceptance_criteria = ["After `MPP.Plug` accepts a native credential the conn carries one documented accepted-payment struct holding the receipt, the parsed credential (echoed challenge included), the server-side intent the route was configured with (charge, session or subscription), the method module, the realm and the transport; a test reads amount, currency, recipient and `method_details` from it without touching the route config", "`conn.assigns.mpp_receipt` is still assigned and equals the struct's receipt", "MCP, bare JSON-RPC and WebSocket handlers can receive the same struct; existing one-argument handlers keep working unchanged (regression test per transport)", "On the x402 path the struct is present too and exposes the matched payment requirements (scheme, network, asset, amount, payTo) and the facilitator settle response; `conn.assigns.x402_settlement` stays as it is", "Nothing is assigned or passed when verification, the single-use claim or the x402 settle fails", "The struct carries no server-only secret: a test with a `method_config` holding a secret key asserts the key is not reachable from it", "Documented in the `MPP.Plug`, `MPP.Mcp` and `MPP.Transports.JsonRpc` moduledocs and the README; CLAUDE.md module map lists the new module"]
 out_of_scope = ["A sink / callback invoked by mpp on acceptance (separate task that depends on this one)", "Deriving the verified payer: that is Task 157 'Expose the verified payer on payment success'. Leave a place for it in the struct and do not populate a payer from the unverified `credential.source` here", "Session and subscription state beyond what the receipt and the intent already carry"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = """
 A handler behind mpp can see that a payment was accepted but not what was paid. Evidence read 2026-11-26 on `542f752`:
 
@@ -5061,7 +5053,6 @@ depends_on = [193]
 acceptance_criteria = ["A documented behaviour with one callback receives the accepted-payment value of Task 193; it is configured explicitly per route / per call (no `Application.get_env`), and with no sink configured every existing test passes unchanged", "The sink runs exactly once per accepted payment, synchronously and before the protected handler, on the HTTP Plug, MCP, bare JSON-RPC and WebSocket transports and on the x402 settle path; a test per call site counts invocations, including a replayed credential (zero invocations)", "Each session action that changes channel state (open, top-up, voucher, per-request spend, close) invokes the sink with the action and the channel's cumulative figures", "The out-of-request subscription functions invoke it for each newly paid period (`MPP.Methods.Tempo.Subscription.authorize/2` and `renew/2`, `MPP.Methods.Stripe.Subscription.process_invoice/3`), with the period index, and do not invoke it again when the period was already recorded", "Sink failure follows the decision recorded at the top of the body: tests cover a sink that returns an error, one that raises and one that exceeds its time bound, for a pull credential whose transaction mpp already broadcast and for a push credential", "The value passed to the sink carries a stable idempotency key, documented per intent, so a sink can deduplicate a retried delivery", "Moduledoc states the delivery guarantee honestly: what happens when the node dies between payment and sink call, and that mpp does not redeliver"]
 out_of_scope = ["Any ledger, journal, persistence or retry queue inside mpp: the sink is a hook, the consumer owns storage", "The accepted-payment struct itself (Task 193 'Hand the protected handler one accepted-payment value with the payment's authoritative terms')", "Refunds, sponsored-gas cost and provider fees: mpp does not know them today", "Changing `[:mpp, :receipt]` telemetry (Task 192)"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = """
 OPEN DECISION (operator-owned; the orchestrator asks before dispatching): what does mpp do when the sink fails after the payment has moved?
   (a) Serve and report: the request proceeds, the failure is surfaced through a telemetry event and a log line, the consumer reconciles later.
@@ -5098,7 +5089,6 @@ acceptance_criteria = ["A sync or async send answer naming another hash never be
 out_of_scope = ["The Task 186 memo rules and broadcast record, which are done"]
 files_to_modify = ["lib/mpp/methods/tempo.ex", "lib/mpp/methods/tempo/broadcast.ex", "test/mpp/methods/tempo_test.exs", "test/mpp/methods/tempo/broadcast_test.exs", "test/mpp/methods/tempo_full_flow_test.exs"]
 assignee = "codex"
-model = "gpt-6-astra"
 body = """
 Two settlement inputs in MPP.Methods.Tempo are still taken on trust. Both came up in the Task 186 review and were left out of it because they need fixture rework across roughly 80 unit tests.
 

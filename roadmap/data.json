@@ -5148,7 +5148,6 @@
         80
       ],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "MPP.Methods.USDC accepts the Stacks USDCx/SIP-010 direct profile of draft-usdc-charge-00.md:355-399 alongside the EVM and Solana profiles delivered by Task 80, with profile exclusivity enforced (a credential for one profile is rejected under another, draft:258)",
         "USDC-specific native-asset identity, token-control (blocklist/pause, draft:923-939), replay and receipt requirements hold for the Stacks leg",
@@ -7029,7 +7028,6 @@
       "markers": [],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "Activation and renewal verify per the spec's normative requirements, each cited by spec section",
         "Devnet :integration tests pin one successful activation, one renewal and one relevant rejection, flunking loudly without the Solana fixtures",
@@ -7085,7 +7083,6 @@
       "markers": [],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "Each ported feature is opt-in, defaults preserve current behavior (regression tests)",
         "Wire shapes match refs/mppx (cited)",
@@ -7596,7 +7593,6 @@
       ],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "A Tempo charge route configured with zones advertises them in the challenge method details and accepts a `zone` credential whose withdrawal settled the charge on Tempo, verified against the Zone portal's settlement (wire shape and checks match refs/mppx src/tempo/internal/zone.ts + src/tempo/server/Charge.ts and refs/mpp-rs src/protocol/methods/tempo/zone.rs + method/zone_credential.rs, cross-checked where they agree)",
         "One settlement pays once: a transfer sent by a Zone portal counts only through its `zone` credential and is refused as a `hash` credential (mppx #1309), and the dedup claim is shared between both paths (test)",
@@ -7631,7 +7627,6 @@
       ],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "A Tempo session route that opts in advertises `configurableVouchers` and accepts a voucher signed under a TIP-1166 configurable account, verified against the channel's opening commitment (layout and checks match refs/mpp-rs src/protocol/methods/tempo/configurable_account.rs, precompile_voucher.rs and session_method/)",
         "The channel record stores the opening commitment and a voucher that does not match it is rejected with the session's existing verification error (test)",
@@ -7886,7 +7881,6 @@
       "markers": [],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "MPP.X402 parses and offers Solana exact payment requirements (CAIP-2 solana network ids) and MPP.X402.Plug settles them through the configured facilitator",
         "A route can offer a native solana/charge challenge beside the x402 Solana exact requirement, as refs/mppx Negotiator does",
@@ -7915,7 +7909,6 @@
       "markers": [],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "open, voucher, topUp and close follow refs/mpp-specs/specs/methods/nearintents/draft-nearintents-session-00.md, including the session problem types",
         "Every action signature verifies per NEP-413 over the JCS message with the draft's domain string; vectors are derived from the draft or a reference implementation, not self-built",
@@ -8032,7 +8025,6 @@
         192
       ],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "After `MPP.Plug` accepts a native credential the conn carries one documented accepted-payment struct holding the receipt, the parsed credential (echoed challenge included), the server-side intent the route was configured with (charge, session or subscription), the method module, the realm and the transport; a test reads amount, currency, recipient and `method_details` from it without touching the route config",
         "`conn.assigns.mpp_receipt` is still assigned and equals the struct's receipt",
@@ -8071,7 +8063,6 @@
         193
       ],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "A documented behaviour with one callback receives the accepted-payment value of Task 193; it is configured explicitly per route / per call (no `Application.get_env`), and with no sink configured every existing test passes unchanged",
         "The sink runs exactly once per accepted payment, synchronously and before the protected handler, on the HTTP Plug, MCP, bare JSON-RPC and WebSocket transports and on the x402 settle path; a test per call site counts invocations, including a replayed credential (zero invocations)",
@@ -8109,7 +8100,6 @@
       "markers": [],
       "depends_on": [],
       "assignee": "codex",
-      "model": "gpt-6-astra",
       "acceptance_criteria": [
         "A sync or async send answer naming another hash never becomes the receipt reference or a claimed hash; the chosen behaviour (reject, or look up by the computed hash) is tested for both send modes",
         "A type=hash credential verified without challenge_id and realm is rejected with a specific error before any RPC call",
