@@ -109,6 +109,32 @@ defmodule MPP.Session.Actions do
   dispatching (`MPP.Methods.XRPL.Session`) pass `verify_channel_state:
   :already_verified`.
 
+  `:voucher_state_max_age_ms` (method-config `"voucher_state_max_age_ms"`,
+  default `0`) accepts a voucher within the stored deposit against channel state
+  verified at most that many milliseconds ago, without waiting for a fresh read.
+  A successful `open` or `topUp` counts as such a verification.
+  Once that state is older than five seconds the voucher also starts a read in
+  the background: a pending close it finds is recorded, so later vouchers are
+  rejected, and a read that keeps failing lets the state age out, after which
+  vouchers wait for the escrow again. A payer can withdraw only after the
+  escrow's close grace period (900 seconds on Tempo), so keep the age well below
+  it (mppx `voucherStateMaxAge`,
+  `refs/mppx/src/tempo/session/server/Session.ts:792-803`).
+
+  `"retain_vouchers" => true` in the method config keeps up to 16 superseded voucher
+  signatures on an escrow-backed channel, so `MPP.Session.Settlement` can settle one
+  that `spent` covers. By default only the highest voucher is kept.
+
+  `"reusable_challenges" => true` in the method config lets one session challenge
+  pay for later requests until it expires, each charged the route's own amount;
+  see `MPP.Verifier`.
+
+  `MPP.Session.Accounting` charges and credits channels outside a request,
+  `MPP.Session.Settlement` settles open channels within their spend, and
+  `MPP.Session.CloseSupervisor` answers on-chain close requests. Once credits are
+  in use, a `settle_close` callback must capture `max(spent, settled)` of the
+  channel it is given rather than the voucher's whole amount.
+
   `close` requires a settlement callback, passed as the `:settle_close` option
   or the server-only `"settle_close"` method-config key. Once the close voucher
   has been validated, `close` calls `settle.(payload, closing_channel, opts)`.
@@ -137,10 +163,10 @@ defmodule MPP.Session.Actions do
   alias MPP.Intents.Session
   alias MPP.Methods.Shared
   alias MPP.Methods.Tempo.AccountConfig
-  alias MPP.Methods.Tempo.MachineToken
   alias MPP.Methods.Tempo.SessionPayer
   alias MPP.Receipt
   alias MPP.Session.Channel
+  alias MPP.Session.ChannelErrors
   alias MPP.Session.Payload
   alias MPP.Session.Store
   alias MPP.Session.Voucher
@@ -149,6 +175,9 @@ defmodule MPP.Session.Actions do
   require Logger
 
   @type opts :: keyword()
+
+  # refs/mppx/src/tempo/session/server/Session.ts:790 `channelStateTtl` default
+  @background_read_after_ms 5_000
 
   @doc "Parse a session payload and apply the matching channel-state handler."
   @spec dispatch(map(), opts()) :: {:ok, Receipt.t()} | {:error, Errors.t()}
@@ -269,7 +298,9 @@ defmodule MPP.Session.Actions do
           {:error, Errors.new(:channel_closed, "channel is closed")}
 
         %Channel{} = channel ->
-          Channel.apply_verified_deposit(channel, verified.deposit, verified.settled)
+          channel
+          |> record_verified(now_ms(), opts)
+          |> Channel.apply_verified_deposit(verified.deposit, verified.settled)
       end)
     end
   end
@@ -310,6 +341,14 @@ defmodule MPP.Session.Actions do
       channel.chain_id != chain ->
         {:error, Errors.new(:credential_mismatch, "session chain does not match channel")}
 
+      # A store can be shared by routes with different terms
+      # (refs/mppx/src/tempo/session/server/CredentialVerification.ts:1194-1211).
+      not same_party?(channel.recipient, opts[:recipient]) ->
+        {:error, Errors.new(:credential_mismatch, "session recipient does not match channel")}
+
+      not same_party?(channel.token, opts[:token]) ->
+        {:error, Errors.new(:credential_mismatch, "session currency does not match channel")}
+
       xrpl_channel?(channel, escrow, chain, opts) ->
         :ok
 
@@ -320,6 +359,11 @@ defmodule MPP.Session.Actions do
         verify_source(channel.payer, opts)
     end
   end
+
+  # A route may leave the recipient to the open descriptor; it then has none to compare.
+  # XRPL channels hold classic addresses and `"XRP"`, which are not EVM addresses.
+  defp same_party?(_stored, nil), do: true
+  defp same_party?(stored, configured), do: stored == configured or Address.equal?(stored, configured)
 
   defp xrpl_channel?(%Channel{token: "XRP", escrow: nil}, nil, nil, opts), do: opts[:method_name] == "xrpl"
   defp xrpl_channel?(_channel, _escrow, _chain, _opts), do: false
@@ -372,14 +416,53 @@ defmodule MPP.Session.Actions do
   end
 
   defp maybe_refresh_channel_state(payload, opts) do
-    case Keyword.get(opts, :verify_channel_state) do
-      :already_verified ->
-        :ok
-
-      _verifier ->
-        with {:ok, _channel} <- refresh_channel_state(payload.channel_id, opts), do: :ok
+    if opts[:verify_channel_state] == :already_verified or accept_stored_state?(payload, opts) do
+      :ok
+    else
+      with {:ok, _channel} <- refresh_channel_state(payload.channel_id, opts), do: :ok
     end
   end
+
+  # refs/mppx/src/tempo/session/server/CredentialVerification.ts:830-848
+  # `canUseStoredChannelState`. The store update that accepts the voucher checks
+  # the deposit and any recorded close again.
+  defp accept_stored_state?(payload, opts) do
+    max_age = voucher_state_max_age(opts)
+
+    with true <- max_age > 0,
+         true <- is_function(opts[:verify_channel_state], 2),
+         {:ok, %Channel{onchain_verified_at: verified_at} = channel} when is_integer(verified_at) <-
+           fetch_live_channel(payload, opts),
+         age = now_ms() - verified_at,
+         true <- age <= max_age and payload.cumulative_amount <= channel.deposit do
+      if age > @background_read_after_ms, do: refresh_in_background(channel.channel_id, opts)
+      true
+    else
+      _ -> false
+    end
+  end
+
+  # refs/mppx/src/tempo/session/server/CredentialVerification.ts:1468
+  # `recordOnChainReadInBackground`
+  defp refresh_in_background(channel_id, opts) do
+    {:ok, _pid} =
+      Task.start(fn ->
+        with {:error, %Errors{detail: detail}} <- refresh_channel_state(channel_id, opts) do
+          Logger.warning("MPP.Session.Actions: background channel-state read rejected channel #{channel_id}: #{detail}")
+        end
+      end)
+
+    :ok
+  end
+
+  defp voucher_state_max_age(opts) do
+    case Keyword.get(opts, :voucher_state_max_age_ms) do
+      max_age when is_integer(max_age) and max_age > 0 -> max_age
+      _disabled -> 0
+    end
+  end
+
+  defp now_ms, do: System.system_time(:millisecond)
 
   @doc """
   Re-read a stored channel's live on-chain state through the configured
@@ -401,15 +484,18 @@ defmodule MPP.Session.Actions do
 
   defp refresh_channel_state(channel_id, opts) do
     with {:ok, current} <- fetch_live_channel_id(channel_id, opts),
+         read_at = now_ms(),
          {:ok, state} <- read_channel_state(current, opts),
-         {:ok, channel} <- store_update_id(channel_id, opts, &apply_channel_state(&1, state)) do
+         {:ok, channel} <- store_update_id(channel_id, opts, &apply_verified_state(&1, state, read_at, opts)) do
       if channel.close_requested,
         do: {:error, channel_state_error(state)},
         else: {:ok, channel}
     end
   end
 
-  defp read_channel_state(channel, opts) do
+  @doc false
+  @spec read_channel_state(Channel.t(), opts()) :: {:ok, map()} | {:error, Errors.t()}
+  def read_channel_state(channel, opts) do
     case Keyword.get(opts, :verify_channel_state) do
       fun when is_function(fun, 2) ->
         channel |> fun.(opts) |> live_state(channel.channel_id)
@@ -433,6 +519,17 @@ defmodule MPP.Session.Actions do
 
   defp channel_state_failure(result, channel_id),
     do: internal_failure("verify_channel_state returned an unrecognized result", channel_id, result)
+
+  defp apply_verified_state(current, state, read_at, opts) do
+    with {:ok, %Channel{close_requested: false} = channel} <- apply_channel_state(current, state),
+         do: {:ok, record_verified(channel, read_at, opts)}
+  end
+
+  defp record_verified(channel, at, opts) do
+    if voucher_state_max_age(opts) > 0,
+      do: %{channel | onchain_verified_at: max(at, channel.onchain_verified_at || at)},
+      else: channel
+  end
 
   defp apply_channel_state(:not_found, _state), do: {:error, Errors.new(:channel_not_found, "channel not found")}
 
@@ -556,6 +653,10 @@ defmodule MPP.Session.Actions do
           {:ok, put_close_tx_hash(closed, tx_hash)}
         end
 
+      # MPP.Session.CloseSupervisor saw this close on-chain before the callback returned.
+      %Channel{status: :closed} = closed ->
+        {:ok, put_close_tx_hash(closed, tx_hash)}
+
       _other ->
         {:error, Errors.new(:verification_failed, "channel is no longer pending close")}
     end)
@@ -665,7 +766,8 @@ defmodule MPP.Session.Actions do
          :ok <- verify_binding(channel, opts),
          :ok <- allow_voucher_signature(channel),
          {:ok, channel} <- Channel.activate(channel) do
-      maybe_spend(channel, request_amount(opts))
+      now = now_ms()
+      maybe_spend(record_verified(%{channel | created_at: now}, now, opts), request_amount(opts))
     end
   end
 
@@ -697,8 +799,9 @@ defmodule MPP.Session.Actions do
 
       true ->
         proof = settlement_proof(payload, opts)
+        retain = [retain_superseded: opts[:retain_vouchers]]
 
-        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof) do
+        with {:ok, channel} <- Channel.apply_voucher(channel, payload.cumulative_amount, proof, retain) do
           maybe_spend(channel, request_amount(opts))
         end
     end
@@ -778,29 +881,18 @@ defmodule MPP.Session.Actions do
     end
   end
 
-  # A MACH channel on Tempo mainnet that cannot cover a charge links to the
-  # MACH onramp, where the payer gets MACH to top the channel up (mppx
-  # ChannelStore.ts `insufficientBalance`).
   defp put_funding_link(error, :insufficient_balance, channel_id, opts) do
-    chain_id = Keyword.get(opts, :chain_id)
-
     case Store.get(store(opts), channel_id) do
-      {:ok, %Channel{token: token, payer: payer}} ->
-        if MachineToken.mach?(chain_id, token),
-          do: Errors.put_funding_url(error, MachineToken.funding_url(chain_id, payer)),
-          else: error
-
-      _unreadable ->
-        error
+      {:ok, channel} -> ChannelErrors.put_funding_link(error, channel)
+      _unreadable -> error
     end
   end
 
   defp put_funding_link(error, _reason, _channel_id, _opts), do: error
 
   defp store_error(%Errors{} = error), do: error
-  defp store_error(:channel_closing), do: Errors.new(:channel_closed, "channel is closing")
 
-  defp store_error(:channel_close_requested), do: Errors.new(:channel_closed, "channel has a pending close request")
+  defp store_error(reason) when reason in [:channel_closing, :channel_close_requested], do: ChannelErrors.closing(reason)
 
   defp store_error(:deposit_below_cumulative),
     do: Errors.new(:insufficient_balance, "on-chain deposit is below the accepted cumulative amount")
@@ -1204,6 +1296,8 @@ defmodule MPP.Session.Actions do
       verify_open: Map.get(details, "verify_open"),
       verify_top_up: Map.get(details, "verify_top_up"),
       verify_channel_state: Map.get(details, "verify_channel_state"),
+      voucher_state_max_age_ms: Map.get(details, "voucher_state_max_age_ms", 0),
+      retain_vouchers: Map.get(details, "retain_vouchers", false),
       settle_close: Map.get(details, "settle_close")
     ]
   end

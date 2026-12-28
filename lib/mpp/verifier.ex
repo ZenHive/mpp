@@ -35,7 +35,9 @@ defmodule MPP.Verifier do
     * `:method` — (required) module implementing `MPP.Method`
     * `:charge` — (required) `MPP.Intents.Charge.t()` or `MPP.Intents.Session.t()`
       for this endpoint. `:intent` is accepted as an alias.
-    * `:method_config` — (optional) server-only config map, default `%{}`
+    * `:method_config` — (optional) server-only config map, default `%{}`. For a
+      session intent, `"reusable_challenges" => true` accepts a challenge that
+      quoted another amount; see "Reusable session challenges"
     * `:digest` — (optional) a static endpoint digest or `true` to require
       the digest of the current request whenever its body is nonempty
     * `:request_body` — `{:ok, raw_body}`, `:unavailable`, or `:none` for a
@@ -56,6 +58,19 @@ defmodule MPP.Verifier do
   **Tier 2** — Field-by-field pinning of the credential's echoed challenge against
   this endpoint's configuration (realm, method, intent, request, digest, opaque).
   Failures return `:invalid_challenge` with a detail identifying the mismatched field.
+
+  ## Reusable session challenges
+
+  By default a credential's challenge must carry exactly this endpoint's request.
+  With `"reusable_challenges" => true` in the method config of a session
+  endpoint, a challenge pays for later requests until it expires: its request is
+  matched on `currency`, `recipient`, `unitType` and the method details `chainId`,
+  `escrowContract`, `operator` and `sessionProtocol`, but not on the quoted
+  amount (mppx `reusableSessionBinding`,
+  `refs/mppx/src/tempo/session/server/Session.ts:342-354`). The channel is
+  charged this endpoint's own amount. Realm, method, intent, digest, opaque and
+  expiry are checked as before, so endpoints that must not share challenges need
+  different `:opaque` values.
   """
 
   use Descripex, namespace: "/protocol"
@@ -178,7 +193,7 @@ defmodule MPP.Verifier do
 
     result =
       with {:ok, expiry} <- PaymentReplay.check_expiry(replay, tier1),
-           :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque),
+           :ok <- verify_pinned_fields(credential.challenge, method, realm, charge, opaque, method_config),
            :ok <- verify_digest(credential.challenge, digest, Keyword.get(opts, :request_body)),
            :ok <- check_credential_type(credential, method, charge),
            :ok <- before_payment.() do
@@ -303,7 +318,7 @@ defmodule MPP.Verifier do
 
   # Tier 2: pinned field safety net — explicit field-by-field comparison against
   # endpoint configuration. Matches mpp-rs `verify_pinned_fields/2` semantics.
-  defp verify_pinned_fields(challenge, method_module, expected_realm, charge, expected_opaque) do
+  defp verify_pinned_fields(challenge, method_module, expected_realm, charge, expected_opaque, method_config) do
     with :ok <- check_method_match(challenge, method_module),
          :ok <- check_intent_match(challenge, expected_intent(charge)),
          :ok <- check_realm_match(challenge, expected_realm),
@@ -312,7 +327,9 @@ defmodule MPP.Verifier do
          :ok <- check_request_currency(request, charge),
          :ok <- check_request_recipient(request, charge),
          :ok <- check_request_chain_id(request, charge) do
-      check_request_match(challenge, charge)
+      if reusable_challenge?(charge, method_config),
+        do: check_reusable_binding(request, Intent.to_request(charge)),
+        else: check_request_match(challenge, charge)
     end
   end
 
@@ -423,6 +440,23 @@ defmodule MPP.Verifier do
       |> Base.url_encode64(padding: false)
 
     if request == expected, do: :ok, else: {:error, :request_mismatch}
+  end
+
+  defp reusable_challenge?(%Session{}, %{"reusable_challenges" => true}), do: true
+  defp reusable_challenge?(_charge, _method_config), do: false
+
+  defp check_reusable_binding(request, expected) do
+    if reusable_binding(request) == reusable_binding(expected), do: :ok, else: {:error, :request_mismatch}
+  end
+
+  defp reusable_binding(request) do
+    details = request["methodDetails"] || %{}
+
+    {
+      Map.take(request, ~w(currency recipient unitType)),
+      Map.take(details, ~w(escrowContract operator sessionProtocol)),
+      chain_id_string(details["chainId"])
+    }
   end
 
   defp check_request_currency(%{"currency" => currency}, %{currency: expected}) do

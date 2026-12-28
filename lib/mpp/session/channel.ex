@@ -17,6 +17,26 @@ defmodule MPP.Session.Channel do
 
   `verified_payer` is the payer authenticated by the opening transaction, or
   `nil` when the open did not authenticate one. Later actions leave it unchanged.
+
+  Accounting fields, with the mppx `ChannelStore.State` field each one mirrors
+  (`refs/mppx/src/tempo/session/server/ChannelStore.ts:312-386`). Timestamps are
+  Unix milliseconds:
+
+    * `created_at` — when the channel was opened (`createdAt`)
+    * `onchain_verified_at` — when the escrow was last read open, recorded only while
+      `voucher_state_max_age_ms` is set (`onChainVerifiedAt`)
+    * `retained_proofs` — accepted vouchers below `proof`, ascending, that a
+      settlement may capture once `spent` covers them (`retainedVouchers`). Empty
+      unless the route sets `"retain_vouchers"`; see `MPP.Session.Settlement`
+    * `pending_settlement` — the voucher of a settlement that may still land;
+      credits keep `spent` at or above its amount (`pendingSettlement`)
+    * `last_settlement` — time, amount and unit count of the last recorded
+      settlement (`lastSettlementAt` / `lastSettlementSpent` / `lastSettlementUnits`)
+    * `close_requested_at` — timestamp of the latest block in which
+      `MPP.Session.CloseSupervisor` saw the recorded close request (`closeRequestedAt`)
+    * `close_expires_at` — when a supervised close can no longer land (`pendingCloseAt`
+      plus its validity); `nil` for a client-initiated close
+    * `idempotency_markers` — keyed charge and credit outcomes (`idempotencyMarkers`)
   """
 
   import Bitwise, only: [<<<: 2]
@@ -38,6 +58,13 @@ defmodule MPP.Session.Channel do
           required(:public_key) => String.t() | nil,
           optional(:tx_hash) => String.t()
         }
+  @type marker :: %{
+          amount: non_neg_integer(),
+          units: non_neg_integer(),
+          expires_at: integer(),
+          outcome: :charged | :credited | credit_decline_reason()
+        }
+  @type credit_decline_reason :: :finalized | :closing | :exceeds_spent | :below_settled
   @type id_params :: %{
           payer: String.t(),
           payee: String.t(),
@@ -67,7 +94,15 @@ defmodule MPP.Session.Channel do
           closing: boolean(),
           close_requested: boolean(),
           proof: proof() | nil,
-          verified_payer: String.t() | nil
+          verified_payer: String.t() | nil,
+          created_at: integer() | nil,
+          onchain_verified_at: integer() | nil,
+          retained_proofs: [proof()],
+          pending_settlement: %{proof: proof(), expires_at: integer()} | nil,
+          last_settlement: %{at: integer(), spent: non_neg_integer(), units: non_neg_integer()} | nil,
+          close_requested_at: integer() | nil,
+          close_expires_at: integer() | nil,
+          idempotency_markers: %{optional(String.t()) => marker()}
         }
 
   @enforce_keys [:channel_id, :payer, :recipient, :token, :deposit]
@@ -89,8 +124,19 @@ defmodule MPP.Session.Channel do
     closing: false,
     close_requested: false,
     proof: nil,
-    verified_payer: nil
+    verified_payer: nil,
+    created_at: nil,
+    onchain_verified_at: nil,
+    retained_proofs: [],
+    pending_settlement: nil,
+    last_settlement: nil,
+    close_requested_at: nil,
+    close_expires_at: nil,
+    idempotency_markers: %{}
   ]
+
+  # refs/mppx/src/tempo/session/server/ChannelStore.ts:569 `maxRetainedVouchers`
+  @max_retained_proofs 16
 
   @doc """
   Rebuild a channel struct so fields added in later releases carry their
@@ -255,7 +301,39 @@ defmodule MPP.Session.Channel do
 
   @doc "Release a pending close after the on-chain close definitively failed."
   @spec clear_closing(t()) :: t()
-  def clear_closing(%__MODULE__{} = channel), do: %{channel | closing: false}
+  def clear_closing(%__MODULE__{} = channel), do: %{channel | closing: false, close_expires_at: nil}
+
+  @doc """
+  Fold the escrow's settled amount into a channel in any state.
+
+  `settled` only moves up; see `apply_onchain_state/3` for its effect on
+  `spent` and `cumulative_amount`.
+  """
+  @spec fold_onchain_settled(t(), non_neg_integer()) :: t()
+  def fold_onchain_settled(%__MODULE__{} = channel, settled) when is_integer(settled) and settled >= 0,
+    do: Map.merge(channel, fold_settled(channel, settled))
+
+  @doc """
+  Close a channel whose deposit left the escrow on-chain, whatever its state.
+
+  The deposit becomes zero and a recorded close request is cleared. `settled` is the total the escrow paid the payee. `spent` stays unchanged, so
+  `settled < spent` records spend that was never captured
+  (`refs/mppx/src/tempo/session/server/ChannelStore.ts:760` `finalizeClosedChannelState`).
+  """
+  @spec finalize_onchain(t(), non_neg_integer(), String.t() | nil) :: t()
+  def finalize_onchain(%__MODULE__{} = channel, settled, tx_hash \\ nil) when is_integer(settled) and settled >= 0 do
+    proof = if channel.proof && tx_hash, do: Map.put(channel.proof, :tx_hash, tx_hash), else: channel.proof
+
+    %{
+      clear_closing(channel)
+      | status: :closed,
+        deposit: 0,
+        close_requested: false,
+        close_requested_at: nil,
+        settled: max(channel.settled, settled),
+        proof: proof
+    }
+  end
 
   @doc "Authorized-but-unspent voucher balance (`cumulative_amount - spent`)."
   @spec available_balance(t()) :: non_neg_integer()
@@ -263,25 +341,36 @@ defmodule MPP.Session.Channel do
     cumulative_amount - spent
   end
 
-  @doc "Unvouchered remainder of the on-channel deposit (`deposit - cumulative_amount`)."
+  @doc """
+  Unvouchered remainder of the on-channel deposit (`deposit - cumulative_amount`),
+  or zero once the deposit left the escrow.
+  """
   @spec remaining_deposit(t()) :: non_neg_integer()
   def remaining_deposit(%__MODULE__{deposit: deposit, cumulative_amount: cumulative_amount}) do
-    deposit - cumulative_amount
+    max(deposit - cumulative_amount, 0)
   end
 
   @doc "Build the method-specific settlement proof retained for a claim."
   @spec new_proof(non_neg_integer(), String.t(), String.t() | nil) :: proof()
   def new_proof(amount, signature, public_key), do: %{amount: amount, signature: signature, public_key: public_key}
 
-  @doc "Raise the accepted cumulative voucher amount. Equal amounts are idempotent."
-  @spec apply_voucher(t(), non_neg_integer(), proof() | nil) :: {:ok, t()} | {:error, term()}
-  def apply_voucher(channel, amount, proof \\ nil)
+  @doc """
+  Raise the accepted cumulative voucher amount. Equal amounts are idempotent.
 
-  def apply_voucher(%__MODULE__{status: :closed}, _amount, _proof), do: {:error, {:invalid_transition, :closed, :active}}
-  def apply_voucher(%__MODULE__{closing: true}, _amount, _proof), do: {:error, :channel_closing}
-  def apply_voucher(%__MODULE__{close_requested: true}, _amount, _proof), do: {:error, :channel_close_requested}
+  With `retain_superseded: true` an escrow-backed channel keeps the voucher that
+  `proof` replaces in `retained_proofs`, up to 16 of them. By default it is
+  dropped.
+  """
+  @spec apply_voucher(t(), non_neg_integer(), proof() | nil, keyword()) :: {:ok, t()} | {:error, term()}
+  def apply_voucher(channel, amount, proof \\ nil, opts \\ [])
 
-  def apply_voucher(%__MODULE__{} = channel, amount, proof) when is_integer(amount) and amount >= 0 do
+  def apply_voucher(%__MODULE__{status: :closed}, _amount, _proof, _opts),
+    do: {:error, {:invalid_transition, :closed, :active}}
+
+  def apply_voucher(%__MODULE__{closing: true}, _amount, _proof, _opts), do: {:error, :channel_closing}
+  def apply_voucher(%__MODULE__{close_requested: true}, _amount, _proof, _opts), do: {:error, :channel_close_requested}
+
+  def apply_voucher(%__MODULE__{} = channel, amount, proof, opts) when is_integer(amount) and amount >= 0 do
     cond do
       amount > channel.deposit ->
         {:error, :amount_exceeds_deposit}
@@ -292,12 +381,12 @@ defmodule MPP.Session.Channel do
       true ->
         channel
         |> Map.put(:cumulative_amount, amount)
-        |> put_highest_proof(amount, proof)
+        |> put_highest_proof(amount, proof, opts[:retain_superseded] == true)
         |> maybe_activate()
     end
   end
 
-  def apply_voucher(_channel, _amount, _proof), do: {:error, {:invalid_amount, :cumulative_amount}}
+  def apply_voucher(_channel, _amount, _proof, _opts), do: {:error, {:invalid_amount, :cumulative_amount}}
 
   @doc """
   Replace the channel deposit with a verified on-chain total deposit.
@@ -350,6 +439,54 @@ defmodule MPP.Session.Channel do
   end
 
   def apply_spend(_channel, _amount), do: {:error, {:invalid_amount, :spent}}
+
+  @doc """
+  Return an amount, and optionally charge units, to the unspent balance.
+
+  Declined when the channel is closed or closing, or when `spent` would fall
+  below zero or below what settled, or at `now` may still settle, on-chain
+  (`refs/mppx/src/tempo/session/server/ChannelStore.ts:1540` `creditDeclineReason`).
+  """
+  @spec apply_credit(t(), pos_integer(), non_neg_integer(), integer()) ::
+          {:ok, t()} | {:error, credit_decline_reason()}
+  def apply_credit(%__MODULE__{} = channel, amount, units, now)
+      when is_integer(amount) and amount > 0 and is_integer(units) and units >= 0 do
+    case credit_decline_reason(channel, amount, now) do
+      nil -> {:ok, %{channel | spent: channel.spent - amount, units: max(channel.units - units, 0)}}
+      reason -> {:error, reason}
+    end
+  end
+
+  defp credit_decline_reason(channel, amount, now) do
+    floor = max(channel.settled, live_settlement_amount(channel, now))
+
+    cond do
+      channel.status == :closed -> :finalized
+      channel.closing or channel.close_requested -> :closing
+      amount > channel.spent -> :exceeds_spent
+      channel.spent - amount < floor -> :below_settled
+      true -> nil
+    end
+  end
+
+  defp live_settlement_amount(%__MODULE__{pending_settlement: %{proof: proof, expires_at: expires_at}}, now)
+       when expires_at > now, do: proof.amount
+
+  defp live_settlement_amount(_channel, _now), do: 0
+
+  @doc """
+  The largest accepted voucher a settlement may capture, or `nil`.
+
+  The escrow's `settle` captures a voucher's whole cumulative amount, so the
+  voucher must be within `spent` and above `settled`
+  (`refs/mppx/src/tempo/session/server/ChannelStore.ts:623` `resolveSettleableVoucher`).
+  """
+  @spec settleable_proof(t()) :: proof() | nil
+  def settleable_proof(%__MODULE__{} = channel) do
+    [channel.proof | channel.retained_proofs]
+    |> Enum.filter(&(is_map(&1) and &1.amount > channel.settled and &1.amount <= channel.spent))
+    |> Enum.max_by(& &1.amount, fn -> nil end)
+  end
 
   defp maybe_activate(%__MODULE__{status: :open} = channel), do: activate(channel)
   defp maybe_activate(%__MODULE__{} = channel), do: {:ok, channel}
@@ -537,21 +674,53 @@ defmodule MPP.Session.Channel do
 
   defp normalize_proof(_proof, _amount), do: {:error, :invalid_proof}
 
-  defp put_highest_proof(channel, _amount, nil), do: channel
+  defp put_highest_proof(channel, _amount, nil, _retain?), do: channel
 
-  defp put_highest_proof(channel, amount, proof) do
+  defp put_highest_proof(channel, amount, proof, retain?) do
     case normalize_proof(proof, amount) do
       {:ok, proof} ->
         existing = channel.proof
 
-        if is_nil(existing) or amount > existing.amount do
-          %{channel | proof: proof}
-        else
-          channel
+        cond do
+          is_nil(existing) -> %{channel | proof: proof}
+          amount > existing.amount -> %{channel | proof: proof, retained_proofs: retain_proofs(channel, amount, retain?)}
+          true -> channel
         end
 
       {:error, :invalid_proof} ->
         channel
     end
+  end
+
+  # Only an escrow `settle` can use an earlier voucher, so channels without an
+  # escrow contract (XRPL) keep none.
+  defp retain_proofs(%__MODULE__{escrow: escrow} = channel, _highest, retain?) when is_nil(escrow) or not retain?,
+    do: channel.retained_proofs
+
+  # refs/mppx/src/tempo/session/server/ChannelStore.ts:578-616 `retainVouchers`:
+  # beyond the limit the voucher whose neighbours are closest is dropped, so the
+  # rest stay spread over the unsettled range. One voucher is superseded at a
+  # time, so at most one is over the limit.
+  defp retain_proofs(%__MODULE__{} = channel, highest, true) do
+    superseded = Map.take(channel.proof, [:amount, :signature, :public_key])
+
+    kept =
+      [superseded | channel.retained_proofs]
+      |> Enum.filter(&(&1.amount > channel.settled))
+      |> Enum.sort_by(& &1.amount)
+
+    if Enum.drop(kept, @max_retained_proofs) == [],
+      do: kept,
+      else: List.delete_at(kept, most_crowded(Enum.map(kept, & &1.amount), channel.settled, highest))
+  end
+
+  defp most_crowded(amounts, settled, highest) do
+    {_gap, index} =
+      [settled | amounts]
+      |> Enum.zip(Enum.drop(amounts, 1) ++ [highest])
+      |> Enum.with_index(fn {below, above}, index -> {above - below, index} end)
+      |> Enum.min()
+
+    index
   end
 end

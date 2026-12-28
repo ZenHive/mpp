@@ -12,6 +12,7 @@ defmodule MPP.VerifierTest do
   alias MPP.Methods.Tempo
   alias MPP.Receipt
   alias MPP.Session.ETSStore
+  alias MPP.Test.SessionChainState
   alias MPP.Test.SessionSigning
   alias MPP.Verifier
 
@@ -402,7 +403,7 @@ defmodule MPP.VerifierTest do
               {:ok,
                %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
             end,
-            "verify_channel_state" => &MPP.Test.SessionChainState.mirror/2,
+            "verify_channel_state" => &SessionChainState.mirror/2,
             "payer" => "0x1111111111111111111111111111111111111111",
             "token" => "0x3333333333333333333333333333333333333333",
             "escrowContract" => escrow,
@@ -420,6 +421,129 @@ defmodule MPP.VerifierTest do
       assert detail =~ "not authenticated"
       assert {:ok, %Receipt{} = receipt} = Verifier.verify(credential, opts)
       assert receipt.extensions["action"] == "open"
+    end
+  end
+
+  describe "verify/2 reusable session challenges" do
+    @reusable_channel_id "0x5db832ef1f06a767e0561f2fe53231240f8804895a21d5804ddb15b329c73c5e"
+    @reusable_escrow "0x4d50500000000000000000000000000000000000"
+    @binding %{
+      "chainId" => 42_431,
+      "escrowContract" => @reusable_escrow,
+      "operator" => "0x0000000000000000000000000000000000000000",
+      "sessionProtocol" => "v2"
+    }
+
+    setup do
+      store_name = :"#{__MODULE__}.#{System.unique_integer([:positive])}"
+      start_supervised!(ETSStore.child_spec(name: store_name))
+
+      config = %{
+        "session_store" => {ETSStore, [name: store_name]},
+        "verify_open" => fn _payload, _opts ->
+          {:ok, %{deposit: 1_000, settled: 0, close_requested: false, finalized: false, opening_commitment: <<0::256>>}}
+        end,
+        "verify_channel_state" => &SessionChainState.mirror/2,
+        "payer" => "0x1111111111111111111111111111111111111111",
+        "authorizedSigner" => SessionSigning.signer_address()
+      }
+
+      {:ok, config: config}
+    end
+
+    test "are rejected by default when the quoted amount differs", %{config: config} do
+      assert {:error, %Errors{detail: "Request parameters do not match this endpoint"}} =
+               Verifier.verify(quoted(reusable_session("10"), open(80)), route("25", config))
+    end
+
+    test "pay for later requests at the route's own price", %{config: config} do
+      config = Map.put(config, "reusable_challenges", true)
+      quote = reusable_session("10", suggested_deposit: "500")
+      challenge = quoted(quote, open(80)).challenge
+
+      assert {:ok, opened} = Verifier.verify(%Credential{challenge: challenge, payload: open(80)}, route("10", config))
+      assert opened.extensions["spent"] == "10"
+
+      assert {:ok, charged} =
+               Verifier.verify(%Credential{challenge: challenge, payload: voucher(90)}, route("25", config))
+
+      assert charged.extensions["spent"] == "35"
+      assert charged.extensions["units"] == 2
+
+      assert {:error, %Errors{detail: "insufficient channel balance"}} =
+               Verifier.verify(%Credential{challenge: challenge, payload: voucher(100)}, route("66", config))
+    end
+
+    test "stay bound to route and channel terms", %{config: config} do
+      config = Map.put(config, "reusable_challenges", true)
+
+      changed = [
+        [currency: "0x4444444444444444444444444444444444444444"],
+        [recipient: "0x5555555555555555555555555555555555555555"],
+        [unit_type: "token"],
+        [method_details: %{@binding | "chainId" => 4217}],
+        [method_details: %{@binding | "escrowContract" => "0x6666666666666666666666666666666666666666"}],
+        [method_details: %{@binding | "operator" => "0x7777777777777777777777777777777777777777"}],
+        [method_details: %{@binding | "sessionProtocol" => "v1"}],
+        [method_details: Map.delete(@binding, "operator")]
+      ]
+
+      for terms <- changed do
+        credential = quoted(reusable_session("10", terms), open(80))
+        assert {:error, %Errors{type: type}} = Verifier.verify(credential, route("10", config))
+        assert String.contains?(type, "invalid-challenge"), "accepted a challenge with #{inspect(terms)}"
+      end
+    end
+
+    test "still expire, and other opaque values are refused", %{config: config} do
+      config = Map.put(config, "reusable_challenges", true)
+      past = DateTime.utc_now() |> DateTime.shift(minute: -1) |> DateTime.to_iso8601()
+
+      assert {:error, %Errors{detail: "Challenge has expired"}} =
+               Verifier.verify(quoted(reusable_session("10"), open(80), past), route("25", config))
+
+      opaque = Base.url_encode64(~s({"route":"b"}), padding: false)
+
+      assert {:error, %Errors{detail: "Credential opaque data" <> _}} =
+               Verifier.verify(quoted(reusable_session("10"), open(80)), [opaque: opaque] ++ route("25", config))
+    end
+
+    test "never relax a charge", %{config: _config} do
+      credential = build_credential()
+      opts = verify_opts(charge: build_charge(amount: "2000"), method_config: %{"reusable_challenges" => true})
+
+      assert {:error, %Errors{detail: "Request parameters do not match this endpoint"}} =
+               Verifier.verify(credential, opts)
+    end
+
+    defp reusable_session(amount, overrides \\ []),
+      do: build_session(Keyword.merge([amount: amount, unit_type: "request", method_details: @binding], overrides))
+
+    defp route(amount, config),
+      do: verify_opts(method: MockSessionMethod, charge: reusable_session(amount), method_config: config)
+
+    defp quoted(session, payload, expires \\ future_expires()) do
+      params = [
+        realm: @realm,
+        method: "mocksession",
+        intent: "session",
+        request: encode_request(session),
+        expires: expires
+      ]
+
+      %Credential{challenge: Challenge.create(params, @secret_key), payload: payload}
+    end
+
+    defp open(amount),
+      do: Map.merge(voucher(amount), %{"action" => "open", "type" => "transaction", "transaction" => "0x76abcd"})
+
+    defp voucher(amount) do
+      %{
+        "action" => "voucher",
+        "channelId" => @reusable_channel_id,
+        "cumulativeAmount" => Integer.to_string(amount),
+        "signature" => SessionSigning.sign_voucher(@reusable_channel_id, amount, @reusable_escrow, 42_431)
+      }
     end
   end
 

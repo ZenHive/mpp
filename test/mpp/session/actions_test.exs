@@ -1,6 +1,8 @@
 defmodule MPP.Session.ActionsTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias MPP.Errors
   alias MPP.Intents.Session
   alias MPP.Receipt
@@ -425,7 +427,9 @@ defmodule MPP.Session.ActionsTest do
       for payload <- [voucher_payload(80), top_up_payload(50), close_payload(50)],
           {key, value, detail} <- [
             {:chain_id, 4217, "session chain does not match channel"},
-            {:escrow_contract, @recipient, "session escrow does not match channel"}
+            {:escrow_contract, @recipient, "session escrow does not match channel"},
+            {:recipient, @payer, "session recipient does not match channel"},
+            {:token, @recipient, "session currency does not match channel"}
           ] do
         assert {:error, %Errors{detail: ^detail}} = Actions.dispatch(payload, Keyword.put(opts, key, value))
         assert {:ok, ^channel} = Store.get(store, @channel_id)
@@ -2111,6 +2115,166 @@ defmodule MPP.Session.ActionsTest do
       result = <<0::256, 0::96, key::binary, 4_000_000_000::256, 0::256, revoked::256>>
       Req.Test.json(conn, %{"jsonrpc" => "2.0", "id" => id, "result" => "0x" <> Base.encode16(result)})
     end)
+  end
+
+  describe "voucher_state_max_age_ms" do
+    test "by default every voucher waits for a fresh read", %{opts: opts, store: store} do
+      opts = Keyword.put(opts, :verify_channel_state, counting_state())
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
+      assert {:ok, _} = Actions.dispatch(voucher_payload(90), opts)
+      assert_received :escrow_read
+      assert_received :escrow_read
+      assert {:ok, %Channel{onchain_verified_at: nil}} = Store.get(store, @channel_id)
+    end
+
+    test "a voucher within the age and deposit does not read the escrow", %{opts: opts} do
+      opts = Keyword.merge(opts, verify_channel_state: counting_state(), voucher_state_max_age_ms: 60_000)
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      # The open confirmed the escrow, so not even the first voucher reads again.
+      assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
+      refute_received :escrow_read
+      assert {:ok, receipt} = Actions.dispatch(voucher_payload(90), opts)
+      assert receipt.extensions["acceptedCumulative"] == "90"
+      refute_received :escrow_read
+
+      # Above the stored deposit only the escrow can tell whether it was topped up.
+      assert {:error, %Errors{}} = Actions.dispatch(voucher_payload(1_001), opts)
+      assert_received :escrow_read
+    end
+
+    test "a top-up renews the age of the stored state", %{opts: opts, store: store} do
+      opts =
+        Keyword.merge(opts,
+          verify_channel_state: counting_state(),
+          verify_top_up: fn _payload, _channel, _opts -> {:ok, state(%{deposit: 1_400})} end,
+          voucher_state_max_age_ms: 60_000
+        )
+
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      age_state(store, 61_000)
+      assert {:ok, _} = Actions.dispatch(top_up_payload(400), opts)
+      assert {:ok, _} = Actions.dispatch(voucher_payload(1_200), opts)
+      refute_received :escrow_read
+    end
+
+    test "state older than the age is read before accepting", %{opts: opts, store: store} do
+      opts = Keyword.put(opts, :voucher_state_max_age_ms, 60_000)
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      age_state(store, 61_000)
+      closing = fn _channel, _opts -> {:ok, state(%{deposit: 1_000, close_requested: true})} end
+
+      assert {:error, %Errors{detail: "channel has a pending close request"}} =
+               Actions.dispatch(voucher_payload(80), Keyword.put(opts, :verify_channel_state, closing))
+    end
+
+    test "the background read of aging state records a pending close", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      age_state(store, 6_000)
+      test = self()
+
+      closing = fn _channel, _opts ->
+        send(test, {:background_read, self()})
+        receive do: (:continue -> {:ok, state(%{deposit: 1_000, close_requested: true})})
+      end
+
+      opts = Keyword.merge(opts, verify_channel_state: closing, voucher_state_max_age_ms: 60_000)
+
+      assert capture_log(fn ->
+               assert {:ok, _} = Actions.dispatch(voucher_payload(80), opts)
+               assert_receive {:background_read, reader}
+               ref = Process.monitor(reader)
+               send(reader, :continue)
+               assert_receive {:DOWN, ^ref, :process, ^reader, :normal}
+             end) =~ "channel has a pending close request"
+
+      assert {:error, %Errors{detail: "channel has a pending close request"}} =
+               Actions.dispatch(voucher_payload(90), opts)
+
+      assert {:ok, %Channel{cumulative_amount: 80, close_requested: true}} = Store.get(store, @channel_id)
+    end
+
+    test "still requires a channel-state verifier", %{opts: opts, store: store} do
+      assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+      age_state(store, 0)
+      opts = opts |> Keyword.delete(:verify_channel_state) |> Keyword.put(:voucher_state_max_age_ms, 60_000)
+      assert {:error, %Errors{detail: detail}} = Actions.dispatch(voucher_payload(80), opts)
+      assert detail =~ "verify_channel_state"
+    end
+
+    defp counting_state do
+      test = self()
+
+      fn channel, opts ->
+        send(test, :escrow_read)
+        SessionChainState.mirror(channel, opts)
+      end
+    end
+
+    defp age_state(store, age_ms) do
+      verified_at = System.system_time(:millisecond) - age_ms
+      assert {:ok, _} = Store.update(store, @channel_id, &{:ok, %{&1 | onchain_verified_at: verified_at}})
+    end
+  end
+
+  test "a shared store does not let a route use a channel opened for other terms", %{store: store} do
+    route = fn currency, recipient ->
+      %Session{
+        amount: "10",
+        currency: currency,
+        recipient: recipient,
+        unit_type: "request",
+        method_details: %{
+          "session_store" => store,
+          "verify_open" => funded(1_000),
+          "verify_channel_state" => &SessionChainState.mirror/2,
+          "payer" => @payer,
+          "authorizedSigner" => @signer,
+          "escrowContract" => @tip1034_escrow,
+          "chainId" => 42_431
+        }
+      }
+    end
+
+    assert {:ok, _} = Actions.verify(open_payload(50), route.(@token, @recipient))
+    assert {:ok, opened} = Store.get(store, @channel_id)
+
+    for {other, detail} <- [
+          {route.(@token, @payer), "session recipient does not match channel"},
+          {route.(@payer, @recipient), "session currency does not match channel"}
+        ] do
+      assert {:error, %Errors{detail: ^detail}} = Actions.verify(voucher_payload(80), other)
+      assert {:error, %Errors{detail: ^detail}} = Actions.verify_channel_state(@channel_id, other)
+      assert {:ok, ^opened} = Store.get(store, @channel_id)
+    end
+
+    assert {:ok, _} = Actions.verify(voucher_payload(80), route.(@token, @recipient))
+  end
+
+  test "superseded voucher signatures are kept only with retain_vouchers", %{opts: opts, store: store} do
+    for {retain, kept} <- [{false, []}, {true, [50, 80]}] do
+      :ok = Store.delete(store, @channel_id)
+      opts = if retain, do: Keyword.put(opts, :retain_vouchers, true), else: opts
+
+      for payload <- [open_payload(50), voucher_payload(80), voucher_payload(90)],
+          do: assert({:ok, _} = Actions.dispatch(payload, opts))
+
+      assert {:ok, %Channel{proof: %{amount: 90}, retained_proofs: retained}} = Store.get(store, @channel_id)
+      assert Enum.map(retained, & &1.amount) == kept
+    end
+  end
+
+  test "a close the supervisor already finalized still returns its receipt", %{opts: opts, store: store} do
+    assert {:ok, _} = Actions.dispatch(open_payload(50), opts)
+
+    settle = fn _payload, _channel, _opts ->
+      assert {:ok, _} = Store.update(store, @channel_id, &{:ok, Channel.finalize_onchain(&1, 50)})
+      {:ok, %{tx_hash: @close_tx_hash}}
+    end
+
+    assert {:ok, receipt} = Actions.dispatch(close_payload(50), Keyword.put(opts, :settle_close, settle))
+    assert receipt.extensions["txHash"] == @close_tx_hash
+    assert {:ok, %Channel{status: :closed, settled: 50, deposit: 0}} = Store.get(store, @channel_id)
   end
 
   defp open_payload(amount) do

@@ -64,6 +64,84 @@ defmodule MPP.Session.ChannelTest do
     end
   end
 
+  describe "retained vouchers" do
+    test "keeps superseded vouchers above the settled amount, ascending" do
+      channel = accept_vouchers([10, 20, 30])
+      assert channel.proof.amount == 30
+      assert Enum.map(channel.retained_proofs, & &1.amount) == [10, 20]
+
+      {:ok, channel} = accept_voucher(%{channel | settled: 10}, 40, retain_superseded: true)
+      assert Enum.map(channel.retained_proofs, & &1.amount) == [20, 30]
+      assert hd(channel.retained_proofs).signature == "sig-20"
+    end
+
+    test "drops the most crowded voucher beyond sixteen" do
+      # refs/mppx/src/tempo/session/server/ChannelStore.ts:601-615: 35 sits between
+      # 30 and 40, so its neighbours are closest once 17 vouchers are superseded.
+      amounts = Enum.sort([35 | Enum.map(1..16, &(&1 * 10))])
+      channel = accept_vouchers(amounts ++ [1_000])
+      assert Enum.map(channel.retained_proofs, & &1.amount) == Enum.map(1..16, &(&1 * 10))
+    end
+
+    test "settleable_proof/1 picks the largest within spent and above settled" do
+      channel = accept_vouchers([100, 200, 300])
+
+      for {spent, settled, amount} <- [{99, 0, nil}, {100, 0, 100}, {299, 0, 200}, {300, 0, 300}, {299, 200, nil}] do
+        proof = Channel.settleable_proof(%{channel | spent: spent, settled: settled})
+        assert (proof && proof.amount) == amount
+      end
+    end
+
+    test "keeps no earlier signature by default, nor without an escrow contract" do
+      for {overrides, opts} <- [
+            {[], []},
+            {[], [retain_superseded: false]},
+            {[escrow: nil, chain_id: nil], [retain_superseded: true]}
+          ] do
+        channel = accept_vouchers([100, 200, 300], opts, overrides)
+        assert %Channel{proof: %{amount: 300}, retained_proofs: []} = channel
+        refute inspect(channel, limit: :infinity) =~ "sig-200"
+      end
+    end
+
+    test "finalize_onchain/3 empties the deposit and clears the close request" do
+      channel = %{accept_vouchers([100]) | spent: 100, close_requested: true, close_requested_at: 1, closing: true}
+
+      assert %Channel{
+               status: :closed,
+               deposit: 0,
+               close_requested: false,
+               close_requested_at: nil,
+               closing: false,
+               settled: 100,
+               spent: 100
+             } = closed = Channel.finalize_onchain(channel, 100)
+
+      assert Channel.remaining_deposit(closed) == 0
+    end
+
+    defp accept_vouchers(amounts, opts \\ [retain_superseded: true], overrides \\ []) do
+      defaults = [
+        chain_id: 42_431,
+        escrow: "0x4d50500000000000000000000000000000000000",
+        deposit: 2_000,
+        cumulative_amount: 0,
+        spent: 0,
+        settled: 0
+      ]
+
+      channel = channel_opts() |> Keyword.merge(defaults) |> Keyword.merge(overrides) |> Channel.new!()
+
+      Enum.reduce(amounts, channel, fn amount, channel ->
+        {:ok, channel} = accept_voucher(channel, amount, opts)
+        channel
+      end)
+    end
+
+    defp accept_voucher(channel, amount, opts),
+      do: Channel.apply_voucher(channel, amount, Channel.new_proof(amount, "sig-#{amount}", nil), opts)
+  end
+
   describe "channel lifecycle" do
     test "transitions open to active to closed" do
       assert {:ok, open} = Channel.new(channel_opts())
