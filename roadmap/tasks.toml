@@ -4514,14 +4514,20 @@ scored_at = "2026-10-31"
 id = "167"
 phase = 1
 bundle = "session"
-status = "pending"
+status = "done"
 title = "Session server accounting features from mppx"
 scores = { d = 6, b = 3, u = 1 }
 acceptance_criteria = ["Each ported feature is opt-in, defaults preserve current behavior (regression tests)", "Wire shapes match refs/mppx (cited)", "Features not ported are listed with the reason in the delivery"]
 assignee = "codex"
 body = "Opt-in mppx session server features we lack: reusable session challenges charged per request (#1063 97eb961, #1064 22c96ac), idempotent charge()/credit() and settlement within spend (#1070 00d3894), scheduled close supervision (#1076 908af47), voucherStateMaxAge (#1062 13a9035). Port only what a consumer of MPP.Session needs; scope each against refs/mppx/src/tempo/session/server/ and the mpp-rs equivalents where they exist."
+implemented = "Port opt-in mppx session server accounting features: MPP.Session.Accounting (idempotent charge/credit with 0-amount unit increment), MPP.Session.Settlement (settlement within spend, preserved higher pending_settlement, opt-in retain_vouchers), MPP.Session.CloseSupervisor (block-timestamp grace & scheduled settlement), voucher_state_max_age_ms across open/topUp/voucher, and reusable_challenges in MPP.Verifier with stored-channel recipient/currency binding; SSE/multi-offer Plug/sponsorshipLimit omitted per transport/method boundaries (bd54b8f)"
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
 created_at = "2026-10-31"
 scored_at = "2026-10-31"
+done_at = "2026-12-28"
+shipped_in = "bd54b8f"
 
 [[task]]
 id = "168"
@@ -5015,7 +5021,7 @@ shipped_in = "5c403af"
 id = "193"
 phase = 1
 bundle = "core-protocol"
-status = "pending"
+status = "done"
 title = "Hand the protected handler one accepted-payment value with the payment's authoritative terms"
 scores = { d = 4, b = 6, u = 5 }
 depends_on = [192]
@@ -5039,8 +5045,14 @@ Blast radius: public API of every server transport (additive), no change to what
 
 2026-11-26 reference-SDK note (refs/mppx 4cd2cd2, refs/mpp-rs 14e06a6): both SDKs already hand out this context, so this is a parity port, not a new design. mppx `PaymentSuccessContext` (`refs/mppx/src/server/Mppx.ts:170-209`): `challenge`, `credential`, `method` (name + intent), `payer`, `receipt`, `request` (the canonical request the challenge represents), `requestInput`, `input`. mpp-rs `PaymentSuccessContext` (`refs/mpp-rs/src/server/events.rs:33-51`): `credential`, `receipt`, `request`, `method`, `intent`, `management_response`, `payer`. Name and shape the Elixir struct after these; read both at pickup and cite the lines for each field kept or left out. Neither SDK exposes server-only method configuration in the context. x402 in mppx gets the same context as a native credential, with an ordinary receipt (`reference` = settlement transaction, facilitator data in `receipt.extensions`), because the x402 credential is bound into an ordinary credential before verification (`refs/mppx/src/evm/server/Charge.ts:312-330`, `refs/mppx/src/server/Mppx.ts:1450-1462`, `:1837-1850`); mpp-rs has no x402 server path. For the x402 criterion above, follow that shape: an ordinary receipt in the struct, the matched requirements as its request.
 """
+implemented = "Add MPP.PaymentSuccessContext struct (receipt, credential, public server-side intent, method, realm, transport, verified payer, x402 requirements & settlement with round-trippable evm receipt) assigned as conn.assigns.mpp_payment on MPP.Plug / MPP.X402.Plug and passed to 2-arity MCP, bare JSON-RPC, and WebSocket handlers (4a2512a)"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-11-26"
 scored_at = "2026-11-26"
+done_at = "2026-12-28"
+shipped_in = "4a2512a"
 
 [[task]]
 id = "194"
@@ -5082,7 +5094,7 @@ scored_at = "2026-11-26"
 id = "195"
 phase = 1
 bundle = "tempo"
-status = "pending"
+status = "done"
 title = "Tie Tempo charge settlement to the signed transaction's own hash and to a challenge"
 scores = { d = 4, b = 3, u = 2 }
 acceptance_criteria = ["A sync or async send answer naming another hash never becomes the receipt reference or a claimed hash; the chosen behaviour (reject, or look up by the computed hash) is tested for both send modes", "A type=hash credential verified without challenge_id and realm is rejected with a specific error before any RPC call", "Unit stubs answer receipts for the hash of the transaction they were sent; no test relies on a receipt hash that differs from the signed transaction unless it tests that mismatch", "Mutation ledger refreshed (MIX_ENV=test mix mutation.security --refresh) and the default suite is green"]
@@ -5096,8 +5108,14 @@ Two settlement inputs in MPP.Methods.Tempo are still taken on trust. Both came u
 
 2. Challenge context. Without `"challenge_id"` and `"realm"` in method_details, `memo_binding/2` treats every memo as bound, so a direct `verify/2` caller that omits them accepts a hash credential with any transfer. `MPP.Verifier` always passes both. A hash credential already needs `"challenge_nonce" => true`; require `"challenge_id"` and `"realm"` alongside it, and give the unit tests that verify hashes directly a bound memo for the helper's challenge.
 """
+implemented = "Reject RPC broadcast answers whose hash differs from the signed Tempo transaction's computed hash in both sync and async modes (preserving broadcast/sponsor records on computed hash), require non-empty challenge_id and realm before RPC on direct type=hash Tempo.verify/2 calls, update unit stubs and live Moderato hash tests, and refresh security mutation ledger (ab35bbe)"
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
 created_at = "2026-11-27"
 scored_at = "2026-11-27"
+done_at = "2026-12-28"
+shipped_in = "ab35bbe"
 
 [[task]]
 id = "196"

@@ -15,7 +15,7 @@
 
 **Last shipped:** no recent shipments
 
-**Up next:** Task 193 — Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38] 📋
+**Up next:** Task 194 — Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83] ⚠️
 <!-- FOCUS:END -->
 
 ---
@@ -58,7 +58,7 @@
 | Task 164 | ✅ | 🎁 **core-protocol** · Randomize challenge issuance and optionally bind challenges to routes [D:4/B:7/U:8 → Eff:1.88?] 🚀 |
 | Task 165 | ⬜ | 🎁 **solana** · Implement the solana/subscription intent [D:7/B:4/U:2 → Eff:0.43?] ⚠️ |
 | Task 166 | 🔶 | 🎁 **evm** · Track the EIP-3009 challenge nonce framing divergence between mppx and the EVM spec [D:2/B:3/U:2 → Eff:1.25?] 📋 ⛔ waits on draft-evm-charge changing its EIP-3009 nonce derivation (tempoxyz/mpp-specs) |
-| Task 167 | ⬜ | 🎁 **session** · Session server accounting features from mppx [D:6/B:3/U:1 → Eff:0.33?] ⚠️ |
+| Task 167 | ✅ | 🎁 **session** · Session server accounting features from mppx [D:6/B:3/U:1 → Eff:0.33?] ⚠️ |
 | Task 168 `[P]` | ✅ | 🎁 **client-sdk** · Harden Tempo client proof signing (see private advisory GHSA-f382-x4g8-jg9q) [D:4/B:8/U:9 → Eff:2.12?] 🎯 |
 | Task 169 | ✅ | 🎁 **session** · Harden session voucher and metering acceptance (see private advisory GHSA-fqv7-fp33-2mxq) [D:6/B:8/U:9 → Eff:1.42?] 📋 |
 | Task 170 | ✅ | 🎁 **session** · Harden cooperative session close authorization (see private advisory GHSA-2grw-xqfc-q2x9) [D:5/B:7/U:8 → Eff:1.5?] 🚀 |
@@ -84,9 +84,9 @@
 | Task 190 | ⬜ | 🎁 **additional-methods** · Implement the nearintents/session intent [D:8/B:3/U:2 → Eff:0.31?] ⚠️ |
 | Task 191 | ✅ | 🎁 **core-protocol** · Check the on-chain receipt before reporting a failed Tempo simulation as retryable [D:4/B:5/U:4 → Eff:1.12?] 📋 |
 | Task 192 | ✅ | 🎁 **core-protocol** · 🐛 Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields [D:3/B:5/U:4 → Eff:1.5?] 🚀 |
-| Task 193 | ⬜ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38?] 📋 |
+| Task 193 | ✅ | 🎁 **core-protocol** · Hand the protected handler one accepted-payment value with the payment's authoritative terms [D:4/B:6/U:5 → Eff:1.38?] 📋 |
 | Task 194 | ⬜ | 🎁 **core-protocol** · Optional payment sink called synchronously wherever a payment is accepted [D:6/B:6/U:4 → Eff:0.83?] ⚠️ |
-| Task 195 | ⬜ | 🎁 **tempo** · Tie Tempo charge settlement to the signed transaction's own hash and to a challenge [D:4/B:3/U:2 → Eff:0.62] ⚠️ |
+| Task 195 | ✅ | 🎁 **tempo** · Tie Tempo charge settlement to the signed transaction's own hash and to a challenge [D:4/B:3/U:2 → Eff:0.62?] ⚠️ |
 | Task 197 | ✅ | 🎁 **core-protocol** · Port the three private hardening items from the 2026-12-09 upstream sweep [D:5/B:8/U:7 → Eff:1.5] 🚀 |
 | Task 199 | ✅ | 🎁 **core-protocol** · Per-request body digest route option [D:6/B:7/U:6 → Eff:1.08] 📋 |
 | Task 200 | ✅ | 🎁 **core-protocol** · Verify challenges with several secret keys for key rotation [D:4/B:7/U:6 → Eff:1.62] 🚀 |
@@ -266,7 +266,7 @@
 | Task 96 | ✅ | 🎁 **stripe** · Stripe subscription durable state, renewal, and cancellation [D:7/B:8/U:5 → Eff:0.93?] ⚠️ |
 | Task 137 | ✅ | 🎁 **tempo** · Retire the static Tempo memo option in favour of mandatory challenge-bound attribution (mppx #904 / mpp-rs #421 parity) [D:3/B:5/U:5 → Eff:1.67?] 🚀 |
 | Task 139 | ✅ | 🎁 **tempo** · Recognize the MACH machine-token deployment alongside machineUSD in Tempo charge routes (mppx #902 parity) [D:4/B:6/U:6 → Eff:1.5?] 🚀 |
-| Task 196 | ✅ | 🎁 **discovery** · Accept custom intents in x-payment-info discovery offers [D:2/B:4/U:4 → Eff:2.0] 🎯 |
+| Task 196 | ✅ | 🎁 **discovery** · Accept custom intents in x-payment-info discovery offers [D:2/B:4/U:4 → Eff:2.0?] 🎯 |
 <!-- TASKS:END -->
 
 ---

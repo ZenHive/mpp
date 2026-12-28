@@ -53,6 +53,9 @@ defmodule MPP do
     * `MPP.Session.Method` — `use` wrapper that dispatches `verify/2` through session actions
     * `MPP.Session.Store` — Pluggable session-channel persistence
     * `MPP.Session.ETSStore` — ETS-backed default session store
+    * `MPP.Session.Accounting` — Opt-in idempotent session channel `charge/4` and `credit/4` accounting
+    * `MPP.Session.Settlement` — Opt-in session channel settlement within cumulative spend
+    * `MPP.Session.CloseSupervisor` — Opt-in scheduled close supervision and open-channel settlement
     * `MPP.Subscription.Store` — Pluggable recurring-subscription persistence
     * `MPP.Subscription.ETSStore` — Application-started single-node subscription store
     * `MPP.BodyDigest` — SHA-256 body digest computation and verification

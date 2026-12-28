@@ -113,6 +113,13 @@ A test must fail on a wrong outcome: no catch-all `{:error, _} -> :ok` / `assert
 
 Integration tests never `:skip` on missing credentials — `flunk()` with the missing env vars, the `export` commands and where to get them. "0 failures" from 0 tests is a lie.
 
+## Explicit error responses & structured rejection logging
+
+Never swallow `{:error, _reason}` into an empty `send_resp(conn, 4xx/5xx, "")` or a blind UI `{:error, _}` catch-all.
+
+- **HTTP / JSON / webhook / proxy boundaries:** Return machine-readable errors (RFC 9457 `application/problem+json` with stable `type`, `status`, and safe `detail`, unless an external wire contract mandates status-only or XML/plain-text responses such as `204`, `HEAD`, or Caddy `tls_ask`). Log every `4xx`/`5xx` rejection and upstream failure with structured key-value context (`status=`, `reason=`, `method=`, `host=`, route template `path=`) — `info`/`warning` for expected auth, rate-limit, or validation rejections; `error` for `5xx` and unexpected failures — never logging secrets, raw `Authorization` headers, tokens, or message bodies.
+- **LiveView / UI mutations:** Translate domain and Ash errors (`Ash.Error.Invalid`, `Ash.Error.Forbidden`, stale-record, guardrail reasons) through shared error-formatting helpers into specific, actionable user messages. Any fallback `{:error, reason}` clause must log the unexpected `reason` server-side before showing a generic retry flash.
+
 ## Against an external API, the live provider is the oracle
 
 Authority order: **live API / observed traffic + provider-owned docs/specs/SDKs > existing code > assumptions.** Third-party clients and wrappers (incl. CCXT) prove compatibility, never semantics.
@@ -501,6 +508,7 @@ This is a **library** (not a Phoenix app). It provides Plug middleware that any 
 MPP                        — Root module, Discoverable entry point (describe/0-2 for progressive API discovery)
 MPP.Challenge              — Challenge struct, HMAC-SHA256 ID binding, create/verify
 MPP.Credential             — Credential parsing, challenge echo validation, payload extraction; hash_payload/1 + parse_hash_payload/1 for type="hash"
+MPP.PaymentSuccessContext  — Accepted payment and server-side terms across transports
 MPP.Receipt                — Receipt struct, base64url JSON serialization
 MPP.Headers                — Parse/format WWW-Authenticate, Authorization, Payment-Receipt wire format (SchemeSplitter = internal multi-scheme boundary state machine)
 MPP.AcceptPayment          — Accept-Payment client-preference header: parse/format/rank/apply_header
@@ -518,6 +526,9 @@ MPP.Session.Actions        — Session credential action handlers and per-channe
 MPP.Session.Method         — use-wrapper that dispatches Method.verify/2 through session actions
 MPP.Session.Store          — Behaviour for pluggable session-channel persistence
 MPP.Session.ETSStore       — ETS-backed default session store (app-started)
+MPP.Session.Accounting     — Opt-in idempotent session channel charge()/credit() accounting (mppx #1070)
+MPP.Session.Settlement     — Opt-in session channel settlement within cumulative spend (mppx #1070)
+MPP.Session.CloseSupervisor — Opt-in scheduled close supervision and open-channel settlement pass (mppx #1070 / #1076)
 MPP.BodyDigest             — SHA-256 body digest compute/verify for request body binding
 MPP.BodyReader             — Plug body reader that keeps the raw body in conn.private.raw_body (read_body/2 for Plug.Parsers, fetch/1)
 MPP.Amount                 — Amount/decimals helpers: parse_units, with_base_units, parse_dollar_amount
@@ -595,7 +606,7 @@ MPP.Demo.Method            — Toy payment method accepting "demo-token" (for mi
 MPP.Demo.Router            — Plug.Router demo server with protected /resource endpoint
 ```
 
-Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, AccountConfig, Broadcast, CredentialGrace, EnvelopeFields, PaymentReplay, ProofSignature, SessionPayer, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Providers.Tempo.{ProofRealm, Simulation}`, `MPP.Client.Req.{PaidSend, RecordSend}`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
+Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Session.ChannelErrors`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, AccountConfig, Broadcast, CredentialGrace, EnvelopeFields, PaymentReplay, ProofSignature, SessionPayer, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Providers.Tempo.{ProofRealm, Simulation}`, `MPP.Client.Req.{PaidSend, RecordSend}`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
 
 ### Design decisions
 

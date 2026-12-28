@@ -7070,7 +7070,7 @@
       "id": "167",
       "phase": 1,
       "bundle": "session",
-      "status": "pending",
+      "status": "done",
       "title": "Session server accounting features from mppx",
       "scores": {
         "d": 6,
@@ -7088,9 +7088,15 @@
         "Wire shapes match refs/mppx (cited)",
         "Features not ported are listed with the reason in the delivery"
       ],
+      "shipped_in": "bd54b8f",
       "body": "Opt-in mppx session server features we lack: reusable session challenges charged per request (#1063 97eb961, #1064 22c96ac), idempotent charge()/credit() and settlement within spend (#1070 00d3894), scheduled close supervision (#1076 908af47), voucherStateMaxAge (#1062 13a9035). Port only what a consumer of MPP.Session needs; scope each against refs/mppx/src/tempo/session/server/ and the mpp-rs equivalents where they exist.",
       "created_at": "2026-10-31",
+      "done_at": "2026-12-28",
       "scored_at": "2026-10-31",
+      "implemented": "Port opt-in mppx session server accounting features: MPP.Session.Accounting (idempotent charge/credit with 0-amount unit increment), MPP.Session.Settlement (settlement within spend, preserved higher pending_settlement, opt-in retain_vouchers), MPP.Session.CloseSupervisor (block-timestamp grace & scheduled settlement), voucher_state_max_age_ms across open/topUp/voucher, and reusable_challenges in MPP.Verifier with stored-channel recipient/currency binding; SSE/multi-offer Plug/sponsorshipLimit omitted per transport/method boundaries (bd54b8f)",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
       "cross_repo": []
     },
     {
@@ -8010,7 +8016,7 @@
       "id": "193",
       "phase": 1,
       "bundle": "core-protocol",
-      "status": "pending",
+      "status": "done",
       "title": "Hand the protected handler one accepted-payment value with the payment's authoritative terms",
       "scores": {
         "d": 4,
@@ -8039,9 +8045,15 @@
         "Deriving the verified payer: that is Task 157 'Expose the verified payer on payment success'. Leave a place for it in the struct and do not populate a payer from the unverified `credential.source` here",
         "Session and subscription state beyond what the receipt and the intent already carry"
       ],
+      "shipped_in": "4a2512a",
       "body": "A handler behind mpp can see that a payment was accepted but not what was paid. Evidence read 2026-11-26 on `542f752`:\n\n- `MPP.Plug` assigns only the receipt (`lib/mpp/plug.ex:763`). `MPP.Receipt` has no amount, currency, recipient or chain (`lib/mpp/receipt.ex:36-45`). The parsed credential and the `entry.charge` the verifier checked against (`lib/mpp/plug.ex:738`) are dropped.\n- The MCP, bare JSON-RPC and WebSocket handlers receive only the request; the receipt is attached to the response after the handler returned (`lib/mpp/transports/json_rpc/adapter.ex:33-39`, `lib/mpp/transports/websocket.ex:405`). A handler on those transports cannot see the payment at all.\n- The x402 path assigns only the facilitator's settle response as `:x402_settlement` (`lib/mpp/x402/plug.ex:161-171`, `:346`). The matched `accepted` requirements, which hold the amount and asset, are not exposed, and no `:mpp_receipt` is assigned.\n\nA consumer that wants to record an accepted payment (metering, invoicing, bookkeeping that books each accepted payment once) therefore has to keep its own copy of every route's pricing and re-parse the Authorization header, and cannot do it at all outside HTTP with a native credential.\n\nAdd one accepted-payment struct and hand it to the protected handler on every server transport, built at the point where the payment counts as accepted (verified and claimed; Task 192 \"Emit the receipt telemetry event only for an accepted payment, with the receipt's own fields\" establishes that point). The intent in it must be the server-side one, never values decoded from the client's echo. Server-only `method_config` values are merged into the intent's `method_details` at verify time (see CLAUDE.md \"Server-only method_config\"), so the struct must carry the public intent, not the merged one.\n\nRelation to Task 157: 157 adds the verified payer for the handler. Build one success context, not two: whichever of the two lands second extends the other's surface. If 157 has landed, its payer becomes a field of this struct and its assign stays for compatibility.\n\nBlast radius: public API of every server transport (additive), no change to what is accepted or to the wire format. The secret-leak criterion is the one with money-library consequences.\n\n2026-11-26 reference-SDK note (refs/mppx 4cd2cd2, refs/mpp-rs 14e06a6): both SDKs already hand out this context, so this is a parity port, not a new design. mppx `PaymentSuccessContext` (`refs/mppx/src/server/Mppx.ts:170-209`): `challenge`, `credential`, `method` (name + intent), `payer`, `receipt`, `request` (the canonical request the challenge represents), `requestInput`, `input`. mpp-rs `PaymentSuccessContext` (`refs/mpp-rs/src/server/events.rs:33-51`): `credential`, `receipt`, `request`, `method`, `intent`, `management_response`, `payer`. Name and shape the Elixir struct after these; read both at pickup and cite the lines for each field kept or left out. Neither SDK exposes server-only method configuration in the context. x402 in mppx gets the same context as a native credential, with an ordinary receipt (`reference` = settlement transaction, facilitator data in `receipt.extensions`), because the x402 credential is bound into an ordinary credential before verification (`refs/mppx/src/evm/server/Charge.ts:312-330`, `refs/mppx/src/server/Mppx.ts:1450-1462`, `:1837-1850`); mpp-rs has no x402 server path. For the x402 criterion above, follow that shape: an ordinary receipt in the struct, the matched requirements as its request.\n",
       "created_at": "2026-11-26",
+      "done_at": "2026-12-28",
       "scored_at": "2026-11-26",
+      "implemented": "Add MPP.PaymentSuccessContext struct (receipt, credential, public server-side intent, method, realm, transport, verified payer, x402 requirements & settlement with round-trippable evm receipt) assigned as conn.assigns.mpp_payment on MPP.Plug / MPP.X402.Plug and passed to 2-arity MCP, bare JSON-RPC, and WebSocket handlers (4a2512a)",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
       "cross_repo": []
     },
     {
@@ -8087,7 +8099,7 @@
       "id": "195",
       "phase": 1,
       "bundle": "tempo",
-      "status": "pending",
+      "status": "done",
       "title": "Tie Tempo charge settlement to the signed transaction's own hash and to a challenge",
       "scores": {
         "d": 4,
@@ -8116,9 +8128,15 @@
         "test/mpp/methods/tempo/broadcast_test.exs",
         "test/mpp/methods/tempo_full_flow_test.exs"
       ],
+      "shipped_in": "ab35bbe",
       "body": "Two settlement inputs in MPP.Methods.Tempo are still taken on trust. Both came up in the Task 186 review and were left out of it because they need fixture rework across roughly 80 unit tests.\n\n1. Send answers. `MPP.Methods.Tempo.Broadcast.send_sync/4` takes the receipt's `transactionHash` over the locally computed hash, and `send_async/4` returns whatever hash the node answers. The method then claims and reports that hash. mppx rejects an answer whose hash is not the signed transaction's (refs/mppx/src/tempo/server/Charge.ts, \"Broadcast transaction hash does not match the signed transaction\", in both the sync and the optimistic path). Decide between rejecting like mppx and treating a mismatch as an open outcome to be looked up by the computed hash; the computed hash is the one the pre-send inclusion check used. The current tests \"post-broadcast dedup records on-chain hash when it differs from input\" and siblings pin the old behaviour and must be rewritten, not deleted. Most unit stubs answer `success_receipt()` with a fixed `@tx_hash`; they need to echo the hash of the raw transaction they were sent.\n\n2. Challenge context. Without `\"challenge_id\"` and `\"realm\"` in method_details, `memo_binding/2` treats every memo as bound, so a direct `verify/2` caller that omits them accepts a hash credential with any transfer. `MPP.Verifier` always passes both. A hash credential already needs `\"challenge_nonce\" => true`; require `\"challenge_id\"` and `\"realm\"` alongside it, and give the unit tests that verify hashes directly a bound memo for the helper's challenge.\n",
       "created_at": "2026-11-27",
+      "done_at": "2026-12-28",
       "scored_at": "2026-11-27",
+      "implemented": "Reject RPC broadcast answers whose hash differs from the signed Tempo transaction's computed hash in both sync and async modes (preserving broadcast/sponsor records on computed hash), require non-empty challenge_id and realm before RPC on direct type=hash Tempo.verify/2 calls, update unit stubs and live Moderato hash tests, and refresh security mutation ledger (ab35bbe)",
+      "delivered_by": "codex",
+      "verified": true,
+      "verified_by": "claude",
       "cross_repo": []
     },
     {

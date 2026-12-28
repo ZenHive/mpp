@@ -101,6 +101,9 @@ MPP.Session.Actions        — Session credential action handlers and per-channe
 MPP.Session.Method         — use-wrapper that dispatches Method.verify/2 through session actions
 MPP.Session.Store          — Behaviour for pluggable session-channel persistence
 MPP.Session.ETSStore       — ETS-backed default session store (app-started)
+MPP.Session.Accounting     — Opt-in idempotent session channel charge()/credit() accounting (mppx #1070)
+MPP.Session.Settlement     — Opt-in session channel settlement within cumulative spend (mppx #1070)
+MPP.Session.CloseSupervisor — Opt-in scheduled close supervision and open-channel settlement pass (mppx #1070 / #1076)
 MPP.BodyDigest             — SHA-256 body digest compute/verify for request body binding
 MPP.BodyReader             — Plug body reader that keeps the raw body in conn.private.raw_body (read_body/2 for Plug.Parsers, fetch/1)
 MPP.Amount                 — Amount/decimals helpers: parse_units, with_base_units, parse_dollar_amount
@@ -178,7 +181,7 @@ MPP.Demo.Method            — Toy payment method accepting "demo-token" (for mi
 MPP.Demo.Router            — Plug.Router demo server with protected /resource endpoint
 ```
 
-Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, AccountConfig, Broadcast, CredentialGrace, EnvelopeFields, PaymentReplay, ProofSignature, SessionPayer, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Providers.Tempo.{ProofRealm, Simulation}`, `MPP.Client.Req.{PaidSend, RecordSend}`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
+Also in `lib/` and intentionally undocumented above (`@moduledoc false` internals — listed so a gap-analysis pass doesn't re-file them as missing): `MPP.Application`, `MPP.Challenge.Meta`, `MPP.InstanceLocal`, `MPP.Intents.Shared`, `MPP.Headers.SchemeSplitter`, `MPP.Session.ChannelErrors`, `MPP.Methods.EVM.Permit2.Settlement`, `MPP.Methods.Tempo.{AccessKey, AccountConfig, Broadcast, CredentialGrace, EnvelopeFields, PaymentReplay, ProofSignature, SessionPayer, SignatureEnvelope, SponsoredSimulation, SubscriptionTransaction}`, `MPP.Methods.Solana.Ristretto255`, `MPP.Methods.Stellar.{RPC, Envelope}`, `MPP.Methods.NearIntents.{OneClick, Origin}`, `MPP.Methods.XRPL.{RPC, Wallet}`, `MPP.X402.Replay`, `MPP.Transports.JsonRpc.{Adapter, Plug}`, `MPP.Transports.WebSocket.{Frame, Session}`, `MPP.Client.Providers.Shared`, `MPP.Client.Providers.Tempo.{ProofRealm, Simulation}`, `MPP.Client.Req.{PaidSend, RecordSend}`, `MPP.Client.Budget.Server`, `MPP.Client.Spend.Units`, `MPP.Client.Transport.WebSocket.Retry`.
 
 ### Design decisions
 
