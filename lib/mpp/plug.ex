@@ -38,7 +38,12 @@ defmodule MPP.Plug do
   4. Valid payment for an available resource → request passes through with receipt in assigns; successful responses get `Payment-Receipt`
   5. Invalid credential → 402 with fresh challenge(s) + RFC 9457 error body
 
-  On success, `conn.assigns.mpp_payer` holds the verified paying address
+  After verification and the replay claim, `conn.assigns.mpp_payment`
+  holds an `MPP.PaymentSuccessContext`. Its `intent` contains the matched
+  public route terms and its `receipt` equals `conn.assigns.mpp_receipt`.
+  x402 uses the same payment assign with `requirements` and `settlement`.
+
+  On native success, `conn.assigns.mpp_payer` holds the verified paying address
   (Tempo or EVM), Stripe customer ID, or authenticated session funding address.
   The assign is absent on failure and when the method cannot attest a payer.
   A credential's `source` alone never establishes the payer. This value stays
@@ -176,6 +181,7 @@ defmodule MPP.Plug do
   alias MPP.JCS
   alias MPP.Methods.Tempo
   alias MPP.Methods.Tempo.PaymentReplay
+  alias MPP.PaymentSuccessContext
   alias MPP.Replay
   alias MPP.Session.Store, as: SessionStore
   alias MPP.Telemetry
@@ -853,7 +859,10 @@ defmodule MPP.Plug do
 
         case Verifier.verify_with_payer(credential, [request_body: request_body] ++ opts, before_payment) do
           {:ok, receipt, payer} ->
+            payment = PaymentSuccessContext.native(:http, config.realm, entry, credential, receipt, payer)
+
             conn
+            |> Plug.Conn.assign(:mpp_payment, payment)
             |> Plug.Conn.assign(:mpp_receipt, receipt)
             |> assign_payer(payer)
             |> register_receipt_headers(receipt)

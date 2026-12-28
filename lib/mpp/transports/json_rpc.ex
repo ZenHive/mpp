@@ -15,10 +15,9 @@ defmodule MPP.Transports.JsonRpc do
 
   ## Server adapter
 
-  A two-argument handler receives the original request and a server-side
-  context. `context.payer` is the payer verified by the payment method.
-  The key is absent when the method cannot attest a payer. Credential
-  `source` is a client claim and is never copied into this context.
+  A two-argument handler receives the original request and an
+  `MPP.PaymentSuccessContext` with the receipt and public route intent.
+  `context.payer` is the verified payer or `nil` when unavailable.
   One-argument handlers still receive only the request.
 
       config = MPP.Transports.JsonRpc.init(
@@ -45,7 +44,7 @@ defmodule MPP.Transports.JsonRpc do
   alias MPP.Receipt
   alias MPP.Transports.JsonRpc.Adapter
 
-  @type handler :: (map() -> term()) | (map(), %{optional(:payer) => String.t()} -> term())
+  @type handler :: (map() -> term()) | (map(), MPP.PaymentSuccessContext.t() -> term())
 
   api(:init, "Build server-side JSON-RPC transport configuration from the same endpoint options as `MPP.Plug`.",
     params: [
@@ -68,8 +67,7 @@ defmodule MPP.Transports.JsonRpc do
       config: [kind: :value, description: "Transport config from init/1"],
       handler: [
         kind: :value,
-        description:
-          "Receives the request and optional context with :payer when attested. Returns a JSON-RPC response or result"
+        description: "Receives the request and optional MPP.PaymentSuccessContext. Returns a JSON-RPC response or result"
       ]
     ],
     returns: %{

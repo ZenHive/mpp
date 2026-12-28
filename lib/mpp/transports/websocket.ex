@@ -13,7 +13,8 @@ defmodule MPP.Transports.WebSocket do
 
   A successful handshake sets `session.payer` to the payer verified by the
   method, or `nil` when unavailable. A two-argument `:handler` receives the
-  JSON-RPC request and a server-side context with `:payer` only when verified.
+  JSON-RPC request and the accepted `MPP.PaymentSuccessContext` with the
+  public route intent, receipt and nullable `payer`. Reopening clears both.
   One-argument handlers still receive only the request.
 
   The handshake carries exactly one challenge: the endpoint's first payment
@@ -82,6 +83,7 @@ defmodule MPP.Transports.WebSocket do
   @type t :: %__MODULE__{
           config: Config.t(),
           handler: Adapter.handler(),
+          payment: MPP.PaymentSuccessContext.t() | nil,
           payer: String.t() | nil,
           status: status(),
           challenge: Challenge.t() | nil,
@@ -95,6 +97,7 @@ defmodule MPP.Transports.WebSocket do
     :config,
     :handler,
     :payer,
+    :payment,
     status: :open,
     challenge: nil,
     meter: nil,
@@ -145,7 +148,7 @@ defmodule MPP.Transports.WebSocket do
   def open(%__MODULE__{} = session) do
     challenge = handshake_challenge(session)
     frame = Frame.challenge_frame(challenge)
-    {%{session | challenge: challenge, status: :open, payer: nil}, [Frame.encode(frame)]}
+    {%{session | challenge: challenge, status: :open, payer: nil, payment: nil}, [Frame.encode(frame)]}
   end
 
   api(:handle_text, "Handle one inbound WebSocket text frame and return outbound frames to push.",
@@ -348,7 +351,7 @@ defmodule MPP.Transports.WebSocket do
   defp handle_message(frame, %{status: status} = session) when status in [:authorized, :complete] do
     case Frame.unwrap_message_data(frame) do
       {:ok, request} when is_map(request) ->
-        response = Adapter.dispatch(session.handler, request, session.payer)
+        response = Adapter.dispatch(session.handler, request, session.payment)
         {session, [Frame.message_frame(response)]}
 
       {:ok, _other} ->
@@ -382,7 +385,7 @@ defmodule MPP.Transports.WebSocket do
 
       %{"_meta" => meta, "result" => context} ->
         receipt = Map.get(meta, JsonRpc.receipt_meta_key(), %{})
-        session = %{session | status: :authorized, payer: context[:payer]}
+        session = %{session | status: :authorized, payer: context.payer, payment: %{context | transport: :websocket}}
         session = Session.bind_channel(session, credential.payload)
         {session, drain_frames} = Session.drain(session)
         {session, [Frame.receipt_frame(receipt) | drain_frames]}

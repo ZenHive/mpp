@@ -26,6 +26,7 @@ defmodule MPP do
     * `MPP.Plug` — Plug middleware implementing the 402 payment handshake
     * `MPP.Challenge` — HMAC-SHA256 bound challenge creation and verification
     * `MPP.Credential` — Payment credential encoding/decoding
+    * `MPP.PaymentSuccessContext` — Accepted payment and server-side terms for protected handlers
     * `MPP.Receipt` — Proof-of-payment receipt serialization
     * `MPP.Headers` — WWW-Authenticate, Authorization, Payment-Receipt header formatting
     * `MPP.AcceptPayment` — Accept-Payment client-preference header parse/format/rank

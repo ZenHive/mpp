@@ -404,6 +404,29 @@ and preserves an existing Bearer credential in `Authorization`.
 
 Each route can have its own pricing — just mount `MPP.Plug` with different `amount`/`currency` per pipeline or scope.
 
+### Accepted payments
+
+After verification and the single-use claim, read `conn.assigns.mpp_payment`
+in a Plug handler. MCP, JSON-RPC and WebSocket handlers can take the same
+`MPP.PaymentSuccessContext` as their second argument. One-argument handlers
+still receive the request alone.
+
+```elixir
+payment = conn.assigns.mpp_payment
+%{amount: amount, currency: currency, recipient: recipient, method_details: details} = payment.intent
+```
+
+For native payments, `intent` is the public charge, session or subscription
+selected on the server. The context also carries the method module, realm,
+transport, receipt and parsed credential. Treat the credential as sensitive.
+Only `payment.payer` reports a verified payer and it can be `nil`. HTTP keeps
+`:mpp_receipt` and, when verified, `:mpp_payer`.
+
+For `payment.transport == :x402`, use `payment.requirements` (string keys
+`scheme`, `network`, `asset`, `amount`, `payTo`) and `payment.settlement`
+after settlement succeeds. The transaction is `payment.receipt.reference`.
+HTTP keeps `:x402_settlement` and leaves `:mpp_receipt` unset.
+
 ### Resources that can disappear
 
 Set `resource_check: &MyApp.Resources.check/1` on `MPP.Plug` if a resource can
@@ -530,6 +553,7 @@ The server can offer multiple payment methods in a single 402 response. The agen
 | `MPP.Plug.MethodEntry` | Per-method config within a multi-method endpoint |
 | `MPP.Challenge` | HMAC-SHA256 bound challenge creation/verification |
 | `MPP.Credential` | Payment credential encoding/decoding |
+| `MPP.PaymentSuccessContext` | Accepted payment and public server terms |
 | `MPP.Receipt` | Proof-of-payment receipt serialization |
 | `MPP.Headers` | WWW-Authenticate (incl. multi-challenge), Authorization, Payment-Authorization, Payment-Receipt headers |
 | `MPP.AcceptPayment` | Accept-Payment client-preference header: parse, format, rank, apply_header |

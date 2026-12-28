@@ -31,10 +31,9 @@ defmodule MPP.Mcp do
       the receipt on `result._meta` (or envelope `_meta` when the result is not
       an object), or return a `-32042`/`-32602`/`-32603`/`-32043` error with challenges
 
-  A two-argument handler receives the original request and a server-side
-  context. `context.payer` is the payer verified by the payment method.
-  The key is absent when the method cannot attest a payer. Credential
-  `source` is a client claim and is never copied into this context.
+  A two-argument handler receives the original request and an
+  `MPP.PaymentSuccessContext` with the receipt and public route intent.
+  `context.payer` is the verified payer or `nil` when unavailable.
   One-argument handlers still receive only the request.
 
   With `digest: true`, MCP challenges omit the digest because the decoded
@@ -262,7 +261,7 @@ defmodule MPP.Mcp do
       handler: [
         kind: :value,
         description:
-          "Receives the request and optional context with :payer when attested. Returns a JSON-RPC response or result (object, string, list, number, boolean, or nil)"
+          "Receives the request and optional MPP.PaymentSuccessContext. Returns a JSON-RPC response or result (object, string, list, number, boolean, or nil)"
       ]
     ],
     returns: %{

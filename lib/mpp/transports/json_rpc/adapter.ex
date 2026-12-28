@@ -10,6 +10,7 @@ defmodule MPP.Transports.JsonRpc.Adapter do
 
   alias MPP.Errors
   alias MPP.Mcp
+  alias MPP.PaymentSuccessContext
   alias MPP.Plug.Config
   alias MPP.Receipt
   alias MPP.Replay
@@ -34,10 +35,13 @@ defmodule MPP.Transports.JsonRpc.Adapter do
   def call(%{} = request, %Config{} = config, handler, receipt_at)
       when (is_function(handler, 1) or is_function(handler, 2)) and receipt_at in [:root, :nested] do
     case authorize(request, config) do
-      {:ok, receipt, challenge_id, payer} ->
+      {:ok, entry, credential, receipt, payer} ->
+        transport = if receipt_at == :nested, do: :mcp, else: :json_rpc
+        context = PaymentSuccessContext.native(transport, config.realm, entry, credential, receipt, payer)
+
         handler
-        |> dispatch(request, payer)
-        |> attach_response_receipt(receipt, challenge_id, receipt_at)
+        |> dispatch(request, context)
+        |> attach_response_receipt(receipt, credential.challenge.id, receipt_at)
 
       {:error, response} ->
         response
@@ -45,9 +49,8 @@ defmodule MPP.Transports.JsonRpc.Adapter do
   end
 
   @doc false
-  @spec dispatch(handler(), map(), String.t() | nil) :: map()
-  def dispatch(handler, request, payer) do
-    context = if is_nil(payer), do: %{}, else: %{payer: payer}
+  @spec dispatch(handler(), map(), PaymentSuccessContext.t()) :: map()
+  def dispatch(handler, request, context) do
     result = if is_function(handler, 2), do: handler.(request, context), else: handler.(request)
     wrap_handler_response(result, request)
   end
@@ -111,7 +114,7 @@ defmodule MPP.Transports.JsonRpc.Adapter do
       :ok ->
         case Verifier.verify_with_payer(credential, opts) do
           {:ok, receipt, payer} ->
-            {:ok, receipt, credential.challenge.id, payer}
+            {:ok, entry, credential, receipt, payer}
 
           {:error, %Errors{} = error} ->
             challenges = generate_challenges(config)

@@ -8,6 +8,11 @@ defmodule MPP.X402.Plug do
   `:resource_check` runs after local binding checks and before the nonce
   claim or either facilitator call.
 
+  Successful settlement assigns an `MPP.PaymentSuccessContext` to
+  `conn.assigns.mpp_payment`. Its `requirements` are the matched server offer,
+  `settlement` equals `conn.assigns.x402_settlement`, and `receipt.reference`
+  is the transaction. The native `:mpp_receipt` assign remains absent.
+
   The facilitator always receives the server-configured requirements that the
   echoed `accepted` matched (including `extra`), never the client's copy —
   `refs/mppx/src/x402/server/EvmCharge.ts` `facilitatorPayment`. A
@@ -60,6 +65,8 @@ defmodule MPP.X402.Plug do
   alias MPP.BodyReader
   alias MPP.Errors
   alias MPP.Methods.Shared
+  alias MPP.PaymentSuccessContext
+  alias MPP.Receipt
   alias MPP.Tempo.ConCacheStore
   alias MPP.X402
   alias MPP.X402.Facilitator
@@ -290,7 +297,7 @@ defmodule MPP.X402.Plug do
          :ok <- require_valid(verified),
          {:ok, settled} <- facilitator_call(:settle, Facilitator.settle(x402.facilitator, payload, accepted)),
          :ok <- require_success(settled) do
-      {:ok, put_settlement(conn, settled)}
+      {:ok, put_settlement(conn, accepted, settled)}
     else
       {:resource_unavailable, _status} = unavailable -> unavailable
       {:error, %Errors{} = error} -> {:error, error}
@@ -511,8 +518,16 @@ defmodule MPP.X402.Plug do
 
   defp failure_reason(_reason, fallback), do: fallback
 
-  defp put_settlement(conn, settled) do
+  defp put_settlement(conn, accepted, settled) do
+    payment = %PaymentSuccessContext{
+      transport: :x402,
+      receipt: Receipt.new(method: "evm", reference: settled["transaction"]),
+      requirements: accepted,
+      settlement: settled
+    }
+
     conn
+    |> Conn.assign(:mpp_payment, payment)
     |> Conn.assign(:x402_settlement, settled)
     |> Conn.register_before_send(&maybe_put_payment_response(&1, settled))
   end

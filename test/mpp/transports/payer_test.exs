@@ -5,6 +5,7 @@ defmodule MPP.Transports.PayerTest do
   alias MPP.Headers
   alias MPP.Mcp
   alias MPP.Methods.Stripe
+  alias MPP.PaymentSuccessContext
   alias MPP.Transports.JsonRpc
   alias MPP.Transports.WebSocket
 
@@ -48,13 +49,18 @@ defmodule MPP.Transports.PayerTest do
     test "#{inspect(transport)} keeps the verified customer in the handler context only" do
       config = @transport.init(@opts)
 
-      for {customer, expected} <- [{"cus_verified", %{payer: "cus_verified"}}, {nil, %{}}] do
+      for customer <- ["cus_verified", nil] do
         payment_intent("succeeded", customer)
         request = paid_request(@transport, config)
 
         response =
           @transport.call(request, config, fn ^request, context ->
-            assert context == expected
+            assert %PaymentSuccessContext{payer: ^customer, method: Stripe, realm: "rpc.example.com"} = context
+            assert context.transport == if(@transport == Mcp, do: :mcp, else: :json_rpc)
+            assert context.intent.amount == "1000"
+            assert context.receipt.reference == "pi_paid"
+            assert context.credential.source == "cus_forged"
+            refute :erlang.term_to_binary(context) =~ "sk_test_abc123"
             %{"paid" => true}
           end)
 
@@ -76,7 +82,12 @@ defmodule MPP.Transports.PayerTest do
   test "WebSocket keeps the verified customer through message dispatch and clears it on reopen" do
     payment_intent("succeeded", "cus_verified")
 
-    handler = fn @request, %{payer: "cus_verified"} -> "paid" end
+    handler = fn @request, %PaymentSuccessContext{payer: "cus_verified", transport: :websocket} = context ->
+      assert context.intent.currency == "usd"
+      assert context.receipt.reference == "pi_paid"
+      "paid"
+    end
+
     {session, [_]} = @opts |> Keyword.put(:handler, handler) |> WebSocket.init() |> WebSocket.open()
     frame = %{"type" => "credential", "credential" => Headers.format_credential(credential(session.challenge))}
 
@@ -88,6 +99,6 @@ defmodule MPP.Transports.PayerTest do
              WebSocket.handle_frame(WebSocket.message_frame(@request), authorized)
 
     assert Jason.decode!(data)["result"] == "paid"
-    assert {%{payer: nil}, [_]} = WebSocket.open(authorized)
+    assert {%{payer: nil, payment: nil}, [_]} = WebSocket.open(authorized)
   end
 end

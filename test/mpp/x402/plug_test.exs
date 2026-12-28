@@ -262,6 +262,18 @@ defmodule MPP.X402.PlugTest do
       assert sent_payload["accepted"] == server_accept(opts)
       assert_received {:settle, _payload, ^requirements}
       assert %{"success" => true} = conn.assigns.x402_settlement
+
+      assert %MPP.PaymentSuccessContext{
+               transport: :x402,
+               requirements: ^requirements,
+               payer: nil,
+               receipt: %Receipt{method: "evm"}
+             } = payment = conn.assigns.mpp_payment
+
+      assert payment.settlement == conn.assigns.x402_settlement
+      assert payment.receipt.reference == payment.settlement["transaction"]
+      assert payment.receipt |> Receipt.encode() |> Receipt.decode() == {:ok, payment.receipt}
+      refute Map.has_key?(conn.assigns, :mpp_receipt)
       assert [_header] = Plug.Conn.get_resp_header(conn, "payment-response")
     end
 
@@ -657,6 +669,7 @@ defmodule MPP.X402.PlugTest do
       opts = %{opts | x402: %{opts.x402 | facilitator: client}}
       failed = settle(opts, payload)
       assert failed.status == 402
+      refute Map.has_key?(failed.assigns, :mpp_payment)
       assert problem_detail(failed) =~ expected
       assert Plug.Conn.get_resp_header(failed, "payment-response") == []
       assert problem_detail(settle(opts, payload)) =~ "already been presented"

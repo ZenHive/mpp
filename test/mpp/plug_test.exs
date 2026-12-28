@@ -1105,6 +1105,7 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert second_conn.status == 402
+      refute Map.has_key?(second_conn.assigns, :mpp_payment)
       body = decode_json_body(second_conn)
       assert body["type"] == "https://paymentauth.org/problems/invalid-challenge"
       assert body["detail"] == "Payment credential already used"
@@ -1125,6 +1126,7 @@ defmodule MPP.PlugTest do
         |> call_plug(config)
 
       assert conn.status == 402
+      refute Map.has_key?(conn.assigns, :mpp_payment)
       assert decode_json_body(conn)["type"] == "https://paymentauth.org/problems/verification-failed"
       assert [_challenge] = Plug.Conn.get_resp_header(conn, "www-authenticate")
     end
@@ -1575,6 +1577,37 @@ defmodule MPP.PlugTest do
       body = decode_json_body(conn)
       assert body["type"] =~ "invalid-challenge"
       assert body["detail"] =~ "digest"
+    end
+
+    test "the accepted payment carries public route terms and the parsed credential" do
+      config =
+        init_config(
+          method: MockMethodWithDetails,
+          recipient: "merchant",
+          method_config: %{"secret_key" => "private-verify-key"}
+        )
+
+      header = build_authorization_header(config)
+      assert {:ok, credential} = Headers.parse_credential(header)
+
+      conn = :get |> Plug.Test.conn("/premium") |> Plug.Conn.put_req_header("authorization", header) |> call_plug(config)
+
+      assert %MPP.PaymentSuccessContext{
+               transport: :http,
+               method: MockMethodWithDetails,
+               realm: "api.test.com",
+               credential: ^credential,
+               payer: nil,
+               intent: %Charge{
+                 amount: "1000",
+                 currency: "usd",
+                 recipient: "merchant",
+                 method_details: %{"networkId" => "net_test"}
+               }
+             } = payment = conn.assigns.mpp_payment
+
+      assert payment.receipt == conn.assigns.mpp_receipt
+      refute :erlang.term_to_binary(payment) =~ "private-verify-key"
     end
 
     test "a receipt-only method cannot attest a credential source", %{config: config, auth_header: auth_header} do
@@ -2802,6 +2835,7 @@ defmodule MPP.PlugTest do
       open_conn = session_call(config, Map.put(session_open_payload(80), "transaction", raw))
       refute open_conn.halted
       assert open_conn.assigns.mpp_payer == @session_payer
+      assert %MPP.PaymentSuccessContext{intent: %Session{}, payer: @session_payer} = open_conn.assigns.mpp_payment
       open_conn = send_success(open_conn)
       {:ok, open_receipt} = Headers.parse_receipt(get_resp_header(open_conn, "payment-receipt"))
       assert open_receipt.method == "mocksession"
