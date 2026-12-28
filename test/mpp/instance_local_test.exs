@@ -119,6 +119,7 @@ defmodule MPP.InstanceLocalTest do
   describe "method verification" do
     @charge %Charge{
       amount: "1000",
+      method_details: %{"challenge_id" => "shared-runtime", "realm" => "shop.example.com"},
       currency: "0x20c0000000000000000000000000000000000000",
       recipient: "0x1111111111111111111111111111111111111111"
     }
@@ -128,17 +129,21 @@ defmodule MPP.InstanceLocalTest do
       System.put_env("K_SERVICE", "shop")
 
       assert_raise ArgumentError, ~r/the tempo route has no method_config "store" configured and K_SERVICE is set/, fn ->
-        TempoTestHelpers.verify_nonced(@payload, %{@charge | method_details: %{}})
+        TempoTestHelpers.verify_nonced(@payload, @charge)
       end
     end
 
     test "a Tempo charge naming ConCacheStore reaches verification on a shared runtime" do
       System.put_env("K_SERVICE", "shop")
 
-      # No credential source is configured, so verification rejects the
-      # credential; the point is that it gets that far instead of raising.
-      assert {:error, %MPP.Errors{}} =
-               TempoTestHelpers.verify_nonced(@payload, %{@charge | method_details: %{"store" => ConCacheStore}})
+      charge = %{@charge | method_details: Map.put(@charge.method_details, "store", ConCacheStore)}
+
+      assert {:error,
+              %MPP.Errors{
+                type: "https://paymentauth.org/problems/verification-failed",
+                detail: "Tempo method missing required config: rpc_url"
+              }} =
+               TempoTestHelpers.verify_nonced(@payload, charge)
     end
   end
 

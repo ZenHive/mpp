@@ -53,18 +53,29 @@ defmodule MPP.Methods.Tempo.Broadcast do
   @spec send_sync(String.t(), String.t(), String.t(), [option()]) ::
           {:ok, String.t(), map()}
           | {:duplicate, String.t(), map()}
-          | {:error, :rejected | :unresolved | :duplicate_unresolved}
+          | {:error, :rejected | :unresolved | :duplicate_unresolved | :hash_mismatch}
   def send_sync(raw_hex, tx_hash, rpc_url, opts) do
     start = System.monotonic_time(:millisecond)
     timeout = Keyword.fetch!(opts, :timeout_ms)
 
     case rpc("eth_sendRawTransactionSync", raw_hex, rpc_url, opts[:req_options] || [], div(timeout * 2, 3)) do
-      {:ok, %{} = receipt} -> {:ok, receipt["transactionHash"] || tx_hash, RPC.parse_receipt(receipt)}
-      {:ok, _malformed} -> poll(tx_hash, rpc_url, opts, start + timeout)
-      {:error, :ambiguous} -> poll(tx_hash, rpc_url, opts, start + timeout)
-      {:error, :held} -> tx_hash |> poll(rpc_url, opts, start + timeout) |> duplicate()
-      {:error, :nonce_used} -> tx_hash |> lookup_once(rpc_url, opts, :rejected) |> duplicate()
-      {:error, :rejected} -> {:error, :rejected}
+      {:ok, %{"transactionHash" => hash} = receipt} when is_binary(hash) ->
+        with :ok <- verify_hash(hash, tx_hash), do: {:ok, tx_hash, RPC.parse_receipt(receipt)}
+
+      {:ok, _malformed} ->
+        poll(tx_hash, rpc_url, opts, start + timeout)
+
+      {:error, :ambiguous} ->
+        poll(tx_hash, rpc_url, opts, start + timeout)
+
+      {:error, :held} ->
+        tx_hash |> poll(rpc_url, opts, start + timeout) |> duplicate()
+
+      {:error, :nonce_used} ->
+        tx_hash |> lookup_once(rpc_url, opts, :rejected) |> duplicate()
+
+      {:error, :rejected} ->
+        {:error, :rejected}
     end
   end
 
@@ -75,16 +86,34 @@ defmodule MPP.Methods.Tempo.Broadcast do
           {:ok, String.t()}
           | {:ok, String.t(), map()}
           | {:duplicate, String.t(), map()}
-          | {:error, :rejected | :unresolved | :duplicate_unresolved}
+          | {:error, :rejected | :unresolved | :duplicate_unresolved | :hash_mismatch}
   def send_async(raw_hex, tx_hash, rpc_url, opts) do
     case rpc("eth_sendRawTransaction", raw_hex, rpc_url, opts[:req_options] || [], Keyword.fetch!(opts, :timeout_ms)) do
-      {:ok, hash} when is_binary(hash) -> {:ok, hash}
-      {:ok, _malformed} -> lookup_once(tx_hash, rpc_url, opts, :unresolved)
-      {:error, :ambiguous} -> lookup_once(tx_hash, rpc_url, opts, :unresolved)
-      {:error, :held} -> tx_hash |> lookup_once(rpc_url, opts, :unresolved) |> duplicate()
-      {:error, :nonce_used} -> tx_hash |> lookup_once(rpc_url, opts, :rejected) |> duplicate()
-      {:error, :rejected} -> {:error, :rejected}
+      {:ok, hash} when is_binary(hash) ->
+        with :ok <- verify_hash(hash, tx_hash), do: {:ok, tx_hash}
+
+      {:ok, _malformed} ->
+        lookup_once(tx_hash, rpc_url, opts, :unresolved)
+
+      {:error, :ambiguous} ->
+        lookup_once(tx_hash, rpc_url, opts, :unresolved)
+
+      {:error, :held} ->
+        tx_hash |> lookup_once(rpc_url, opts, :unresolved) |> duplicate()
+
+      {:error, :nonce_used} ->
+        tx_hash |> lookup_once(rpc_url, opts, :rejected) |> duplicate()
+
+      {:error, :rejected} ->
+        {:error, :rejected}
     end
+  end
+
+  # Reject mismatches in both modes as in refs/mppx/src/tempo/server/Charge.ts:1467-1470,1505-1508.
+  # Using the receipt hash for replay and settlement as in refs/mpp-rs
+  # transaction_credential.rs:1311,1340 would let the node choose the payment reference.
+  defp verify_hash(hash, tx_hash) do
+    if String.downcase(hash, :ascii) == String.downcase(tx_hash, :ascii), do: :ok, else: {:error, :hash_mismatch}
   end
 
   # Whether the transaction is included, asked before it is sent. Unlike the

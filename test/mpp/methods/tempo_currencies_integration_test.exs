@@ -5,6 +5,8 @@ defmodule MPP.Methods.TempoCurrenciesIntegrationTest do
   """
   use ExUnit.Case, async: false
 
+  alias MPP.Challenge.Meta, as: ChallengeMeta
+  alias MPP.Client.Providers.Tempo, as: TempoProvider
   alias MPP.Errors
   alias MPP.Methods.Tempo
   alias MPP.Receipt
@@ -12,7 +14,6 @@ defmodule MPP.Methods.TempoCurrenciesIntegrationTest do
   alias MPP.Test.TempoTestHelpers
   alias Onchain.Address
   alias Onchain.Tempo.RPC
-  alias Onchain.Tempo.Transaction.Builder
 
   @moduletag :integration
   # docs.tempo.xyz/guide/ousd prints this account in lowercase and deploys it on
@@ -24,21 +25,6 @@ defmodule MPP.Methods.TempoCurrenciesIntegrationTest do
 
   test "Moderato OUSD payment succeeds and cannot satisfy the pathUSD offer" do
     rpc_url = System.get_env("TEMPO_RPC_URL") || "https://rpc.moderato.tempo.xyz"
-    wallet = FaucetWallet.tempo!(rpc_url)
-
-    assert {:ok, raw} =
-             Builder.build_signed_transfer(
-               private_key: wallet.private_key,
-               token: @ousd,
-               recipient: @recipient,
-               amount: 1_000_000,
-               chain_id: 42_431,
-               rpc_url: rpc_url,
-               fee_token: @path_usd,
-               nonce: 0
-             )
-
-    assert {:ok, hash, %{status: 1}} = RPC.broadcast_sync(raw, rpc_url)
 
     config =
       MPP.Plug.init(
@@ -53,14 +39,34 @@ defmodule MPP.Methods.TempoCurrenciesIntegrationTest do
     assert Address.equal?(@ousd, @ousd_docs)
     assert Enum.map(config.method_entries, & &1.charge.currency) == [@ousd, @path_usd]
     [ousd, path_usd] = config.method_entries
+    challenge = MPP.Plug.generate_challenge(config, ousd)
+    wallet = FaucetWallet.tempo!(rpc_url)
+
+    assert {:ok, %{payload: %{"type" => "transaction", "signature" => raw}}} =
+             TempoProvider.pay(challenge, %{
+               private_key: wallet.private_key,
+               rpc_url: rpc_url,
+               expected_chain_id: 42_431,
+               fee_token: @path_usd
+             })
+
+    assert {:ok, hash, %{status: 1}} = RPC.broadcast_sync(raw, rpc_url)
+    assert String.downcase(hash) == TempoTestHelpers.keccak256_hex(raw)
+
+    context = %{
+      "challenge_id" => challenge.id,
+      "realm" => challenge.realm,
+      "challenge_nonce" => ChallengeMeta.nonce?(challenge.opaque)
+    }
+
     payload = %{"type" => "hash", "hash" => hash}
-    charge = %{ousd.charge | method_details: ousd.method_config}
-    assert {:ok, %Receipt{funding_currency: @ousd} = receipt} = TempoTestHelpers.verify_nonced(payload, charge)
+    charge = %{ousd.charge | method_details: Map.merge(ousd.method_config, context)}
+    assert {:ok, %Receipt{funding_currency: @ousd} = receipt} = Tempo.verify(payload, charge)
     assert {:ok, ^receipt} = receipt |> Receipt.encode() |> Receipt.decode()
 
-    wrong_charge = %{path_usd.charge | method_details: path_usd.method_config}
+    wrong_charge = %{path_usd.charge | method_details: Map.merge(path_usd.method_config, context)}
 
     assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} =
-             TempoTestHelpers.verify_nonced(payload, wrong_charge)
+             Tempo.verify(payload, wrong_charge)
   end
 end

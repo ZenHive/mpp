@@ -5,7 +5,7 @@ defmodule MPP.Methods.Tempo.BroadcastTest do
 
   @rpc_url "https://rpc.moderato.tempo.xyz"
   @raw "0x76c0"
-  @hash "0x" <> String.duplicate("cd", 32)
+  @hash MPP.Test.TempoTestHelpers.keccak256_hex(@raw)
   @receipt %{"transactionHash" => @hash, "status" => "0x1", "logs" => []}
 
   defp opts(extra \\ []) do
@@ -39,6 +39,16 @@ defmodule MPP.Methods.Tempo.BroadcastTest do
     after
       0 -> count
     end
+  end
+
+  test "both send modes accept mixed-case hex and return the computed hash" do
+    "0x" <> hex = @hash
+    upper = "0x" <> String.upcase(hex)
+    stub(&Req.Test.json(&1, %{"jsonrpc" => "2.0", "result" => %{@receipt | "transactionHash" => upper}, "id" => 1}))
+    assert {:ok, @hash, _receipt} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+    stub(&Req.Test.json(&1, %{"jsonrpc" => "2.0", "result" => upper, "id" => 1}))
+    assert {:ok, @hash} = Broadcast.send_async(@raw, @hash, @rpc_url, opts())
+    assert lookups() == 0
   end
 
   describe "send_sync/4" do
@@ -77,9 +87,12 @@ defmodule MPP.Methods.Tempo.BroadcastTest do
       assert lookups() > 1
     end
 
-    test "a success answer without a receipt is ambiguous" do
-      stub(&Req.Test.json(&1, %{"jsonrpc" => "2.0", "result" => nil, "id" => 1}), fn -> @receipt end)
-      assert {:ok, @hash, _receipt} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+    test "a success answer without a receipt or its hash is ambiguous" do
+      for result <- [nil, Map.delete(@receipt, "transactionHash")] do
+        stub(&Req.Test.json(&1, %{"jsonrpc" => "2.0", "result" => result, "id" => 1}), fn -> @receipt end)
+        assert {:ok, @hash, _receipt} = Broadcast.send_sync(@raw, @hash, @rpc_url, opts())
+        assert lookups() == 1
+      end
     end
 
     test "an HTTP 5xx with an unclassified message uses receipt recovery" do
@@ -179,7 +192,7 @@ defmodule MPP.Methods.Tempo.BroadcastTest do
   end
 
   describe "send_async/4" do
-    test "returns the node's hash" do
+    test "returns the signed transaction hash" do
       stub(&Req.Test.json(&1, %{"jsonrpc" => "2.0", "result" => @hash, "id" => 1}))
       assert {:ok, @hash} = Broadcast.send_async(@raw, @hash, @rpc_url, opts())
       assert lookups() == 0

@@ -2,18 +2,23 @@ defmodule MPP.Methods.TempoMachineTokenIntegrationTest do
   @moduledoc """
   Live Moderato pins for first-party machine-token charge verification.
 
-  Settlement is a historical push-mode `swapTo` (payer → canonical swapper →
-  merchant `TransferWithMemo`). No faucet or private key is required; the
-  public Moderato RPC is the credential. A failed RPC call flunks with the
-  exact `export` needed to point at another endpoint.
+  The historical swap paid the merchant but its memo cannot bind a new
+  challenge. The public Moderato RPC supplies the transaction and receipt.
+  A faucet-funded direct payment exercises a bound credential on a
+  machine-token-enabled route. The faucet does not issue machine credits.
   """
 
   use ExUnit.Case, async: false
 
+  alias MPP.Client.Providers.Tempo, as: TempoProvider
   alias MPP.Errors
   alias MPP.Intents.Charge
+  alias MPP.Methods.Tempo.MachineToken
   alias MPP.Receipt
+  alias MPP.Test.FaucetWallet
   alias MPP.Test.TempoTestHelpers
+  alias Onchain.Tempo.RPC
+  alias Onchain.Tempo.Transfer
 
   @moduletag :integration
 
@@ -28,69 +33,101 @@ defmodule MPP.Methods.TempoMachineTokenIntegrationTest do
   @merchant "0x967fa869a1f124770f93d48cc900255936de641a"
   @currency "0x20c0000000000000000000000000000000000001"
   @amount "10000000"
-  @wrong_source "0x1111111111111111111111111111111111111111"
+  @memo "0x1b9389b6b5448148fbf008ef525dbb5107467f234586b4fad360b7aff3509dde"
+  @path_usd "0x20c0000000000000000000000000000000000000"
 
   setup_all do
     rpc_url = System.get_env("TEMPO_RPC_URL") || @default_rpc_url
-    ping_machine_token_settlement!(rpc_url, @tx_hash)
-    {:ok, rpc_url: rpc_url}
+    receipt = ping_machine_token_settlement!(rpc_url, @tx_hash)
+    {:ok, rpc_url: rpc_url, logs: RPC.parse_receipt(receipt).logs}
   end
 
-  test "verifies a real Moderato machine-token push settlement", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
+  test "the historical swap paid the merchant with an unbound memo", %{logs: logs, rpc_url: rpc_url} do
+    assert {:ok, %Req.Response{status: 200, body: %{"result" => tx}}} =
+             Req.post(rpc_url, json: %{jsonrpc: "2.0", id: 1, method: "eth_getTransactionByHash", params: [@tx_hash]})
 
-    assert {:ok, %Receipt{} = receipt} =
-             TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
+    assert tx["from"] == @payer
+    assert [%{"to" => swapper}] = tx["calls"]
+    assert swapper == "0x07f1fe0467ae01de340024aa4b7dd9729b1c169b"
 
-    assert receipt.method == "tempo"
-    assert receipt.status == "success"
-    assert receipt.reference == @tx_hash
-    assert receipt.funding_currency == MPP.Methods.Tempo.MachineToken.token(@chain_id)
-    assert {:ok, ^receipt} = receipt |> Receipt.encode() |> Receipt.decode()
+    assert [%{token: @currency, memo: @memo} = transfer] = Transfer.parse_transfer_with_memo_logs(logs)
+    assert String.downcase(transfer.to) == @merchant
+    assert transfer.amount == String.to_integer(@amount)
+    assert String.downcase(transfer.from) == swapper
+    assert MachineToken.funding_token(@chain_id, transfer.from) == MachineToken.token(@chain_id)
   end
 
-  test "rejects the same settlement when the credential source is not the payer", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
+  test "the original payer cannot count the swap toward a new challenge", %{rpc_url: rpc_url} do
+    {:ok, charge} = Charge.new(amount: @amount, currency: @currency, recipient: @merchant)
 
-    charge = %{
-      charge
-      | method_details:
-          Map.put(charge.method_details, "credential_source", "did:pkh:eip155:#{@chain_id}:#{@wrong_source}")
+    details = %{
+      "rpc_url" => rpc_url,
+      "chain_id" => @chain_id,
+      "machine_token_enabled" => true,
+      "store" => false,
+      "credential_source" => "did:pkh:eip155:#{@chain_id}:#{@payer}",
+      "realm" => "machine-token.integration.test",
+      "challenge_id" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
     }
 
-    assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
-    assert error.type =~ "verification-failed"
-    assert error.detail =~ "No matching Transfer"
+    assert {:error, %Errors{type: type, detail: "No matching Transfer event found in transaction"}} =
+             TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, %{charge | method_details: details})
+
+    assert type =~ "verification-failed"
   end
 
-  test "accepts the settlement when the credential source is the on-chain payer", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
+  test "a bound direct payment on a machine-token-enabled route requires the correct payer", %{rpc_url: rpc_url} do
+    sender = FaucetWallet.tempo!(rpc_url)
+    {:ok, merchant} = Faucet.EVM.fresh_wallet()
 
-    charge = %{
-      charge
-      | method_details: Map.put(charge.method_details, "credential_source", "did:pkh:eip155:#{@chain_id}:#{@payer}")
-    }
-
-    assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
-  end
-
-  defp machine_token_charge(rpc_url) do
     {:ok, charge} =
       Charge.new(
         amount: @amount,
-        currency: @currency,
-        recipient: @merchant
+        currency: @path_usd,
+        recipient: merchant.address_hex,
+        method_details: %{"chainId" => @chain_id, "machineTokenEnabled" => true}
       )
 
-    %{
-      charge
-      | method_details: %{
-          "rpc_url" => rpc_url,
-          "chain_id" => @chain_id,
-          "machine_token_enabled" => true,
-          "store" => false
-        }
+    request = charge |> Charge.to_request() |> MPP.JCS.canonicalize() |> Base.url_encode64(padding: false)
+
+    challenge =
+      MPP.Challenge.create(
+        [method: "tempo", intent: "charge", realm: "machine-token.integration.test", request: request, nonce: true],
+        :crypto.strong_rand_bytes(32)
+      )
+
+    assert {:ok, credential} =
+             TempoProvider.pay(challenge, %{
+               private_key: sender.private_key,
+               rpc_url: rpc_url,
+               expected_chain_id: @chain_id,
+               spend_checked: true
+             })
+
+    raw = credential.payload["signature"]
+    assert {:ok, hash, %{status: 1}} = RPC.broadcast_sync(raw, rpc_url)
+    assert hash == TempoTestHelpers.keccak256_hex(raw)
+    payload = %{"type" => "hash", "hash" => hash}
+
+    details = %{
+      "rpc_url" => rpc_url,
+      "chain_id" => @chain_id,
+      "machine_token_enabled" => true,
+      "store" => false,
+      "realm" => challenge.realm,
+      "challenge_id" => challenge.id,
+      "credential_source" => credential.source
     }
+
+    assert {:ok, %Receipt{method: "tempo", status: "success", reference: ^hash, funding_currency: @path_usd} = receipt} =
+             TempoTestHelpers.verify_nonced(payload, %{charge | method_details: details})
+
+    assert {:ok, ^receipt} = receipt |> Receipt.encode() |> Receipt.decode()
+
+    wrong = %{details | "credential_source" => "did:pkh:eip155:#{@chain_id}:#{merchant.address_hex}"}
+
+    assert {:error, %Errors{detail: "No matching Transfer event found in transaction"}} =
+             TempoTestHelpers.verify_nonced(payload, %{charge | method_details: wrong})
   end
 
   defp ping_machine_token_settlement!(rpc_url, tx_hash) do
@@ -109,7 +146,8 @@ defmodule MPP.Methods.TempoMachineTokenIntegrationTest do
           flunk("Pinned machine-token settlement reverted on-chain (tx: #{tx_hash})")
         end
 
-        :ok
+        assert receipt["transactionHash"] == tx_hash
+        receipt
 
       {:ok, %Req.Response{status: status, body: %{"result" => nil}}} when status in 200..299 ->
         flunk("""

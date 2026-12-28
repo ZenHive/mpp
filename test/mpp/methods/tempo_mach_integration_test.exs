@@ -2,18 +2,18 @@ defmodule MPP.Methods.TempoMachIntegrationTest do
   @moduledoc """
   Live Moderato pins for MACH charge verification.
 
-  Settlement is a historical push-mode `swapTo` (payer → canonical swapper →
-  merchant `TransferWithMemo`). No faucet or private key is required; the
-  public Moderato RPC is the credential. A failed RPC call flunks with the
-  exact `export` needed to point at another endpoint.
+  The historical swap paid the merchant but its memo cannot bind a new
+  challenge. The public Moderato RPC supplies the transaction and receipt.
   """
 
   use ExUnit.Case, async: false
 
   alias MPP.Errors
   alias MPP.Intents.Charge
-  alias MPP.Receipt
+  alias MPP.Methods.Tempo.MachineToken
   alias MPP.Test.TempoTestHelpers
+  alias Onchain.Tempo.RPC
+  alias Onchain.Tempo.Transfer
 
   @moduletag :integration
 
@@ -26,12 +26,12 @@ defmodule MPP.Methods.TempoMachIntegrationTest do
   @merchant "0xa74666cd3aab591a2628e3efa160530ec13f2f15"
   @currency "0x20c00000000000000000000077c462cfbb6d61cf"
   @amount "100000"
-  @wrong_source "0x1111111111111111111111111111111111111111"
+  @memo "0x" <> String.duplicate("00", 32)
 
   setup_all do
     rpc_url = System.get_env("TEMPO_RPC_URL") || @default_rpc_url
-    ping_machine_token_settlement!(rpc_url, @tx_hash)
-    {:ok, rpc_url: rpc_url}
+    receipt = ping_machine_token_settlement!(rpc_url, @tx_hash)
+    {:ok, rpc_url: rpc_url, logs: RPC.parse_receipt(receipt).logs}
   end
 
   test "live swapTo input agrees with the charge route ABI", %{rpc_url: rpc_url} do
@@ -45,7 +45,7 @@ defmodule MPP.Methods.TempoMachIntegrationTest do
     assert swapper == "0xd05f8edfbb54da0d765c9fe9b2b3f7d2e3a8c466"
 
     assert {:ok, [_approve, swap]} =
-             MPP.Methods.Tempo.MachineToken.settlement_calls(
+             MachineToken.settlement_calls(
                @chain_id,
                @currency,
                @amount,
@@ -57,61 +57,31 @@ defmodule MPP.Methods.TempoMachIntegrationTest do
     assert input == "0x" <> Base.encode16(swap.input, case: :lower)
   end
 
-  test "verifies a real Moderato MACH push settlement", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
-
-    assert {:ok, %Receipt{} = receipt} =
-             TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
-
-    assert receipt.method == "tempo"
-    assert receipt.status == "success"
-    assert receipt.reference == @tx_hash
-    assert receipt.funding_currency == "0x20c000000000000000000000f37de3740ADec032"
-    assert {:ok, ^receipt} = receipt |> Receipt.encode() |> Receipt.decode()
+  test "the historical swap paid the merchant with an unbound memo", %{logs: logs} do
+    assert [%{token: @currency, memo: @memo} = transfer] = Transfer.parse_transfer_with_memo_logs(logs)
+    assert String.downcase(transfer.to) == @merchant
+    assert transfer.amount == String.to_integer(@amount)
+    assert String.downcase(transfer.from) == "0xd05f8edfbb54da0d765c9fe9b2b3f7d2e3a8c466"
+    assert MachineToken.funding_token(@chain_id, transfer.from) == "0x20c000000000000000000000f37de3740ADec032"
   end
 
-  test "rejects the same settlement when the credential source is not the payer", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
+  test "the original payer cannot count the swap toward a new challenge", %{rpc_url: rpc_url} do
+    {:ok, charge} = Charge.new(amount: @amount, currency: @currency, recipient: @merchant)
 
-    charge = %{
-      charge
-      | method_details:
-          Map.put(charge.method_details, "credential_source", "did:pkh:eip155:#{@chain_id}:#{@wrong_source}")
+    details = %{
+      "rpc_url" => rpc_url,
+      "chain_id" => @chain_id,
+      "machine_token_enabled" => true,
+      "store" => false,
+      "credential_source" => "did:pkh:eip155:#{@chain_id}:#{@payer}",
+      "realm" => "mach.integration.test",
+      "challenge_id" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
     }
 
-    assert {:error, %Errors{} = error} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
-    assert error.type =~ "verification-failed"
-    assert error.detail =~ "No matching Transfer"
-  end
+    assert {:error, %Errors{type: type, detail: "No matching Transfer event found in transaction"}} =
+             TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, %{charge | method_details: details})
 
-  test "accepts the settlement when the credential source is the on-chain payer", %{rpc_url: rpc_url} do
-    charge = machine_token_charge(rpc_url)
-
-    charge = %{
-      charge
-      | method_details: Map.put(charge.method_details, "credential_source", "did:pkh:eip155:#{@chain_id}:#{@payer}")
-    }
-
-    assert {:ok, %Receipt{}} = TempoTestHelpers.verify_nonced(%{"type" => "hash", "hash" => @tx_hash}, charge)
-  end
-
-  defp machine_token_charge(rpc_url) do
-    {:ok, charge} =
-      Charge.new(
-        amount: @amount,
-        currency: @currency,
-        recipient: @merchant
-      )
-
-    %{
-      charge
-      | method_details: %{
-          "rpc_url" => rpc_url,
-          "chain_id" => @chain_id,
-          "machine_token_enabled" => true,
-          "store" => false
-        }
-    }
+    assert type =~ "verification-failed"
   end
 
   defp ping_machine_token_settlement!(rpc_url, tx_hash) do
@@ -130,7 +100,8 @@ defmodule MPP.Methods.TempoMachIntegrationTest do
           flunk("Pinned MACH settlement reverted on-chain (tx: #{tx_hash})")
         end
 
-        :ok
+        assert receipt["transactionHash"] == tx_hash
+        receipt
 
       {:ok, %Req.Response{status: status, body: %{"result" => nil}}} when status in 200..299 ->
         flunk("""

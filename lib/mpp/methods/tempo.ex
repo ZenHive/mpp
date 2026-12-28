@@ -155,7 +155,8 @@ defmodule MPP.Methods.Tempo do
   to every challenge it issues). `MPP.Verifier` passes that fact as
   `"challenge_nonce" => true`; a caller of `verify/2` that issues its own
   challenges creates them with `MPP.Challenge.create/2` and `nonce: true` and
-  passes the same key.
+  passes the same key. For `type="hash"`, also pass the challenge's non-empty
+  `"challenge_id"` and `"realm"` in `method_details` to verify the attribution memo.
 
   ## Memo rules
 
@@ -392,6 +393,7 @@ defmodule MPP.Methods.Tempo do
     config = charge.method_details || %{}
 
     with :ok <- require_challenge_nonce(config, "hash"),
+         :ok <- require_hash_context(config),
          :ok <- reject_non_proof_for_zero_amount(charge, "hash"),
          :ok <- ensure_submission_mode_allowed(config, "hash"),
          :ok <- reject_hash_when_fee_payer(config) do
@@ -854,6 +856,13 @@ defmodule MPP.Methods.Tempo do
 
   defp require_challenge_nonce(_config, type) do
     {:error, Errors.new(:invalid_challenge, "#{type} credentials need a challenge with a nonce")}
+  end
+
+  defp require_hash_context(%{"challenge_id" => id, "realm" => realm})
+       when is_binary(id) and id != "" and is_binary(realm) and realm != "", do: :ok
+
+  defp require_hash_context(_config) do
+    {:error, Errors.new(:invalid_challenge, "hash credentials need a challenge_id and realm")}
   end
 
   defp submission_mode("hash"), do: {"push", "Hash"}
@@ -1984,6 +1993,11 @@ defmodule MPP.Methods.Tempo do
     Errors.new(:internal_payment_error, detail)
   end
 
+  defp broadcast_error(:hash_mismatch, tx) do
+    Logger.warning("MPP.Methods.Tempo: broadcast hash mismatch for signed transaction #{transaction_hash(tx)}")
+    Errors.new(:verification_failed, "Broadcast transaction hash does not match the signed transaction")
+  end
+
   defp broadcast_error(:rejected, _tx), do: Errors.new(:internal_payment_error, @internal_payment_error_detail)
 
   defp safe_budget_release(nil), do: :ok
@@ -2603,9 +2617,6 @@ defmodule MPP.Methods.Tempo do
         {:error, Errors.new(:internal_payment_error, @internal_payment_error_detail)}
     end
   end
-
-  defp select_counted_transfer(counted, config, :hash)
-       when not is_map_key(config, "challenge_id") or not is_map_key(config, "realm"), do: List.first(counted)
 
   defp select_counted_transfer(counted, config, memo_policy) do
     counted

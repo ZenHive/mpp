@@ -356,7 +356,7 @@ defmodule MPP.Methods.TempoFullFlowTest do
             Req.Test.json(conn, simulate_success_body())
 
           "eth_sendRawTransaction" ->
-            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => @tx_hash, "id" => 1})
+            Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => keccak256_hex(hd(request["params"])), "id" => 1})
         end
       end)
 
@@ -757,6 +757,10 @@ defmodule MPP.Methods.TempoFullFlowTest do
           Req.Test.json(conn, simulate_success_body())
 
         "eth_sendRawTransactionSync" ->
+          [raw] = request["params"]
+          hash = keccak256_hex(raw)
+          logs = Enum.map(receipt["logs"], &Map.put(&1, "transactionHash", hash))
+          receipt = %{receipt | "transactionHash" => hash, "logs" => logs}
           Req.Test.json(conn, %{"jsonrpc" => "2.0", "result" => receipt, "id" => 1})
 
         # The sponsored simulation of a fee-payer transaction.
